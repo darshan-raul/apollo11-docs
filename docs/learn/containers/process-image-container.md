@@ -123,25 +123,62 @@ Linux namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs
 
 ## Container lifecycle states: why rebuilding an image leaves old containers running
 
-```mermaid
-stateDiagram-v2
-  [*] --> Created: "docker create / run"
-  Created --> Running: "start"
-  Running --> Exited: "process exits or docker stop"
-  Exited --> Running: "docker start"
-  Running --> Running: "docker restart"
-  Exited --> Removed: "docker rm"
-  Removed --> [*]
-
-  note right of Exited
-    Process memory is gone.
-    OverlayFS upperdir is kept.
-  end note
-  note right of Removed
-    OverlayFS upperdir is deleted.
-    Image layers and named volumes remain.
-  end note
-```
+<FlowStepper
+  title="Container Lifecycle States: Why Rebuilding an Image Leaves Old Containers Running"
+  subtitle="Follow how a container binds to an immutable image sha256—and what survives docker stop vs. docker rm."
+  viewBox="0 0 900 310"
+  nodes={[
+    {id: "img", label: "OCI Image", sublabel: "sha256:9d4f2c (immutable)", x: 20, y: 120, width: 164, height: 58, tone: "control"},
+    {id: "created", label: "Created", sublabel: "upperdir allocated", x: 224, y: 120, width: 148, height: 58, tone: "edge"},
+    {id: "running", label: "Running", sublabel: "PID 1 + namespaces + RAM", x: 420, y: 54, width: 184, height: 58, tone: "data"},
+    {id: "exited", label: "Exited", sublabel: "RAM gone · upperdir kept", x: 420, y: 192, width: 184, height: 58, tone: "warn"},
+    {id: "removed", label: "Removed", sublabel: "upperdir deleted · vols kept", x: 676, y: 192, width: 198, height: 58, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "img", to: "created", label: "docker create"},
+    {id: "e2", from: "created", to: "running", label: "docker start"},
+    {id: "e3", from: "running", to: "exited", label: "stop / exit"},
+    {id: "e4", from: "exited", to: "running", label: "docker start", dashed: true},
+    {id: "e5", from: "exited", to: "removed", label: "docker rm"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Bind Digest",
+      title: "docker create / run binds the container to a fixed image sha256",
+      description: "Docker resolves apollo11/booking:latest to its immutable sha256 digest and allocates a writable OverlayFS upperdir. Rebuilding the tag later never mutates this container.",
+      activeNodes: ["img", "created"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Running",
+      title: "docker start launches PID 1 inside Linux namespaces + cgroups",
+      description: "The container enters Running with isolated PID/network/mount namespaces. docker restart stops and starts PID 1 inside this same container and image digest.",
+      activeNodes: ["created", "running"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Exited",
+      title: "docker stop or crash clears RAM—but keeps upperdir on disk",
+      description: "When PID 1 exits (or hits 137 OOMKilled), process memory vanishes, yet the container's OverlayFS writable upperdir remains intact until removed.",
+      activeNodes: ["running", "exited"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Resume",
+      title: "docker start can resume an Exited container with its upperdir",
+      description: "Starting an Exited container spawns a new PID 1 against the same upperdir and same original image sha256—still ignoring any newer rebuilds.",
+      activeNodes: ["exited", "running"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 5 · Removed",
+      title: "docker rm deletes upperdir; image layers and volumes survive",
+      description: "Removing the container deletes its writable upperdir permanently. Named volumes and read-only image layers stay on disk; recreating picks up the new build.",
+      activeNodes: ["exited", "removed", "img"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 When you create a container from `apollo11/booking:latest`, Docker resolves the tag to its immutable image ID (`sha256:...`) and binds the container to **that digest**. Rebuilding the image moves the tag `latest` to a new digest, leaving existing containers untouched:
 

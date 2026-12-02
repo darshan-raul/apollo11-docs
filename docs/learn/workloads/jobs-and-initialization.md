@@ -41,17 +41,55 @@ A `Job` controller creates one or more Pods and tracks their exit codes until `s
 | Container exits non-zero | Restarted forever with exponential backoff | Retried up to `spec.backoffLimit` (Stage 1 uses `3`), then Job transitions to `Failed` (`BackoffLimitExceeded`) |
 | Template mutability | Mutable (triggers rolling update) | **Immutable**—to re-run a Job, you must delete and recreate it |
 
-```mermaid
-stateDiagram-v2
-  [*] --> Active: "Job created (completions=1, backoffLimit=3)"
-  Active --> PodRunning: "Job controller creates Pod"
-  PodRunning --> Complete: "Container exits 0"
-  PodRunning --> RetryCheck: "Container exits non-zero"
-  RetryCheck --> PodRunning: "failures <= backoffLimit (exponential backoff)"
-  RetryCheck --> Failed: "failures > backoffLimit (BackoffLimitExceeded)"
-  Complete --> [*]
-  Failed --> [*]
-```
+<FlowStepper
+  title="Kubernetes Job Finite Lifecycle (completions=1, backoffLimit=3)"
+  subtitle="Unlike Deployments that restart exited containers forever, Jobs run finite tasks to Complete—or stop at Failed after backoffLimit retries."
+  viewBox="0 0 900 310"
+  nodes={[
+    {id: "active", label: "Job Active", sublabel: "completions=1 · backoffLimit=3", x: 24, y: 120, width: 196, height: 58, tone: "control"},
+    {id: "pod", label: "Pod Running", sublabel: "psql -v ON_ERROR_STOP=1", x: 280, y: 120, width: 196, height: 58, tone: "workload"},
+    {id: "retry", label: "Retry Check", sublabel: "Exponential backoff (10s, 20s...)", x: 280, y: 224, width: 196, height: 54, tone: "warn"},
+    {id: "done", label: "Job Complete", sublabel: "Exit 0 · condition=Complete", x: 588, y: 66, width: 246, height: 58, tone: "data"},
+    {id: "fail", label: "Job Failed", sublabel: "BackoffLimitExceeded (>3)", x: 588, y: 204, width: 246, height: 58, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "active", to: "pod", label: "Creates Pod"},
+    {id: "e2", from: "pod", to: "done", label: "Exit 0"},
+    {id: "e3", from: "pod", to: "retry", label: "Exit != 0"},
+    {id: "e4", from: "retry", to: "pod", label: "<= backoffLimit", dashed: true},
+    {id: "e5", from: "retry", to: "fail", label: "> backoffLimit"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Create Pod",
+      title: "Job controller marks Job Active and creates one init Pod",
+      description: "Stage 1's init-booking-db Job sets completions=1, backoffLimit=3, and restartPolicy=Never, preserving failed Pod logs.",
+      activeNodes: ["active", "pod"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Success Path",
+      title: "Container exits 0 → Job transitions to Complete",
+      description: "Once psql -v ON_ERROR_STOP=1 seeds the schema cleanly and exits 0, the Pod becomes Succeeded and the Job stops forever.",
+      activeNodes: ["pod", "done"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Bounded Retry",
+      title: "Non-zero exit triggers exponential backoff retry",
+      description: "If Postgres isn't ready yet and the Job exits non-zero, the controller waits with exponential backoff and schedules a fresh retry Pod (up to backoffLimit=3).",
+      activeNodes: ["pod", "retry"],
+      activeEdges: ["e3", "e4"]
+    },
+    {
+      badge: "Step 4 · Hard Stop",
+      title: "Exceeding backoffLimit marks Job Failed (BackoffLimitExceeded)",
+      description: "After 3 failed retries, the Job gives up instead of burning CPU in an infinite CrashLoopBackOff—requiring manual delete + reapply to rerun.",
+      activeNodes: ["retry", "fail"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 ### `restartPolicy: Never` vs. `restartPolicy: OnFailure`
 

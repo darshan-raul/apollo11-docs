@@ -45,14 +45,52 @@ histogram_quantile(0.95, sum by (le) (rate(http_request_duration_ms_bucket{servi
 
 Prometheus evaluates every `PrometheusRule` group on its `interval` (`30s` in Stage 6). An alerting rule transitions through three states:
 
-```mermaid
-stateDiagram-v2
-  [*] --> Inactive: "expr returns empty vector"
-  Inactive --> Pending: "expr returns >= 1 series"
-  Pending --> Inactive: "expr clears before 'for' elapses"
-  Pending --> Firing: "condition holds for >= 'for' duration"
-  Firing --> Inactive: "expr clears (Alertmanager sends 'resolved')"
-```
+<FlowStepper
+  title="Prometheus Alert Rule Lifecycle (30s Evaluation Interval)"
+  subtitle="Alerts guard against brief flaps with a `for:` duration—and remember, Alertmanager notifies humans, it never self-heals Pods."
+  viewBox="0 0 900 280"
+  nodes={[
+    {id: "inactive", label: "Inactive", sublabel: "expr returns empty vector", x: 34, y: 112, width: 204, height: 60, tone: "data"},
+    {id: "pending", label: "Pending", sublabel: "expr true · waiting `for:`", x: 344, y: 112, width: 212, height: 60, tone: "warn"},
+    {id: "firing", label: "Firing", sublabel: "Pushed to Alertmanager", x: 656, y: 112, width: 210, height: 60, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "inactive", to: "pending", label: ">= 1 series"},
+    {id: "e2", from: "pending", to: "inactive", label: "Clears early", dashed: true},
+    {id: "e3", from: "pending", to: "firing", label: "Holds >= `for`"},
+    {id: "e4", from: "firing", to: "inactive", label: "Clears -> Resolved", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "State 1 · Inactive",
+      title: "PromQL expr evaluates to an empty vector every 30s",
+      description: "Normal steady state: error ratio and latency stay below thresholds, so zero alert series match.",
+      activeNodes: ["inactive"],
+      activeEdges: []
+    },
+    {
+      badge: "State 2 · Pending",
+      title: "Condition turns true—timer starts waiting for `for:` duration",
+      description: "Prometheus tracks the breach without paging yet. If the spike clears before `for:` elapses, it returns cleanly to Inactive (suppressing noise).",
+      activeNodes: ["inactive", "pending"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "State 3 · Firing",
+      title: "Condition holds >= `for:` → Prometheus pushes to Alertmanager",
+      description: "Alertmanager (alertmanager:9093) deduplicates, groups by [alertname, namespace], applies silences, and routes notifications to receivers.",
+      activeNodes: ["pending", "firing"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "State 4 · Resolved",
+      title: "When expr returns empty again, Alertmanager sends Resolved",
+      description: "Prometheus and Alertmanager never restart Pods or roll back Deployments—an operator (or external automation) fixes the cause, and recovery emits Resolved.",
+      activeNodes: ["firing", "inactive"],
+      activeEdges: ["e4"]
+    }
+  ]}
+/>
 
 Once **firing**, Prometheus pushes the alert payload to **Alertmanager** (`alertmanager.apollo-observability:9093`). Alertmanager handles **deduplication**, **grouping** (`group_by: [alertname, namespace]`), **silencing** (temporarily suppressing notifications during maintenance without disabling the rule), and **routing** to receivers (the local `alert-receiver:8080` webhook in Stage 6, or PagerDuty/Slack in production).
 

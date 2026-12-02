@@ -424,32 +424,72 @@ html.docs-wrapper .docusaurus-mermaid-container svg {
   font-family: var(--ifm-font-family-base) !important;
 }
 
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node rect,
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node polygon,
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node circle,
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node path {
-  fill: #18142b;
-  stroke: #8b5cf6;
-  stroke-width: 1.5px;
+/* Override Mermaid's inline #mermaid-svg-* <style> rules cleanly */
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node:not(.bad) rect,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node:not(.bad) polygon,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node:not(.bad) circle,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node:not(.bad) path,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .statediagram-state rect.basic,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .statediagram-state .basic.label-container {
+  fill: #17132a !important;
+  stroke: #8b5cf6 !important;
+  stroke-width: 1.5px !important;
 }
 
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node rect,
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node polygon,
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node circle,
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node path {
-  fill: #ffffff;
-  stroke: #7c3aed;
-  stroke-width: 1.5px;
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node:not(.bad) rect,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node:not(.bad) polygon,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node:not(.bad) circle,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node:not(.bad) path,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .statediagram-state rect.basic,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .statediagram-state .basic.label-container {
+  fill: #ffffff !important;
+  stroke: #7c3aed !important;
+  stroke-width: 1.5px !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node.bad rect,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node.bad polygon {
+  fill: rgba(239, 68, 68, 0.14) !important;
+  stroke: #ef4444 !important;
+  stroke-width: 2px !important;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node.bad rect,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node.bad polygon {
+  fill: rgba(239, 68, 68, 0.08) !important;
+  stroke: #dc2626 !important;
+  stroke-width: 2px !important;
 }
 
 html.docs-wrapper .docusaurus-mermaid-container .node rect,
-html.docs-wrapper .docusaurus-mermaid-container .node polygon {
+html.docs-wrapper .docusaurus-mermaid-container .node polygon,
+html.docs-wrapper .docusaurus-mermaid-container .statediagram-state rect.basic {
+  rx: 8px;
+  ry: 8px;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .statediagram-note rect,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .note {
+  fill: rgba(139, 92, 246, 0.12) !important;
+  stroke: rgba(167, 139, 250, 0.45) !important;
+  stroke-width: 1.25px !important;
+  rx: 8px;
+  ry: 8px;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .statediagram-note rect,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .note {
+  fill: rgba(124, 58, 237, 0.06) !important;
+  stroke: rgba(124, 58, 237, 0.35) !important;
+  stroke-width: 1.25px !important;
   rx: 8px;
   ry: 8px;
 }
 
 html.docs-wrapper .docusaurus-mermaid-container .nodeLabel,
-html.docs-wrapper .docusaurus-mermaid-container .label {
+html.docs-wrapper .docusaurus-mermaid-container .label,
+html.docs-wrapper .docusaurus-mermaid-container .statediagram-note text,
+html.docs-wrapper .docusaurus-mermaid-container .noteText {
   font-family: var(--ifm-font-family-base) !important;
   font-size: 13.5px;
   font-weight: 500;
@@ -484,42 +524,63 @@ html.docs-wrapper .docusaurus-mermaid-container .cluster-label span {
 }
 
 html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .flowchart-link,
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgePath path {
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgePath path,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .transition {
   stroke: #a78bfa !important;
-  stroke-width: 1.6px !important;
+  stroke-width: 1.7px !important;
 }
 
 html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .flowchart-link,
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgePath path {
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgePath path,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .transition {
   stroke: #64748b !important;
-  stroke-width: 1.6px !important;
+  stroke-width: 1.7px !important;
 }
 
-html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .marker {
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .marker,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .state-start,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .state-end {
   fill: #a78bfa !important;
   stroke: #a78bfa !important;
 }
 
-html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .marker {
-  fill: #64748b !important;
-  stroke: #64748b !important;
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .marker,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .state-start,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .state-end {
+  fill: #7c3aed !important;
+  stroke: #7c3aed !important;
 }
 
-html.docs-wrapper .docusaurus-mermaid-container .edgeLabel rect,
-html.docs-wrapper .docusaurus-mermaid-container .edgeLabel .labelBkg {
-  background-color: var(--apollo-surface) !important;
-  fill: var(--apollo-surface) !important;
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgeLabel rect,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgeLabel .labelBkg,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgeLabel span.edgeLabel {
+  background-color: #12101f !important;
+  fill: #12101f !important;
+  color: #cfc9de !important;
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgeLabel rect,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgeLabel .labelBkg,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgeLabel span.edgeLabel {
+  background-color: #ffffff !important;
+  fill: #ffffff !important;
+  color: #334155 !important;
+  border-radius: 5px;
+  padding: 2px 6px;
 }
 
 html.docs-wrapper .docusaurus-mermaid-container .edgeLabel span,
-html.docs-wrapper .docusaurus-mermaid-container .edgeLabel text {
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel text,
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel p {
   font-size: 12px !important;
   color: var(--apollo-ink-muted) !important;
   fill: var(--apollo-ink-muted) !important;
 }
 
 html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container rect.actor {
-  fill: #18142b !important;
+  fill: #17132a !important;
   stroke: #8b5cf6 !important;
   stroke-width: 1.5px !important;
   rx: 8px;

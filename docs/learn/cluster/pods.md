@@ -161,17 +161,62 @@ That default matters in `kind`: pinning an explicit tag (`busybox:1.36.1`) defau
 
 A Pod's `status` reports three layers of detail:
 
-```mermaid
-stateDiagram-v2
-  [*] --> Pending: stored in etcd
-  Pending --> Running: scheduled + at least one container started
-  Running --> Succeeded: all containers exit 0 (restartPolicy Never/OnFailure)
-  Running --> Failed: container stopped non-zero and will not restart
-  Pending --> Failed: unrecoverable init/admission failure
-  Running --> Unknown: node heartbeat lost
-  Succeeded --> [*]
-  Failed --> [*]
-```
+<FlowStepper
+  title="Kubernetes Pod Phase Lifecycle (status.phase)"
+  subtitle="See how a Pod transitions from etcd admission through scheduling, execution, completion, or node loss."
+  viewBox="0 0 900 320"
+  nodes={[
+    {id: "pending", label: "Pending", sublabel: "etcd · scheduling / pulling", x: 30, y: 126, width: 176, height: 58, tone: "warn"},
+    {id: "running", label: "Running", sublabel: "Bound + container started", x: 294, y: 126, width: 186, height: 58, tone: "workload"},
+    {id: "succeeded", label: "Succeeded", sublabel: "All exited 0 (Jobs)", x: 604, y: 36, width: 224, height: 54, tone: "data"},
+    {id: "failed", label: "Failed", sublabel: "Non-zero exit / unrecoverable", x: 604, y: 126, width: 224, height: 54, tone: "danger"},
+    {id: "unknown", label: "Unknown", sublabel: "Node heartbeat lost", x: 604, y: 218, width: 224, height: 54, tone: "control"}
+  ]}
+  edges={[
+    {id: "e1", from: "pending", to: "running", label: "Scheduled + started"},
+    {id: "e2", from: "running", to: "succeeded", label: "Exit 0 (Never/OnFailure)"},
+    {id: "e3", from: "running", to: "failed", label: "Exit != 0 (no restart)"},
+    {id: "e4", from: "pending", to: "failed", label: "Init / pull error", dashed: true},
+    {id: "e5", from: "running", to: "unknown", label: "Kubelet unreachable", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Phase 1 · Pending",
+      title: "Pod accepted by kube-apiserver, waiting for node or image",
+      description: "While kube-scheduler places the Pod or kubelet pulls images / waits for PVCs, status.phase remains Pending.",
+      activeNodes: ["pending"],
+      activeEdges: []
+    },
+    {
+      badge: "Phase 2 · Running",
+      title: "Bound to a worker node with at least one container started",
+      description: "Note the trap: phase stays Running even while a container loops in CrashLoopBackOff or fails readiness (0/1 Ready). Always check conditions and Ready!",
+      activeNodes: ["pending", "running"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Phase 3 · Succeeded",
+      title: "All containers exited 0 (typical for Stage 1 seed Jobs)",
+      description: "With restartPolicy: Never or OnFailure, a clean exit 0 transitions the Pod to Succeeded so Kubernetes stops scheduling restarts.",
+      activeNodes: ["running", "succeeded"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Phase 4 · Failed",
+      title: "Container terminated non-zero with no further restarts",
+      description: "Occurs when restartPolicy: Never fails or an init/admission error cannot recover.",
+      activeNodes: ["pending", "running", "failed"],
+      activeEdges: ["e3", "e4"]
+    },
+    {
+      badge: "Phase 5 · Unknown",
+      title: "Control plane lost heartbeat from the worker kubelet",
+      description: "If a worker node partitions or crashes, kube-controller-manager marks the Pod's state Unknown until node lease recovery or eviction.",
+      activeNodes: ["running", "unknown"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 | `status.phase` | Meaning |
 |---|---|
