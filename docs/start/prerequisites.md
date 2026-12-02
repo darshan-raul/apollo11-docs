@@ -36,6 +36,28 @@ for the canonical clone → pinned checkout → bootstrap → verification seque
 - **Working directories:** Run every walkthrough from the `Apollo11` repo root. Stage manifests and scripts live under `stages/`, while hands-on YAML authoring labs (`stage1`, `stage3`–`stage7`) and `EVIDENCE_TEMPLATE.md` live under `learner-work/`.
 - **Host access boundary:** Check the [host access boundary](../labs/local-access) before Stage 2: Docker Desktop needs a different route to the Gateway than native Linux.
 
+## Optional glass-box lab CLI (`apollo`)
+
+Prefer one command for host checks, workspace syncing, multi-node `kind` lifecycle, and clean stage transitions while still seeing every real `git`, `kind`, and stage script invocation? Install `apollo` from the `Apollo11` repo:
+
+```bash
+cd Apollo11/cli && make install   # builds & installs ~/.local/bin/apollo
+```
+
+Every `apollo` subcommand echoes each underlying command it executes (`→ ...`), and accepts `--dry-run` to preview without mutating anything:
+
+```bash
+apollo doctor                # Check Docker, RAM, tools, ports, and /etc/hosts
+apollo init                  # Link or clone Apollo11 (pass --prep to run ./prep.sh)
+apollo cluster up            # Create kind cluster from stages/ignition/kind-config.yaml (--single for low RAM)
+apollo stage list            # Inspect stages, capabilities, and interactive labs
+apollo stage switch stage3   # Cleanly teardown active stage, then build + apply stage3
+apollo stage verify stage3   # Run verification checks (--tls for TLS checks)
+apollo status                # Show repo path, active stage, and cluster nodes
+```
+
+`apollo` is an optional fast path for setup and switching — keep using raw `kubectl`, `helm`, and the walkthroughs directly to inspect resources and build muscle memory.
+
 ## Learning loop used throughout
 
 <FlowStepper
