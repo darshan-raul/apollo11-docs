@@ -1,0 +1,51 @@
+.track {
+  position: fixed;
+  top: var(--ifm-navbar-height);
+  left: 0;
+  right: 0;
+  height: 3px;
+  z-index: 199;
+  background: transparent;
+  pointer-events: none;
+}
+
+.bar {
+  height: 100%;
+  background: var(--apollo-accent, #7c3aed);
+  transition: width 80ms linear;
+}
+
+.scrollTop {
+  position: fixed;
+  right: 1.5rem;
+  bottom: 1.5rem;
+  z-index: 190;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--apollo-accent-border, rgba(124, 58, 237, 0.3));
+  background: var(--apollo-surface, #ffffff);
+  color: var(--apollo-accent, #7c3aed);
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.scrollTop:hover {
+  transform: translateY(-2px);
+  background: var(--apollo-accent, #7c3aed);
+  color: #ffffff;
+}
+
+@media (max-width: 768px) {
+  .scrollTop {
+    right: 1rem;
+    bottom: 1rem;
+  }
+}

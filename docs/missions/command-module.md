@@ -52,12 +52,52 @@ flowchart TB
 - **No single layer replaces another.** RBAC does not stop a compromised Pod from scanning `booking-db` over the network, and a `NetworkPolicy` does not stop a leaked kubeconfig from reading Secrets via `kube-apiserver`.
 - **Honest status boundary:** `Apollo11/stages/stage8/` contains only `README.md`; planned controls stay explicitly labelled *planned* until the clean rebuild from the Stage 7 Helm baseline lands and demonstrates live enforcement (for example, denying an unauthorized Pod-to-DB connection on a policy-enforcing CNI). Review the [Stage 8 roadmap and clean-rebuild scope](../stage-8) for what is planned next.
 
+<LabCard
+  title="Stage 8 (Planned): Review Clean Security Rebuild Scope"
+  badge="PLANNED"
+  directory="Apollo11/stages/stage8"
+  command="cat stages/stage8/README.md"
+  environment="Design & architecture review (no runnable cluster manifests yet)"
+  duration="15–20 min"
+  verify="Understand the 4 planned security tracks: RBAC/PSA, Calico NetworkPolicy, Vault/ESO/Reloader, Kyverno/Cosign."
+  walkthroughTo="/docs/stage-8"
+  walkthroughLabel="Open Stage 8 plan →"
+/>
+
 ## Readiness gate: before you move on
 
-You are ready for Lunar Orbit when you can answer these without checking notes:
-
-1. A Pod has `automountServiceAccountToken: false`. What attack surface does that eliminate, and what still works inside the Pod?
-2. Why does a Kubernetes `NetworkPolicy` manifest in Stage 2 have zero runtime effect on a default `kind` cluster?
-3. When you apply a `default-deny` egress `NetworkPolicy` in `apollo-airlines-apps`, why does `booking` suddenly fail to reach `flight` even if you allow port `8081`?
-4. What is the difference between what Pod Security Admission enforces at object creation time vs what a container runtime enforces via Linux namespaces and capabilities?
-5. Why does encoding a database password in a Kubernetes `Secret` not make it safe to commit to Git, and what role does External Secrets Operator play instead?
+<KnowledgeCheck
+  title="Command Module readiness check"
+  questions={[
+    {
+      question: "Why does a Kubernetes NetworkPolicy manifest have zero runtime effect on a default kind cluster?",
+      options: [
+        "NetworkPolicies only work on LoadBalancer Services.",
+        "Default kind uses kindnet, which does not implement NetworkPolicy enforcement; a policy-capable CNI such as Calico or Cilium is required.",
+        "NetworkPolicies require PodDisruptionBudgets first."
+      ],
+      answer: 1,
+      explanation: "NetworkPolicy is just an API spec until a CNI plugin (like Calico) enforces packet filtering on the nodes."
+    },
+    {
+      question: "When you apply a default-deny egress NetworkPolicy in apollo-airlines-apps and allow port 8081 to flight, why can booking still fail?",
+      options: [
+        "Because default-deny egress also blocks UDP/TCP port 53 to CoreDNS unless DNS egress is explicitly allowed.",
+        "Because kube-apiserver blocks Service IPs.",
+        "Because ClusterIP Services require ingress TLS."
+      ],
+      answer: 0,
+      explanation: "A Pod cannot resolve flight's hostname to a ClusterIP without explicit egress permission to CoreDNS on port 53."
+    },
+    {
+      question: "What does automountServiceAccountToken: false protect against?",
+      options: [
+        "External traffic reaching the Pod over MetalLB.",
+        "A compromised container reading a mounted ServiceAccount JWT at /var/run/secrets/kubernetes.io/serviceaccount/token to query kube-apiserver.",
+        "PostgreSQL password guessing."
+      ],
+      answer: 1,
+      explanation: "Workloads that never call the Kubernetes API should not carry an API bearer token on disk."
+    }
+  ]}
+/>

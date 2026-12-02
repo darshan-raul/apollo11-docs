@@ -64,6 +64,18 @@ flowchart LR
 
 Follow the [Stage 2 walkthrough](../stage-2) from `Apollo11/stages/stage2`.
 
+<LabCard
+  title="Stage 2: Walk the Networking Ladder to Envoy Gateway"
+  badge="5 SUBSTAGES + DRILL"
+  directory="Apollo11/stages/stage2"
+  command="bash scripts/apply.sh --substage 5 && bash scripts/verify.sh --substage 5"
+  environment="kind-apollo11 (apps + ui + envoy-gateway-system)"
+  duration="35–45 min"
+  verify="MetalLB assigns IP, Gateway is Programmed, and HTTPS *.apollo.local routes pass."
+  walkthroughTo="/docs/stage-2"
+  walkthroughLabel="Open Stage 2 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Build & progress** through `scripts/apply.sh --substage 1..5`, upgrading Apollo Airlines from internal-only DNS to full HTTPS routing over Envoy Gateway + MetalLB (`172.18.0.50–100`).
 - **Inspect** `EndpointSlice` addresses, CoreDNS resolution across `apollo-airlines-apps` and `apollo-airlines-ui`, MetalLB L2 IP assignment, and Envoy Gateway route attachment status.
@@ -71,10 +83,38 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 3 when you can answer these without checking notes:
-
-1. What exact conditions determine whether a Pod's IP is included as a ready address in a Service's `EndpointSlice`?
-2. Do packets travel *through* an `EndpointSlice` object, or how does `kube-proxy` use it?
-3. What DNS name must a Pod in `apollo-airlines-ui` use to reach `booking` in `apollo-airlines-apps`?
-4. Compare `NodePort` and `LoadBalancer`: which component allocates the external IP on `kind` in Stage 2?
-5. In Gateway API, which resource authorizes an `HTTPRoute` to attach to a `Gateway` in another namespace, and which resource authorizes routing to a backend `Service` in another namespace?
+<KnowledgeCheck
+  title="Stage 2 readiness check"
+  questions={[
+    {
+      question: "How does kube-proxy use EndpointSlice objects during live traffic?",
+      options: [
+        "HTTP packets are proxied through the EndpointSlice API object.",
+        "kube-proxy watches EndpointSlices and programs node iptables/IPVS rules; packets go straight from client to Ready Pod IPs.",
+        "CoreDNS reads EndpointSlices on every TCP packet."
+      ],
+      answer: 1,
+      explanation: "EndpointSlice is control-plane metadata. Only Pods matching the Service selector AND passing readiness appear as ready endpoints in kernel rules."
+    },
+    {
+      question: "What DNS name must frontend (in apollo-airlines-ui) use to reach booking (in apollo-airlines-apps)?",
+      options: [
+        "booking",
+        "booking.apollo-airlines-apps.svc.cluster.local (or booking.apollo-airlines-apps)",
+        "apollo-airlines-apps.booking"
+      ],
+      answer: 1,
+      explanation: "Short names only search the caller's own namespace; cross-namespace calls require at least <service>.<namespace>."
+    },
+    {
+      question: "In Gateway API, which resource authorizes an HTTPRoute to send traffic to a backend Service in a different namespace?",
+      options: [
+        "ReferenceGrant in the target Service's namespace",
+        "GatewayClass",
+        "IngressClass"
+      ],
+      answer: 0,
+      explanation: "Gateway listeners control route attachment (allowedRoutes), while ReferenceGrant in the backend namespace permits cross-namespace backendRefs."
+    }
+  ]}
+/>

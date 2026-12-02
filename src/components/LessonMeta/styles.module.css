@@ -1,0 +1,80 @@
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: 10px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface-muted);
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.stagePill {
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 0.2rem 0.55rem;
+  border-radius: 6px;
+  background: var(--apollo-accent-soft);
+  color: var(--apollo-accent);
+  border: 1px solid var(--apollo-accent-border);
+}
+
+.timePill {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.76rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 6px;
+  background: var(--apollo-surface);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink-muted);
+}
+
+.jumpPill {
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 6px;
+  background: var(--apollo-surface);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink-muted);
+  text-decoration: none !important;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.jumpPill:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.readBtn {
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.32rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface);
+  color: var(--apollo-ink);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.readBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.readBtnDone {
+  background: var(--apollo-success-soft);
+  border-color: var(--apollo-success);
+  color: var(--apollo-success);
+}

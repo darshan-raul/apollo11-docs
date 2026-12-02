@@ -245,6 +245,18 @@ Because of `helm.sh/hook: test`, `helm test` runs this Pod on demand and deletes
 
 ## Hands-on lab: render offline, break a release, roll back, and prove with helm test
 
+<LabCard
+  title="Helm Render, Failed Upgrade, Rollback & Smoke Test"
+  badge="STAGE 5 LAB"
+  directory="Apollo11"
+  command="bash learner-work/stage5/check.sh && bash stages/stage5/scripts/release-lab.sh"
+  environment="kind-apollo11 (Helm v4.3.1)"
+  duration="20 min"
+  verify="Broken upgrade fails safely, helm rollback restores revision 1, and helm test apollo11 passes."
+  walkthroughTo="/docs/stage-5"
+  walkthroughLabel="Open Stage 5 walkthrough →"
+/>
+
 ### Part 1 — Offline render, schema rejection, and Author-Before-Bootstrap
 
 Run these from the `Apollo11` repo root without a cluster:
@@ -335,12 +347,10 @@ REVISION UPDATED                  STATUS     CHART          APP VERSION DESCRIPT
 
 #### 4. Prove behavior with `helm test`
 
-```bash
-helm test apollo11 -n apollo-airlines-apps --logs --timeout 3m
-```
-
-```text
-NAME: apollo11
+<TerminalOutput
+  title="Run Helm smoke-test hook after rollback"
+  command="helm test apollo11 -n apollo-airlines-apps --logs --timeout 3m"
+  output={`NAME: apollo11
 LAST DEPLOYED: Sat Oct 24 14:20:05 2026
 NAMESPACE: apollo-airlines-apps
 STATUS: deployed
@@ -352,8 +362,8 @@ Phase:          Succeeded
 POD LOGS: apollo11-smoke-test
 PASS identity /healthz/ready
 PASS flight /api/flights returns seeded flights
-PASS frontend serves the application
-```
+PASS frontend serves the application`}
+/>
 
 :::note[Transient `502` window at the Envoy edge]
 Right after a rollback, `helm test` and in-cluster `ClusterIP` calls already succeed while calls through Envoy Gateway (`https://search.apollo.local`) can briefly return HTTP `502` for a few seconds until `EndpointSlice` updates propagate to Envoy's EDS endpoints. Retry the edge check before concluding the rollback failed.
@@ -380,35 +390,41 @@ Right after a rollback, `helm test` and in-cluster `ClusterIP` calls already suc
 
 ## Check your understanding
 
-<details>
-<summary>1. <code>values.yaml</code> sets <code>image.tag: latest</code>, <code>values-prod.yaml</code> sets <code>v1.0.0</code>, and you run <code>apply.sh --mode helm --env prod --tag sha-6bc371b</code>. Which tag renders, and what happens if you omit <code>--tag</code>?</summary>
-
-With `--tag sha-6bc371b`, `apply.sh` appends `--set image.tag=sha-6bc371b`, which wins over `values-prod.yaml` and renders `sha-6bc371b`. If you omit `--tag` when `ENV=prod`, `apply.sh` omits `--set image.tag`, so `values-prod.yaml`'s `v1.0.0` renders.
-</details>
-
-<details>
-<summary>2. Why does <code>templates/apps/booking.yaml</code> put <code>apollo11.labels</code> (including <code>app.kubernetes.io/version</code>) on Deployment metadata but only <code>app: booking</code> in <code>spec.selector.matchLabels</code>?</summary>
-
-Because `Deployment.spec.selector` is immutable after creation (`kubectl explain deployment.spec.selector`). Putting version labels inside `matchLabels` would cause `kube-apiserver` to reject any upgrade whose `appVersion` changed.
-</details>
-
-<details>
-<summary>3. Why does <code>apply.sh</code> install <code>bundles/</code> before running <code>helm upgrade --install</code> with <code>bundleInstall=false</code>?</summary>
-
-Because `kube-apiserver` rejects custom resources (`Gateway`, `HTTPRoute`, `IPAddressPool`) with `no matches for kind` if submitted in the same transaction before their CRDs are registered and established.
-</details>
-
-<details>
-<summary>4. You delete the <code>apollo-airlines-apps</code> namespace while debugging. Why does <code>helm history apollo11</code> return empty afterwards?</summary>
-
-Helm stores all release revisions as `sh.helm.release.v1.apollo11.vN` Secrets inside the release namespace (`apollo-airlines-apps`). Deleting the namespace deletes every revision record.
-</details>
-
-<details>
-<summary>5. After <code>release-lab.sh</code> fails an upgrade with <code>missing-release-lab</code>, why does <code>wget http://search:8083/healthz/ready</code> still succeed, and why might an external Envoy call return <code>502</code> right after rollback?</summary>
-
-During the failed upgrade, the `Deployment` rollout refuses to terminate the existing Ready `search` Pod while the replacement is stuck in `ImagePullBackOff`, so in-cluster `ClusterIP` calls continue hitting the old Pod. Immediately after rollback, `EndpointSlice` updates can take a few seconds to propagate to Envoy's EDS endpoints, briefly returning `502` on the external route until EDS converges.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: Helm rendering and releases"
+  questions={[
+    {
+      question: "values.yaml sets image.tag: latest, values-prod.yaml sets v1.0.0, and you pass --set image.tag=sha-6bc371b. Which tag renders?",
+      options: [
+        "latest from values.yaml",
+        "v1.0.0 from values-prod.yaml",
+        "sha-6bc371b from --set (highest precedence)"
+      ],
+      answer: 2,
+      explanation: "--set overrides -f values files, which override the chart's default values.yaml."
+    },
+    {
+      question: "Why does Deployment spec.selector.matchLabels omit app.kubernetes.io/version?",
+      options: [
+        "Helm forbids version labels inside templates.",
+        "Deployment.spec.selector is immutable after creation, so including version labels would reject future appVersion upgrades.",
+        "kube-proxy ignores pods with version labels."
+      ],
+      answer: 1,
+      explanation: "Put mutable metadata like version on metadata.labels and Pod template labels, never on immutable matchLabels."
+    },
+    {
+      question: "You delete the apollo-airlines-apps namespace. Why does helm history apollo11 return empty afterwards?",
+      options: [
+        "Helm stores release state as sh.helm.release.v1.* Secrets inside the release namespace.",
+        "Helm clears history every 10 minutes.",
+        "kube-apiserver deletes Helm CLI cache on namespace deletion."
+      ],
+      answer: 0,
+      explanation: "Deleting the release namespace destroys all Helm release Secrets stored in that namespace."
+    }
+  ]}
+/>
 
 ## Where this leads
 

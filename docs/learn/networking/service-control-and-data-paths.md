@@ -133,25 +133,33 @@ Understanding a `Service`'s negative boundaries prevents looking in the wrong la
 
 ## Hands-on lab: inspect, break, recover
 
+<LabCard
+  title="Trace EndpointSlices & kube-proxy NAT Rules for flight"
+  badge="STAGE 2 LAB"
+  directory="Apollo11/stages/stage2"
+  command="kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=flight -o custom-columns='SLICE:.metadata.name,ENDPOINTS:.endpoints[*].addresses[0],READY:.endpoints[*].conditions.ready'"
+  environment="kind-apollo11 (Stage 2 substage 1+)"
+  duration="15 min"
+  verify="Scaling flight to 0 empties endpoints: [] and causes curl (7); scaling to 2 restores DNAT rules."
+  walkthroughTo="/docs/stage-2"
+  walkthroughLabel="Open Stage 2 walkthrough →"
+/>
+
 ### 1. Inspect: control-plane records vs. kernel NAT rules
 
 Inspect the `flight` Service and its `EndpointSlice`:
 
-```bash
-kubectl get svc flight -n apollo-airlines-apps
-kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=flight \
-  -o custom-columns='SLICE:.metadata.name,ENDPOINTS:.endpoints[*].addresses[0],READY:.endpoints[*].conditions.ready'
-```
-
-Expected output:
-
-```text
-NAME     TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+<TerminalOutput
+  title="Inspect flight Service & EndpointSlice"
+  command={`kubectl get svc flight -n apollo-airlines-apps
+kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=flight \\
+  -o custom-columns='SLICE:.metadata.name,ENDPOINTS:.endpoints[*].addresses[0],READY:.endpoints[*].conditions.ready'`}
+  output={`NAME     TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
 flight   ClusterIP   10.96.42.17    <none>        8081/TCP   18m
 
 SLICE          ENDPOINTS               READY
-flight-9k2px   10.244.1.12,10.244.2.14 true,true
-```
+flight-9k2px   10.244.1.12,10.244.2.14 true,true`}
+/>
 
 Now inspect the actual `iptables` rules `kube-proxy` installed on `apollo11-worker` for `flight`:
 
@@ -237,29 +245,41 @@ flight-9k2px   10.244.1.18,10.244.2.19 true,true
 
 ## Check your understanding
 
-<details>
-<summary>1. A <code>flight</code> Pod is <code>Running</code> (<code>0/1</code> Ready) because <code>flight-db</code> is unreachable and <code>/readyz</code> returns HTTP 503. Will <code>kube-proxy</code> route new requests to that Pod?</summary>
-
-No. The `EndpointSlice` controller still records the Pod's IP in the `EndpointSlice`, but with `conditions.ready: false`. `kube-proxy` only programs `KUBE-SEP-*` DNAT rules for endpoints where `ready` is `true`, so new connections are routed only to healthy replicas.
-</details>
-
-<details>
-<summary>2. You run <code>ip addr</code> inside <code>apollo11-worker</code> and cannot find <code>flight</code>'s ClusterIP (<code>10.96.42.17</code>) on any interface. Is the cluster broken?</summary>
-
-No. A `ClusterIP` is a virtual address that is never assigned to a network interface in `iptables` mode. It exists solely as a destination-match pattern (`-d 10.96.42.17/32`) in the `KUBE-SERVICES` `iptables` chain. (That is also why `ping 10.96.42.17` fails: `iptables` rules only match the declared TCP/UDP port, not ICMP echo requests.)
-</details>
-
-<details>
-<summary>3. <code>booking</code> opens a persistent TCP connection to <code>flight</code>'s ClusterIP when <code>flight</code> has 1 replica. You scale <code>flight</code> up to 4 replicas. Why do all requests on that existing connection still hit the original Pod?</summary>
-
-`iptables` Service load balancing happens only when a new connection enters `KUBE-SVC-*`. Once DNAT selects a Pod IP, Linux `conntrack` caches the translation for the lifetime of that TCP connection. New TCP connections will distribute across all 4 replicas; existing keep-alive connections remain pinned until closed.
-</details>
-
-<details>
-<summary>4. You delete a <code>Service</code>'s Pods' labels by mistake, removing <code>app=flight</code>. What happens to the <code>Service</code> ClusterIP, the <code>EndpointSlice</code>, and the running <code>flight</code> Pods?</summary>
-
-The running `flight` Pods keep running (though the Deployment controller immediately creates replacements because its selector also expects `app=flight`). The `Service` keeps its `ClusterIP`, but any Pod lacking `app=flight` is immediately dropped from the `EndpointSlice` and removed from `iptables` `KUBE-SVC-*` rules.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: Service control vs. data path"
+  questions={[
+    {
+      question: "A flight Pod is Running (0/1 Ready) because /readyz returns 503. Will kube-proxy route new requests to that Pod?",
+      options: [
+        "Yes—as long as the Pod phase is Running.",
+        "No—EndpointSlice marks conditions.ready: false and kube-proxy only programs DNAT rules for ready endpoints.",
+        "Yes—unless the Pod is deleted."
+      ],
+      answer: 1,
+      explanation: "kube-proxy filters out endpoints where ready is false, protecting callers from unready backends."
+    },
+    {
+      question: "You run ip addr inside apollo11-worker and cannot find flight's ClusterIP on any network interface. Is the cluster broken?",
+      options: [
+        "No—in iptables mode, ClusterIP is a virtual destination-match rule in KUBE-SERVICES, not an interface address.",
+        "Yes—kubelet failed to assign the IP.",
+        "Yes—MetalLB must advertise ClusterIPs first."
+      ],
+      answer: 0,
+      explanation: "ClusterIPs exist in netfilter/iptables rules (which is also why ICMP ping against a ClusterIP does not reply)."
+    },
+    {
+      question: "booking holds a persistent TCP connection to flight (1 replica). You scale flight to 4 replicas. Why do requests on that connection still hit the original Pod?",
+      options: [
+        "iptables DNAT load-balances per new TCP connection and Linux conntrack pins the established socket to one Pod.",
+        "kube-proxy ignores scale-up events until Pods restart.",
+        "CoreDNS caches Pod IPs inside TCP sockets."
+      ],
+      answer: 0,
+      explanation: "L4 kube-proxy balancing operates per connection; per-request L7 balancing requires an L7 proxy like Envoy."
+    }
+  ]}
+/>
 
 Now that you know how a `ClusterIP` maps to ready Pods in the kernel, the remaining internal question is how `booking` discovers `flight`'s `ClusterIP` by name—and why short names like `identity` stop working when Apollo splits into `apollo-airlines-apps` and `apollo-airlines-ui`. Continue to [DNS and namespaces](./dns-and-namespaces).
 

@@ -57,6 +57,18 @@ flowchart LR
 
 Follow the [Ignition walkthrough](../ignition) from `Apollo11/stages/ignition`.
 
+<LabCard
+  title="Ignition: Stand Up kind-apollo11 & Run First Pod Experiments"
+  badge="14 CHECKS"
+  directory="Apollo11/stages/ignition"
+  command="kind create cluster --config kind-config.yaml && kubectl apply -f pod.yaml && bash scripts/verify.sh"
+  environment="kind + kubectl (3-node cluster)"
+  duration="25–30 min"
+  verify="kind-apollo11 Ready, apollo-shell Pod Serving HTTP, and 14/14 checks pass."
+  walkthroughTo="/docs/ignition"
+  walkthroughLabel="Open Ignition walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Build** the primary 3-node `kind` cluster (`kind-apollo11`: 1 control-plane + 2 workers via `stages/ignition/kind-config.yaml`), launch an imperative BusyBox HTTP Pod, and then replace it with the committed declarative manifest. (For low-RAM machines, a single-node `kind-apollo11-dev` alternative exists in `stages/ignition/kind-config-single.yaml`; do not run both clusters simultaneously because host `extraPortMappings` `30080–30084` and `30443` overlap, and note that later Stage 4 placement and Stage 7 scaling labs assume 2 worker nodes.)
 - **Inspect** the recurring troubleshooting ladder on every workload: `kubectl get`, `kubectl describe`, cluster events, container logs, and a real HTTP response.
@@ -66,10 +78,48 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 1 when you can answer these without checking notes:
-
-1. When you submit a Pod manifest, which component chooses the target node, and which component pulls the image and starts the container?
-2. A container process crashes vs a bare Pod is deleted: which component reacts in each case, and what happens to the Pod's UID?
-3. `kubectl apply -f pod.yaml` exits with status `0`. What has actually completed at that moment, and what has *not* happened yet?
-4. A Pod is stuck in `Pending`. Which component's events do you inspect first?
-5. A Pod is stuck in `ImagePullBackOff`. Which component is reporting the failure, and why is the scheduler not involved?
+<KnowledgeCheck
+  title="Ignition readiness check"
+  questions={[
+    {
+      question: "When you submit a Pod manifest, which component selects the target node and which pulls the image?",
+      options: [
+        "kubelet selects the node; kube-controller-manager pulls the image.",
+        "kube-scheduler selects the node; kubelet instructs containerd to pull the image and start the container.",
+        "kube-apiserver schedules the Pod and runs the container directly."
+      ],
+      answer: 1,
+      explanation: "kube-scheduler binds spec.nodeName; the kubelet on that node drives containerd to pull images and start containers."
+    },
+    {
+      question: "What happens to a bare Pod's UID when its container crashes vs. when the Pod object itself is deleted?",
+      options: [
+        "In-place container crash keeps the same Pod UID; deleting a bare Pod removes it permanently until reapplied (new UID).",
+        "Both actions assign a new Pod UID automatically.",
+        "Deleting a bare Pod triggers kubelet to recreate it with the same UID."
+      ],
+      answer: 0,
+      explanation: "kubelet restarts containers in place inside the existing Pod sandbox. Without a ReplicaSet/Deployment controller, deleting a bare Pod leaves it gone."
+    },
+    {
+      question: "When `kubectl apply -f pod.yaml` exits 0, what has actually completed?",
+      options: [
+        "The container is already running and passing readiness checks.",
+        "kube-apiserver validated, admitted, and persisted the desired object in etcd.",
+        "The image has been pulled onto all worker nodes."
+      ],
+      answer: 1,
+      explanation: "kubectl apply is asynchronous: exit 0 means etcd stored the desired state; scheduling and container startup happen next."
+    },
+    {
+      question: "A Pod is stuck in ImagePullBackOff. Which component is reporting the failure?",
+      options: [
+        "kube-scheduler",
+        "kubelet on the assigned node",
+        "etcd"
+      ],
+      answer: 1,
+      explanation: "Scheduling already succeeded; kubelet on the assigned worker node failed to pull the image via containerd."
+    }
+  ]}
+/>

@@ -185,26 +185,30 @@ spec:
 
 ## Observing live scale-out, topology spread, and metrics-server failure
 
+<LabCard
+  title="Author HPA Offline & Run Reversible Scale-Out / Scale-In Lab"
+  badge="STAGE 7 LAB"
+  directory="Apollo11"
+  command="bash learner-work/stage7/check.sh && bash stages/stage7/scripts/scaling-lab.sh --context kind-apollo11 run"
+  environment="kind-apollo11 (2 worker nodes + metrics-server)"
+  duration="15–20 min"
+  verify="search scales 1 -> 3 under load and returns to 1 after stabilization window with clean teardown."
+  walkthroughTo="/docs/stage-7"
+  walkthroughLabel="Open Stage 7 walkthrough →"
+/>
+
 ### 1. Inspect the active HPA and `metrics-server`
 
-```bash
-export KUBE_CONTEXT=kind-apollo11
-kube() { kubectl --context "$KUBE_CONTEXT" "$@"; }
-
-kube top pods -n apollo-airlines-apps -l app=search
-kube get hpa search-hpa -n apollo-airlines-apps
-kube describe hpa search-hpa -n apollo-airlines-apps | sed -n '/Metrics:/,/Events:/p'
-```
-
-Expected output:
-
-```text
-NAME                      CPU(cores)   MEMORY(bytes)
+<TerminalOutput
+  title="Inspect search Pod CPU and HPA status"
+  command={`kubectl --context kind-apollo11 top pods -n apollo-airlines-apps -l app=search
+kubectl --context kind-apollo11 get hpa search-hpa -n apollo-airlines-apps`}
+  output={`NAME                      CPU(cores)   MEMORY(bytes)
 search-6c8f9d7b4f-k2m9p   2m           19Mi
 
 NAME         REFERENCE           TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
-search-hpa   Deployment/search   cpu: 2%/70%   1         3         1          14m
-```
+search-hpa   Deployment/search   cpu: 2%/70%   1         3         1          14m`}
+/>
 
 ```text
 Metrics:                                               ( current / target )
@@ -325,29 +329,41 @@ search-hpa   Deployment/search   cpu: 2%/70%   1         3         1          21
 
 ## Check your understanding
 
-<details>
-<summary>1. <code>search</code> currently has 3 replicas, <code>targetCPU</code> is 70%, <code>maxReplicas</code> is 10, and average CPU utilization jumps to 150%. What is the raw desired replica count, and will <code>search-hpa.yaml</code>'s <code>scaleUp</code> policy allow jumping there in one step?</summary>
-
-Raw formula: `ceil(3 × 150 ÷ 70) = ceil(6.43) = 7`. In `search-hpa.yaml`, `scaleUp` has `selectPolicy: Max` over `Percent: 100` (allows adding `+3` → `6`) and `Pods: 4` (allows adding `+4` → `7`). Because `selectPolicy: Max` picks the larger allowance (`+4`), the HPA scales from `3` directly to `7` in one step.
-</details>
-
-<details>
-<summary>2. A developer adds an observability sidecar to <code>Deployment/search</code> without setting <code>resources.requests.cpu</code> on the sidecar. What happens to <code>search-hpa</code>?</summary>
-
-`search-hpa` flips to `TARGETS: cpu: <unknown>/70%` and sets `ScalingActive=False` (`FailedComputeMetricsReplicas: missing request for cpu`). Because HPA computes Pod utilization by summing actual usage across all containers and dividing by the sum of all container requests, a single container missing a CPU request blinds the HPA for the entire Pod.
-</details>
-
-<details>
-<summary>3. Traffic drops to zero at <code>t = 0s</code> after peaking at 6 replicas. At <code>t = 180s</code>, why are there still 6 replicas of <code>search</code>?</summary>
-
-Because `scaleDown.stabilizationWindowSeconds` is `300`, the `6`-replica recommendation from `t = 0s` is still inside the trailing 300-second window. The HPA selects the highest recommendation in that window (`6`), so it will not begin scaling down until that peak expires after `t = 300s`—and then it will remove at most 50% per 60 seconds.
-</details>
-
-<details>
-<summary>4. Why does <code>stages/stage7/scripts/scaling-lab.sh</code> refuse to run on a single-worker <code>kind</code> cluster?</summary>
-
-In `stages/stage7/helm/apollo11/values.yaml`, `search` carries a `topologySpreadConstraints` rule with `maxSkew: 1`, `topologyKey: kubernetes.io/hostname`, `whenUnsatisfiable: DoNotSchedule`, and `nodeTaintsPolicy: Honor`. With `DoNotSchedule` and `maxSkew: 1`, spreading beyond 1 replica requires at least two eligible worker nodes labeled `node-role=worker`. Notice also why `nodeTaintsPolicy: Honor` matters: without `Honor` (the default `Ignore`), the tainted `control-plane` node would count as a 3rd domain with `0` `search` Pods, so placing a 3rd replica across two workers (`[1, 1, 0]` → `[2, 1, 0]`) would create `skew = 2 > maxSkew: 1` and leave the 3rd Pod `Pending`. With `Honor`, only tolerated worker nodes count (`[1, 1]` → `[2, 1]`, `skew = 1`).
-</details>
+<KnowledgeCheck
+  title="Check your understanding: Horizontal Pod Autoscaling"
+  questions={[
+    {
+      question: "A developer adds a sidecar container to Deployment/search without setting resources.requests.cpu on the sidecar. What happens to search-hpa?",
+      options: [
+        "HPA ignores the sidecar and scales using the main container only.",
+        "search-hpa flips to TARGETS: cpu: <unknown>/70% and ScalingActive=False (FailedComputeMetricsReplicas).",
+        "metrics-server assigns 100m default automatically."
+      ],
+      answer: 1,
+      explanation: "HPA sums actual CPU across all containers and divides by the sum of all container requests—one missing request blinds the HPA."
+    },
+    {
+      question: "Traffic drops to zero at t = 0s after peaking at 6 replicas. Why are there still 6 replicas of search at t = 180s?",
+      options: [
+        "HPA only checks metrics every 5 minutes.",
+        "scaleDown.stabilizationWindowSeconds is 300, so the 6-replica recommendation remains the highest recommendation inside the trailing 300s window.",
+        "metrics-server caches old CPU spikes."
+      ],
+      answer: 1,
+      explanation: "The stabilization window tracks the maximum recommended replica count over the trailing 300 seconds to prevent thrashing."
+    },
+    {
+      question: "Why does scaling-lab.sh require at least 2 worker nodes labeled node-role=worker?",
+      options: [
+        "metrics-server refuses to run on 1 worker.",
+        "search uses topologySpreadConstraints with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, and nodeTaintsPolicy: Honor.",
+        "HPA requires 1 node per replica."
+      ],
+      answer: 1,
+      explanation: "With maxSkew: 1 and DoNotSchedule, spreading beyond 1 replica requires at least 2 eligible worker nodes."
+    }
+  ]}
+/>
 
 ## Where this leads
 

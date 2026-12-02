@@ -150,26 +150,34 @@ When you create a container from `apollo11/booking:latest`, Docker resolves the 
 
 ## Inspect, break, and recover on Apollo's booking container
 
+<LabCard
+  title="Inspect Image Layers, Trigger OOM Exit 137 & Recreate Container"
+  badge="LAUNCHPAD LAB"
+  directory="Apollo11/stages/launchpad"
+  command="docker compose up -d && docker compose ps booking && docker inspect -f 'Image={{.Image}} PID={{.State.Pid}}' launchpad-booking-1"
+  environment="Docker Engine + Compose v2"
+  duration="15 min"
+  verify="booking reports healthy and curl http://localhost:8082/readyz returns 200 OK."
+  walkthroughTo="/docs/launchpad"
+  walkthroughLabel="Open Launchpad walkthrough →"
+/>
+
 From `Apollo11/stages/launchpad/` with the Launchpad stack running (`docker compose up -d`):
 
 ### 1. Inspect the image digest, host PID, and OverlayFS mount
 
-```bash
-cd stages/launchpad
+<TerminalOutput
+  title="Inspect booking container image & PID"
+  command={`cd stages/launchpad
 docker compose ps booking
 docker inspect -f 'Image={{.Image}} PID={{.State.Pid}} Driver={{.GraphDriver.Name}}' launchpad-booking-1
-docker inspect -f '{{.GraphDriver.Data.UpperDir}}' launchpad-booking-1
-```
-
-Sample output (container IDs, image SHA, and PID vary per machine):
-
-```text
-NAME                  IMAGE               COMMAND                  SERVICE   STATUS                   PORTS
+docker inspect -f '{{.GraphDriver.Data.UpperDir}}' launchpad-booking-1`}
+  output={`NAME                  IMAGE               COMMAND                  SERVICE   STATUS                   PORTS
 launchpad-booking-1   launchpad-booking   "/app/booking-service"   booking   Up 2 minutes (healthy)   0.0.0.0:8082->8082/tcp
 
 Image=sha256:9d4f2c... PID=41892 Driver=overlay2
-/var/lib/docker/overlay2/8c3e1b.../diff
-```
+/var/lib/docker/overlay2/8c3e1b.../diff`}
+/>
 
 Verify the namespace boundary from the container versus the host kernel (on Linux, or inside the Docker Desktop VM):
 
@@ -243,29 +251,41 @@ Content-Type: application/json; charset=utf-8
 
 ## Check your understanding
 
-<details>
-<summary>You rebuild <code>launchpad-booking</code> while <code>launchpad-booking-1</code> is running. Which image does the running container execute?</summary>
-
-The old image digest. A container binds to the immutable image ID resolved at creation time and does not switch images until removed and recreated.
-</details>
-
-<details>
-<summary>A container exits with code <code>137</code> and has not been removed yet. What is lost, and what remains on disk?</summary>
-
-Process RAM is gone (`OOMKilled=true` if caused by cgroup memory exhaustion). The image layers and the container's OverlayFS `upperdir` remain on disk until `docker rm` removes the container.
-</details>
-
-<details>
-<summary>Ten containers start from the same 200 MB OCI image. How many times are the read-only image layers stored on disk?</summary>
-
-Once. OverlayFS shares the read-only `lowerdir` layers across all ten containers and allocates only a private `upperdir` per container for runtime writes.
-</details>
-
-<details>
-<summary>Which Linux kernel primitive prevents a container from seeing host processes, and which prevents it from exhausting host RAM?</summary>
-
-Namespaces (`pid` namespace in `/proc/<pid>/ns/pid`) isolate visibility; cgroups v2 (`memory.max` in `/sys/fs/cgroup/`) cap resource consumption.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: processes, images, and containers"
+  questions={[
+    {
+      question: "You rebuild launchpad-booking while launchpad-booking-1 is running. Which image does the running container execute?",
+      options: [
+        "The newly rebuilt image immediately.",
+        "The old image digest until the container is removed and recreated.",
+        "Both images simultaneously."
+      ],
+      answer: 1,
+      explanation: "A container binds to the immutable image sha256 resolved at creation time and does not switch until replaced."
+    },
+    {
+      question: "A container exits with code 137 (OOMKilled=true) and has not been removed yet. What remains on disk?",
+      options: [
+        "Nothing—exit 137 auto-deletes the container and its writable layer.",
+        "The read-only image layers and the container's OverlayFS upperdir remain until docker rm.",
+        "Only RAM contents are preserved."
+      ],
+      answer: 1,
+      explanation: "Process memory is cleared, while image layers and the container's upperdir stay on disk until container removal."
+    },
+    {
+      question: "Ten containers start from the same 200 MB OCI image. How many times are the read-only image layers stored on disk?",
+      options: [
+        "Ten times (2 GB total).",
+        "Once—OverlayFS shares lowerdir layers across all ten containers.",
+        "Once per CPU core."
+      ],
+      answer: 1,
+      explanation: "OverlayFS shares read-only lowerdir layers and allocates only a private upperdir per container."
+    }
+  ]}
+/>
 
 ## Where this leads
 

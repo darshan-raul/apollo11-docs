@@ -168,6 +168,18 @@ Separating the **metric scrape/TSDB path** (Prometheus pulling numeric counters 
 
 ## Lab: Query /metrics, collapse 404 cardinality, and observe rate()
 
+<LabCard
+  title="Inspect /metrics Exposition, Test 404 Cardinality Guard & Run PromQL"
+  badge="STAGE 6 LAB"
+  directory="Apollo11"
+  command="kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- http://127.0.0.1:8082/metrics | head -n 20"
+  environment="kind-apollo11 (apps + apollo-observability)"
+  duration="15–20 min"
+  verify="Three random 404 URLs collapse into one path='unknown' series and PromQL rate() returns fleet RPS."
+  walkthroughTo="/docs/stage-6"
+  walkthroughLabel="Open Stage 6 walkthrough →"
+/>
+
 Prerequisites: Stage 6 deployed (`apollo-airlines-apps` and `apollo-observability` namespaces active).
 
 ### 0. Schema discovery: verify the `Service` port contract before scraping
@@ -200,23 +212,19 @@ kubectl port-forward -n apollo-observability svc/prometheus 19090:9090
 
 Inspect the raw Prometheus text exposition format directly from a `booking` Pod, then query Prometheus via its HTTP API:
 
-```bash
-kubectl exec -n apollo-airlines-apps deploy/booking -- \
-  wget -qO- http://127.0.0.1:8082/metrics | grep -E '^(# TYPE|http_requests_total|http_request_duration_ms_bucket|db_connections_active)' | head -20
-```
-
-Expected output (values vary per run with cluster uptime, Pod restarts, and probe traffic):
-
-```text
-# TYPE db_connections_active gauge
+<TerminalOutput
+  title="Fetch raw Prometheus metrics from booking Pod"
+  command={`kubectl exec -n apollo-airlines-apps deploy/booking -- \\
+  wget -qO- http://127.0.0.1:8082/metrics | grep -E '^(# TYPE|http_requests_total|http_request_duration_ms_bucket|db_connections_active)' | head -20`}
+  output={`# TYPE db_connections_active gauge
 db_connections_active 1
 # TYPE http_request_duration_ms histogram
 http_request_duration_ms_bucket{method="GET",path="/healthz/ready",service="booking",le="1"} 42
 http_request_duration_ms_bucket{method="GET",path="/healthz/ready",service="booking",le="5"} 48
 http_request_duration_ms_bucket{method="GET",path="/healthz/ready",service="booking",le="+Inf"} 48
 # TYPE http_requests_total counter
-http_requests_total{method="GET",path="/healthz/ready",service="booking",status="200"} 48
-```
+http_requests_total{method="GET",path="/healthz/ready",service="booking",status="200"} 48`}
+/>
 
 Now query fleet-wide request rate and p99 latency from Prometheus:
 
@@ -296,29 +304,41 @@ curl -sG http://localhost:19090/api/v1/query \
 
 ## Self-check questions
 
-<details>
-<summary>1. Why does Apollo's <code>metricsMiddleware</code> use <code>c.FullPath()</code> and map empty paths to <code>"unknown"</code> instead of recording <code>c.Request.URL.Path</code>?</summary>
-
-`c.Request.URL.Path` contains dynamic path parameters such as booking UUIDs (`/api/bookings/7f3c...`) and arbitrary 404 scanner paths (`/wp-admin`, `/etc/passwd`). Recording raw URLs creates a new Prometheus time series for every unique booking ID or scanner probe, causing unbounded cardinality growth and eventually OOMKilling Prometheus. `c.FullPath()` emits the bounded Gin route template (`/api/bookings/:id`), and mapping unmatched routes to `"unknown"` bounds all 404s to a single label value.
-</details>
-
-<details>
-<summary>2. A <code>booking</code> Pod restarts at 14:10 and its <code>http_requests_total</code> counter resets from 12,400 to 0. What happens to <code>rate(http_requests_total[5m])</code> at 14:11?</summary>
-
-`rate()` detects that the sample value decreased relative to the previous sample and automatically adjusts for the counter reset, continuing to report a positive per-second rate without dipping negative. Graphing the raw counter directly would show a misleading cliff drop.
-</details>
-
-<details>
-<summary>3. Your p99 latency graph for <code>booking</code> shows a flat ceiling of exactly <code>5000</code> ms during a database lock storm, even though passengers report 12-second timeouts. Why?</summary>
-
-Apollo's `http_request_duration_ms` histogram defines its highest finite bucket at `le="5000"`. Any request slower than 5000 ms lands in `le="+Inf"`. When more than 1% of requests exceed 5000 ms, `histogram_quantile(0.99, ...)` cannot interpolate against `+Inf` and returns the highest finite upper bound (`5000`).
-</details>
-
-<details>
-<summary>4. A teammate proposes adding <code>trace_id</code> as a label on <code>http_requests_total</code> so Grafana can jump straight from a metric spike to Tempo. Why must you reject this PR?</summary>
-
-Every request has a unique 128-bit `trace_id`. Adding it to a Prometheus counter creates a new time series for every single HTTP request, turning Prometheus into an unbounded per-request event store and exhausting its memory. Instead, keep metrics low-cardinality and use **exemplars** (or time-window narrowing to Tempo + `trace_id` in Loki logs) to bridge from aggregates to individual traces.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: metrics & cardinality"
+  questions={[
+    {
+      question: "Why does Apollo's metricsMiddleware use c.FullPath() (and map unmatched paths to 'unknown') instead of c.Request.URL.Path?",
+      options: [
+        "c.Request.URL.Path is always empty in Gin.",
+        "Raw URLs contain unbounded booking IDs and 404 scanner paths that explode Prometheus TSDB series and OOMKill Prometheus.",
+        "Prometheus rejects slashes inside label values."
+      ],
+      answer: 1,
+      explanation: "Using bounded route templates (/api/bookings/:id) and collapsing 404s to 'unknown' keeps metric cardinality bounded."
+    },
+    {
+      question: "A booking Pod restarts and its http_requests_total counter resets from 12,400 to 0. What does rate(http_requests_total[5m]) report?",
+      options: [
+        "A negative rate spike.",
+        "An accurate positive per-second rate because rate() detects and adjusts for counter resets.",
+        "NaN for the next 24 hours."
+      ],
+      answer: 1,
+      explanation: "PromQL rate() handles counter resets automatically—unlike graphing a raw counter directly."
+    },
+    {
+      question: "Your booking p99 latency graph flatlines at 5000 ms during a DB lock storm even though users see 12s timeouts. Why?",
+      options: [
+        "The highest finite bucket in http_request_duration_ms is le='5000'; when >1% of requests fall in +Inf, histogram_quantile returns 5000.",
+        "Go timers wrap at 5 seconds.",
+        "Prometheus drops samples slower than 5000 ms."
+      ],
+      answer: 0,
+      explanation: "histogram_quantile cannot interpolate inside the unbounded +Inf bucket, so it clamps to the highest finite bucket boundary."
+    }
+  ]}
+/>
 
 ## Where this leads
 

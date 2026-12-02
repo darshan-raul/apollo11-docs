@@ -181,24 +181,32 @@ To practice writing this dual-Service StatefulSet contract yourself before runni
 
 ## Lab: resolve headless DNS with getent hosts across Pod replacement
 
+<LabCard
+  title="Resolve Headless DNS Across StatefulSet Pod Replacement"
+  badge="STAGE 3 LAB"
+  directory="Apollo11/stages/stage3"
+  command="kubectl exec -n apollo-airlines-apps deploy/identity -- getent hosts identity-db-0.identity-db-headless"
+  environment="kind-apollo11 (namespace: apollo-airlines-apps)"
+  duration="15 min"
+  verify="identity-db-0.identity-db-headless updates from old Pod IP to new Pod IP once pg_isready passes."
+  walkthroughTo="/docs/stage-3"
+  walkthroughLabel="Open Stage 3 walkthrough →"
+/>
+
 ### 1. Inspect both DNS records and compare against the Pod IP
 
 Notice why this lab — and `stages/stage3/scripts/verify.sh` — runs `getent hosts` instead of `nslookup` or `dig`: the `identity` container is built on `python:3.12-slim`, which omits `nslookup` and `dig`, whereas `getent hosts` uses glibc's Name Service Switch (NSS) resolver and works in any minimal glibc image to resolve headless Services directly to Pod IPs.
 
 Run lookups from inside `deploy/identity` for the virtual `ClusterIP` Service (`identity-db`), the governing headless Service (`identity-db-headless`, matching `verify.sh`), and the ordinal-specific FQDN (`identity-db-0.identity-db-headless`):
 
-```bash
-kubectl get svc identity-db identity-db-headless -n apollo-airlines-apps
+<TerminalOutput
+  title="Compare ClusterIP vs. Headless DNS resolution"
+  command={`kubectl get svc identity-db identity-db-headless -n apollo-airlines-apps
 kubectl get pod identity-db-0 -n apollo-airlines-apps -o wide
 kubectl exec -n apollo-airlines-apps deploy/identity -- getent hosts identity-db
 kubectl exec -n apollo-airlines-apps deploy/identity -- getent hosts identity-db-headless
-kubectl exec -n apollo-airlines-apps deploy/identity -- getent hosts identity-db-0.identity-db-headless
-```
-
-Expected output:
-
-```text
-NAME                   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+kubectl exec -n apollo-airlines-apps deploy/identity -- getent hosts identity-db-0.identity-db-headless`}
+  output={`NAME                   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
 identity-db            ClusterIP   10.96.142.19   <none>        5432/TCP   10m
 identity-db-headless   ClusterIP   None           <none>        5432/TCP   10m
 
@@ -207,8 +215,8 @@ identity-db-0   1/1     Running   0          10m   10.244.1.15   apollo11-worker
 
 10.96.142.19    identity-db.apollo-airlines-apps.svc.cluster.local
 10.244.1.15     identity-db-headless.apollo-airlines-apps.svc.cluster.local
-10.244.1.15     identity-db-0.identity-db-headless.apollo-airlines-apps.svc.cluster.local
-```
+10.244.1.15     identity-db-0.identity-db-headless.apollo-airlines-apps.svc.cluster.local`}
+/>
 
 `identity-db` resolves to the virtual `CLUSTER-IP` (`10.96.142.19`), whereas both `identity-db-headless` and `identity-db-0.identity-db-headless` resolve directly to `identity-db-0`'s Pod IP (`10.244.1.15`).
 
@@ -266,26 +274,41 @@ The member name stayed `identity-db-0`, but the Pod IP changed (`10.244.1.15` �
 
 ## Check your understanding
 
-<details>
-<summary>1. Why do Apollo's application Services (`identity`, `flight`, `booking`) still connect to `identity-db:5432` instead of `identity-db-0.identity-db-headless:5432`?</summary>
-
-The ordinary `ClusterIP` Service (`identity-db`) already provides a stable virtual IP and short DNS name decoupled from ordinal numbers. Application clients should not hardcode `-0` unless they intentionally need to select a specific cluster member.
-
-</details>
-
-<details>
-<summary>2. What happens to CoreDNS queries for `booking-db-0.booking-db-headless` while `booking-db-0` is starting up and its `pg_isready` readiness probe has not yet succeeded?</summary>
-
-Because `booking-db-headless` uses the default `publishNotReadyAddresses: false`, its EndpointSlice marks the address as not ready and CoreDNS omits the A record until the readiness probe passes.
-
-</details>
-
-<details>
-<summary>3. An engineer runs `kubectl scale statefulset flight-db --replicas=2 -n apollo-airlines-apps` expecting read scaling and failover. What actually happens?</summary>
-
-The StatefulSet controller creates `flight-db-1` with a brand-new, empty PVC `pg-data-flight-db-1`. PostgreSQL runs `initdb` and creates empty tables (no flights seeded, no replication from `flight-db-0`). Meanwhile, the `flight-db` ClusterIP Service load-balances traffic between `flight-db-0` (populated) and `flight-db-1` (empty), causing half of all flight queries to return empty results or fail.
-
-</details>
+<KnowledgeCheck
+  title="Check your understanding: StatefulSets and headless DNS"
+  questions={[
+    {
+      question: "Why do Apollo's application Services still connect to identity-db:5432 instead of identity-db-0.identity-db-headless:5432?",
+      options: [
+        "The ClusterIP Service provides a stable virtual IP decoupled from ordinal numbers.",
+        "Headless Services cannot resolve port 5432.",
+        "PostgreSQL only accepts connections via ClusterIP."
+      ],
+      answer: 0,
+      explanation: "App clients use the stable ClusterIP Service name while StatefulSet peer/admin tools can target specific ordinals via the headless Service."
+    },
+    {
+      question: "What happens to DNS queries for booking-db-0.booking-db-headless while booking-db-0's pg_isready readiness probe is failing?",
+      options: [
+        "CoreDNS returns NXDOMAIN because publishNotReadyAddresses defaults to false.",
+        "CoreDNS returns 127.0.0.1.",
+        "kube-proxy queues the DNS packets."
+      ],
+      answer: 0,
+      explanation: "Only ready endpoints are published to CoreDNS unless publishNotReadyAddresses: true is explicitly set."
+    },
+    {
+      question: "An engineer runs kubectl scale statefulset flight-db --replicas=2 expecting automatic read scaling. What actually happens?",
+      options: [
+        "StatefulSet automatically sets up PostgreSQL streaming replication.",
+        "flight-db-1 starts with a blank empty PVC while the ClusterIP Service balances 50% of queries onto the empty database.",
+        "Kubernetes rejects scaling StatefulSets above 1."
+      ],
+      answer: 1,
+      explanation: "StatefulSet gives each ordinal an independent PVC—replication requires database-level tooling or an operator like CloudNativePG."
+    }
+  ]}
+/>
 
 ## Next
 

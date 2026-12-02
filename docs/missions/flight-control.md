@@ -61,6 +61,18 @@ flowchart TB
 
 Follow the [Stage 4 walkthrough](../stage-4) from `Apollo11/stages/stage4` (including the optional `Apollo11/learner-work/stage4/` author-before-bootstrap exercise on `booking-dep.yaml` + `booking-pdb.yaml`, validated offline with `bash learner-work/stage4/check.sh`).
 
+<LabCard
+  title="Stage 4: Probes, QoS, Scheduling & Disruption Drills"
+  badge="OFFLINE + 149 CHECKS"
+  directory="Apollo11"
+  command="bash learner-work/stage4/check.sh && bash stages/stage4/scripts/apply.sh && bash stages/stage4/scripts/verify.sh"
+  environment="kind-apollo11 (2 worker nodes)"
+  duration="40–45 min"
+  verify="All Pods Guaranteed QoS, spread across workers, PDB active, and verify.sh passes."
+  walkthroughTo="/docs/stage-4"
+  walkthroughLabel="Open Stage 4 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Build & deploy** all 10 upgraded workloads with distinct probe paths, `preStop: sleep 5`, Guaranteed QoS tiers, `LimitRange`/`ResourceQuota`, `PriorityClass`es, `topologySpreadConstraints`, and `PodDisruptionBudget`s.
 - **Inspect** probe configurations, cgroup memory/CPU limits, `qosClass: Guaranteed`, Pod placement across worker nodes, and `PDB` `ALLOWED DISRUPTIONS`.
@@ -68,10 +80,38 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 5 when you can answer these without checking notes:
-
-1. A Pod's `readinessProbe` fails vs its `livenessProbe` fails: what exact action does the kubelet take in each case?
-2. Why does a `preStop: sleep 5` hook prevent `502`/`503` errors during a rolling update, and does that 5-second sleep run *inside* or *in addition to* `terminationGracePeriodSeconds`?
-3. When every container in a Pod sets `requests == limits` for CPU and memory, which QoS class does it receive—and why is QoS not a strict, absolute eviction ladder on its own?
-4. How does `nodeTaintsPolicy: Honor` change `topologySpreadConstraints` math when a worker node is tainted?
-5. A `PodDisruptionBudget` specifies `minAvailable: 1` for a Deployment with 1 ready replica. What happens when `kubectl drain` calls the Eviction API?
+<KnowledgeCheck
+  title="Stage 4 readiness check"
+  questions={[
+    {
+      question: "What action does kubelet take when readinessProbe fails vs. when livenessProbe fails?",
+      options: [
+        "Both restart the container immediately.",
+        "Failing readiness removes the Pod from Service endpoints; failing liveness restarts the container.",
+        "Failing liveness deletes the Deployment."
+      ],
+      answer: 1,
+      explanation: "Readiness gates traffic routing via EndpointSlices; liveness restarts a wedged container."
+    },
+    {
+      question: "How does a preStop: sleep 5 hook run relative to terminationGracePeriodSeconds?",
+      options: [
+        "It runs inside terminationGracePeriodSeconds alongside SIGTERM.",
+        "It runs after terminationGracePeriodSeconds expires.",
+        "It pauses kube-apiserver before deleting the Pod."
+      ],
+      answer: 0,
+      explanation: "preStop consumes part of terminationGracePeriodSeconds (30s in Apollo), giving kube-proxy time to remove the endpoint before SIGTERM stops the server."
+    },
+    {
+      question: "A Deployment has 1 ready replica and a PDB with minAvailable: 1. What happens when kubectl drain calls the Eviction API?",
+      options: [
+        "The Pod is evicted immediately.",
+        "The Eviction API rejects the eviction (HTTP 429) because allowing it would drop below minAvailable.",
+        "The PDB scales the Deployment to 2 automatically."
+      ],
+      answer: 1,
+      explanation: "PodDisruptionBudgets block voluntary evictions that would breach the minimum available replicas."
+    }
+  ]}
+/>

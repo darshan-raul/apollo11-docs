@@ -54,6 +54,18 @@ flowchart LR
 
 Follow the [Stage 3 walkthrough](../stage-3) from `Apollo11/stages/stage3`. The Envoy Gateway + MetalLB access stack from Stage 2 substage 5 carries forward here and remains the baseline for Stages 4–7.
 
+<LabCard
+  title="Stage 3: StatefulSets, PVCs & Recovery Verification"
+  badge="OFFLINE + 70 CHECKS"
+  directory="Apollo11"
+  command="bash learner-work/stage3/check.sh && bash stages/stage3/scripts/apply.sh && bash stages/stage3/scripts/verify.sh"
+  environment="kind-apollo11 (4 StatefulSets + pg-backup CronJob)"
+  duration="35–40 min"
+  verify="PVCs Bound, booking-db-0 replacement preserves bookings, and verify.sh passes."
+  walkthroughTo="/docs/stage-3"
+  walkthroughLabel="Open Stage 3 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Author first (optional offline lab):** Convert `booking-db` to a StatefulSet + PVC + headless Service in `Apollo11/learner-work/stage3/` and validate offline with `bash learner-work/stage3/check.sh`.
 - **Build & deploy** the 4 StatefulSets (`identity-db`, `flight-db`, `booking-db`, `redis`), 1Gi PVCs, headless Services, `booking` `wait-for-booking-db` `initContainer`, idempotent seed Jobs, and the `pg-backup` `CronJob` + `pg-backups` 1Gi `ReadWriteOnce` PVC (`stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`).
@@ -67,12 +79,40 @@ On `kind`, the `standard` `StorageClass` (`rancher.io/local-path` provisioner) c
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 4 when you can explain these without checking notes:
-
-1. Why does `emptyDir` survive a container crash-restart inside a Pod, yet vanish completely when the Pod is deleted and replaced?
-2. How do a `StorageClass`, `PersistentVolumeClaim`, and `PersistentVolume` coordinate under `volumeBindingMode: WaitForFirstConsumer`?
-3. Why can `booking-db-0` have a brand-new Pod UID after deletion while still mounting the exact same `pg-data-booking-db-0` claim?
-4. Why is seeing tables and demo users after a restart *not* proof that passenger bookings were recovered?
-5. How do the data-loss consequences differ between deleting a StatefulSet Pod, deleting its PVC, and destroying the `kind` node?
+<KnowledgeCheck
+  title="Stage 3 readiness check"
+  questions={[
+    {
+      question: "Why does booking-db-0 mount the same PVC even after the Pod is deleted and gets a brand-new UID?",
+      options: [
+        "StatefulSets preserve ordinal names (booking-db-0) and rebind the matching volumeClaimTemplates PVC (pg-data-booking-db-0).",
+        "Kubernetes copies the previous Pod's emptyDir to the new Pod.",
+        "Headless Services cache PostgreSQL tables in memory."
+      ],
+      answer: 0,
+      explanation: "StatefulSet Pods have sticky ordinal identities so booking-db-0 always reattaches pg-data-booking-db-0."
+    },
+    {
+      question: "What does volumeBindingMode: WaitForFirstConsumer prevent?",
+      options: [
+        "Pods from mounting ReadWriteOnce volumes.",
+        "Binding a PV on a different node or zone before the Pod is scheduled.",
+        "Running initdb on container startup."
+      ],
+      answer: 1,
+      explanation: "WaitForFirstConsumer delays PV provisioning until kube-scheduler picks the Pod's node, ensuring topology alignment."
+    },
+    {
+      question: "Why is seeing seed demo users after a restart NOT sufficient proof of booking durability?",
+      options: [
+        "Because seed Jobs or entrypoint scripts recreate demo fixtures on a blank database too.",
+        "Because PostgreSQL disables WAL logs for demo users.",
+        "Because Redis overwrites PostgreSQL on startup."
+      ],
+      answer: 0,
+      explanation: "True durability proof requires writing a post-seed booking, replacing the Pod, and verifying that exact booking still exists."
+    }
+  ]}
+/>
 
 **Start reading:** [Volume lifetimes](../learn/storage/volume-lifetimes).

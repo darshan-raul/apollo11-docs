@@ -250,24 +250,32 @@ flowchart LR
 
 ## Lab: Inspect, crash in place, trigger `ImagePullBackOff`, and delete a bare Pod
 
+<LabCard
+  title="Four-Path Bare Pod Lab on kind-apollo11"
+  badge="IGNITION LAB"
+  directory="Apollo11"
+  command="kubectl apply -f stages/ignition/pod.yaml && kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s"
+  environment="kind-apollo11"
+  duration="15–20 min"
+  verify="In-place crash keeps UID (restarts=1), while deleting bare Pod leaves it NotFound."
+  walkthroughTo="/docs/ignition"
+  walkthroughLabel="Open Ignition walkthrough →"
+/>
+
 Execute all four paths against `stages/ignition/pod.yaml` on `kind-apollo11`.
 
 ### Path A: Apply and climb the 5-rung evidence ladder
 
-```bash
-kubectl apply -f stages/ignition/pod.yaml
+<TerminalOutput
+  title="Apply apollo-shell and confirm Ready"
+  command={`kubectl apply -f stages/ignition/pod.yaml
 kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
-kubectl get pod apollo-shell -o wide
-```
-
-Output (excerpt — Pod IP, worker node, and age vary per run):
-
-```text
-pod/apollo-shell created
+kubectl get pod apollo-shell -o wide`}
+  output={`pod/apollo-shell created
 pod/apollo-shell condition met
 NAME           READY   STATUS    RESTARTS   AGE   IP           NODE              NOMINATED NODE   READINESS GATES
-apollo-shell   1/1     Running   0          6s    10.244.1.9   apollo11-worker   <none>           <none>
-```
+apollo-shell   1/1     Running   0          6s    10.244.1.9   apollo11-worker   <none>           <none>`}
+/>
 
 Inspect events, `containerd` on the assigned worker, and live HTTP behavior:
 
@@ -398,23 +406,41 @@ pod "apollo-shell" deleted
 
 ## Check yourself
 
-<details>
-<summary>Two containers in the same Pod need to communicate. What address do they use, and what constraint applies to their ports?</summary>
-
-They reach each other over `127.0.0.1` (`localhost`) because they share the `pause` sandbox's network namespace. For the same reason, two containers in the same Pod cannot bind the same TCP/UDP port simultaneously.
-</details>
-
-<details>
-<summary><code>kubectl get pod apollo-shell</code> shows <code>RESTARTS: 2</code> and an unchanged <code>metadata.uid</code>. Which component acted, and how do you read the crashed run's logs?</summary>
-
-The node's `kubelet` restarted the exited container inside the same Pod sandbox (`pause` container and IP remained intact). Inspect the prior container's output with `kubectl logs apollo-shell --previous`.
-</details>
-
-<details>
-<summary>A Pod fails with <code>ErrImagePull</code> / <code>ImagePullBackOff</code>. Did <code>kube-scheduler</code> fail?</summary>
-
-No. `ImagePullBackOff` means `kube-scheduler` already bound the Pod to a node (`Scheduled` event present), and `kubelet`/`containerd` failed to pull the container image from the registry.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: Pods and sandboxes"
+  questions={[
+    {
+      question: "Two containers in the same Pod need to communicate. What address do they use, and what port rule applies?",
+      options: [
+        "They use 127.0.0.1 (localhost) and cannot bind the same TCP/UDP port simultaneously.",
+        "They must use a ClusterIP Service and can share port 8080.",
+        "They talk over a Unix socket only."
+      ],
+      answer: 0,
+      explanation: "Containers in one Pod join the same pause network namespace, sharing localhost and a single port space."
+    },
+    {
+      question: "kubectl get pod apollo-shell shows RESTARTS: 2 with an unchanged metadata.uid. How do you read the crashed run's logs?",
+      options: [
+        "kubectl logs apollo-shell --previous",
+        "kubectl describe scheduler",
+        "kubectl get events --all-containers"
+      ],
+      answer: 0,
+      explanation: "kubelet restarted the container inside the same Pod sandbox; --previous retrieves stdout/stderr from the prior container instance."
+    },
+    {
+      question: "A Pod fails with ImagePullBackOff. Did kube-scheduler fail?",
+      options: [
+        "Yes—scheduler could not find a node.",
+        "No—scheduler already assigned a node; kubelet/containerd failed to pull the image.",
+        "No—etcd rejected the Pod YAML."
+      ],
+      answer: 1,
+      explanation: "Look at Events: Scheduled succeeded before kubelet reported ErrImagePull / ImagePullBackOff."
+    }
+  ]}
+/>
 
 ## Where this leads
 

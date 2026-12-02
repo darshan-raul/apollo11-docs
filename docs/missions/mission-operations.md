@@ -66,6 +66,18 @@ flowchart LR
 
 Follow the [Stage 6 walkthrough](../stage-6) from `Apollo11/stages/stage6`.
 
+<LabCard
+  title="Stage 6: Observability Stack, Ordered Signals & Fault Drill"
+  badge="OFFLINE + 212 CHECKS"
+  directory="Apollo11"
+  command="bash learner-work/stage6/check.sh && bash stages/stage6/scripts/apply.sh --env dev --mode helm && bash stages/stage6/scripts/signals-lab.sh"
+  environment="kind-apollo11 (apollo-airlines-apps + apollo-observability)"
+  duration="40–45 min"
+  verify="5 ServiceMonitors UP, ordered metrics/logs/traces verified, and signals-lab.sh passes."
+  walkthroughTo="/docs/stage-6"
+  walkthroughLabel="Open Stage 6 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Author first (optional offline lab):** Write a `ServiceMonitor` and `PrometheusRule` in `Apollo11/learner-work/stage6/` and validate them with `promtool test rules` and `bash learner-work/stage6/check.sh`.
 - **Build & deploy** the instrumented Apollo services plus the `apollo-observability` stack (Prometheus Operator v0.93.0, Prometheus, Alertmanager, Blackbox Exporter, Grafana, OTel Collector, Tempo, Loki, and Alloy) via Helm (212 checks) or Kustomize (201 checks).
@@ -74,10 +86,38 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 7 when you can answer these without checking notes:
-
-1. You need (a) the 95th-percentile booking latency over 5 minutes, (b) the exact SQL error message from one failed request, and (c) which downstream hop consumed 80% of a single request's time. Which signal answers each?
-2. Between a `ServiceMonitor` and `Prometheus`, which object actually sends the HTTP `GET /metrics` scrape request, and what does the other one do?
-3. When a Prometheus alert fires and reaches Alertmanager, does Alertmanager remediate the cluster? What is its actual job?
-4. What happens to a distributed trace if `booking` opens a new outbound HTTP request to `flight` without forwarding the incoming `traceparent` header?
-5. Why does Stage 6 install Prometheus Operator CRDs from a bundle outside the Helm chart rather than embedding them inside the chart?
+<KnowledgeCheck
+  title="Stage 6 readiness check"
+  questions={[
+    {
+      question: "Between a ServiceMonitor and Prometheus, which object actually sends the HTTP GET /metrics scrape request?",
+      options: [
+        "ServiceMonitor scrapes Pods directly.",
+        "Prometheus performs the HTTP scrape; ServiceMonitor is declarative discovery configuration watched by Prometheus Operator.",
+        "Grafana Alloy scrapes /metrics and pushes them to Tempo."
+      ],
+      answer: 1,
+      explanation: "Prometheus Operator translates matching ServiceMonitor specs into Prometheus scrape_configs; Prometheus executes the scrape."
+    },
+    {
+      question: "What happens to a distributed trace if booking calls flight without forwarding the W3C traceparent header?",
+      options: [
+        "Tempo stitches both spans automatically by timestamp.",
+        "flight starts an unrelated root trace instead of a child span under booking's trace_id.",
+        "OpenTelemetry Collector drops the HTTP request."
+      ],
+      answer: 1,
+      explanation: "Without traceparent context propagation, downstream spans lack the parent trace_id and span_id."
+    },
+    {
+      question: "When a Prometheus alert fires and reaches Alertmanager, what is Alertmanager's job?",
+      options: [
+        "Restarting unhealthy Pods automatically.",
+        "Deduplicating, grouping, silencing, and routing notifications to receivers.",
+        "Rewriting PromQL queries."
+      ],
+      answer: 1,
+      explanation: "Alertmanager handles alert routing, grouping, inhibition, and silences—not cluster remediation."
+    }
+  ]}
+/>

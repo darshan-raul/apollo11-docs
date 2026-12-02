@@ -63,6 +63,18 @@ flowchart TB
 
 Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 
+<LabCard
+  title="Stage 1: Deploy Apollo Airlines & Author Offline Manifests"
+  badge="OFFLINE + LIVE"
+  directory="Apollo11"
+  command="bash learner-work/stage1/check.sh && bash stages/stage1/scripts/apply.sh && bash stages/stage1/scripts/verify.sh"
+  environment="kind-apollo11 (namespace: apollo-airlines)"
+  duration="30–40 min"
+  verify="Offline manifests pass check.sh, all 10 workloads Ready, and verify.sh passes."
+  walkthroughTo="/docs/stage-1"
+  walkthroughLabel="Open Stage 1 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Author first (optional offline lab):** Practice writing `booking-cm.yaml`, `booking-dep.yaml`, and `booking-svc.yaml` (`type: ClusterIP`) from scratch in `Apollo11/learner-work/stage1/` and validate them offline with `bash learner-work/stage1/check.sh`.
 - **Build & deploy** all 35 manifests (42 resources) with `scripts/apply.sh`, loading all 6 non-root images into `kind` and running the 3 strict init Jobs.
@@ -80,10 +92,48 @@ After the walkthrough, and **before you tear Stage 1 down**, learn the daily ope
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 2 when you can answer these without checking notes:
-
-1. Labels vs `ownerReferences`: which field actually makes a Pod owned by a specific ReplicaSet?
-2. When `booking` is deleted and replaced by its Deployment, which of these change and which stay stable: Pod name, Pod IP, Service ClusterIP, Service DNS name?
-3. Why is database seeding implemented as a Kubernetes `Job` rather than a `Deployment`?
-4. What does `kubectl rollout undo deployment/booking` restore, and what database writes can it never undo?
-5. Why does deleting a `booking-db` Pod in Stage 1 lose reservations even though the `booking-db` Service keeps answering?
+<KnowledgeCheck
+  title="Stage 1 readiness check"
+  questions={[
+    {
+      question: "Which field actually establishes ownership of a Pod by a specific ReplicaSet?",
+      options: [
+        "metadata.labels alone",
+        "metadata.ownerReferences (backed by matching labels)",
+        "spec.serviceAccountName"
+      ],
+      answer: 1,
+      explanation: "Selectors match labels, while metadata.ownerReferences records the owning controller UID for lifecycle and garbage collection."
+    },
+    {
+      question: "When a booking Pod is deleted and replaced by its Deployment, what stays stable?",
+      options: [
+        "Pod name and Pod IP",
+        "The booking Service ClusterIP and DNS name",
+        "The container's ephemeral writable layer"
+      ],
+      answer: 1,
+      explanation: "The replacement Pod gets a new name and IP, while the ClusterIP Service keeps its stable virtual IP and DNS name."
+    },
+    {
+      question: "Why is database initialization implemented as a Job rather than a Deployment?",
+      options: [
+        "Jobs run finite work to completion (exit 0), whereas Deployments restart exited containers forever.",
+        "Deployments cannot mount ConfigMaps.",
+        "Jobs bypass etcd persistence."
+      ],
+      answer: 0,
+      explanation: "Schema creation and seeding should execute once to completion rather than looping in a Deployment."
+    },
+    {
+      question: "What does deleting a booking-db Pod in Stage 1 lose, even though the Service stays reachable?",
+      options: [
+        "Nothing—ClusterIP Services store database rows.",
+        "All passenger bookings written after seeding, because Stage 1 databases still use emptyDir.",
+        "The Deployment YAML manifest."
+      ],
+      answer: 1,
+      explanation: "emptyDir is tied to the Pod's lifetime; replacing the Pod creates a fresh empty database."
+    }
+  ]}
+/>

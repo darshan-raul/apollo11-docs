@@ -1,0 +1,46 @@
+.bottomBar {
+  margin-top: 2.25rem;
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface-muted);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.actionBtn {
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 0.42rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface);
+  color: var(--apollo-ink);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.actionBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.actionBtnDone {
+  background: var(--apollo-success-soft);
+  border-color: var(--apollo-success);
+  color: var(--apollo-success);
+}
+
+.improveLink {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--apollo-ink-muted);
+}
+
+.improveLink:hover {
+  color: var(--apollo-accent);
+}

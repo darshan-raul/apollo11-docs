@@ -59,6 +59,18 @@ flowchart LR
 1. **Prepare your environment:** Complete [Prepare your launchpad](../labs/setup) to verify Docker, Compose, and local tooling.
 2. **Run the lab:** Follow the [Launchpad walkthrough](../launchpad) from `Apollo11/stages/launchpad`.
 
+<LabCard
+  title="Launchpad: Boot & Verify Apollo Airlines with Compose"
+  badge="74 CHECKS"
+  directory="Apollo11/stages/launchpad"
+  command="docker compose up -d --build && bash scripts/verify.sh"
+  environment="Docker Engine + Compose v2"
+  duration="20–30 min"
+  verify="All 10 containers healthy, 74/74 checks pass, and bookings survive booking-db restart."
+  walkthroughTo="/docs/launchpad"
+  walkthroughLabel="Open Launchpad walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Build & deploy** all 10 Apollo components with `docker compose up -d --build` and verify container hardening (`scripts/verify.sh` runs 74 checks).
 - **Inspect** container processes, bridge DNS resolution, JWT propagation from `booking` to `identity` and `flight`, and Prometheus `/metrics` output.
@@ -67,10 +79,48 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Ignition when you can answer these without checking notes:
-
-1. If you rebuild the `booking` image while the old container is running, does the running process change? What must happen for the new layer to execute?
-2. Which Apollo data survives `docker compose down`, and which command actually deletes the PostgreSQL named volumes?
-3. Why does the React `frontend` call `localhost:8080`, while `booking` calls `identity:8080` inside the same stack?
-4. Name one failure condition that causes `booking` to return `200` on `/healthz` and `503` on `/readyz`.
-5. Why does Launchpad keep Dozzle behind an optional `tools` profile even when the Docker socket is mounted read-only?
+<KnowledgeCheck
+  title="Launchpad readiness check"
+  questions={[
+    {
+      question: "If you rebuild the booking image while the old container is running, what happens to the running process?",
+      options: [
+        "The running container automatically hot-reloads the new binary.",
+        "Nothing changes until the old container is stopped and recreated from the new image.",
+        "Docker updates the container's read-only layer in place."
+      ],
+      answer: 1,
+      explanation: "Running containers keep using their original image layers until recreated (e.g., via docker compose up -d --build)."
+    },
+    {
+      question: "Which command actually deletes PostgreSQL named volumes and wipes persisted bookings?",
+      options: [
+        "docker compose stop",
+        "docker compose down",
+        "docker compose down -v"
+      ],
+      answer: 2,
+      explanation: "docker compose down removes containers and networks, but named volumes survive until -v is passed."
+    },
+    {
+      question: "Why does the React frontend call localhost:8080 while booking calls identity:8080?",
+      options: [
+        "The browser executes on the host outside Compose's bridge network, whereas booking resolves service DNS inside Compose.",
+        "NGINX rewrites identity:8080 into localhost:8080 automatically.",
+        "Go services cannot bind to localhost."
+      ],
+      answer: 0,
+      explanation: "Browser code runs on the user's host machine and needs published host ports; backend containers share Compose's internal DNS."
+    },
+    {
+      question: "Which failure causes booking to return 200 on /healthz while returning 503 on /readyz?",
+      options: [
+        "The booking process itself panicked and exited.",
+        "booking-db is stopped or unreachable while the booking HTTP process stays alive.",
+        "The frontend container failed to start."
+      ],
+      answer: 1,
+      explanation: "/healthz checks liveness of the booking process, while /readyz verifies downstream dependencies such as booking-db."
+    }
+  ]}
+/>

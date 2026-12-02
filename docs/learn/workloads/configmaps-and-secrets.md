@@ -181,26 +181,31 @@ metadata:
 
 ## Lab: inspect base64 Secrets, mutate a ConfigMap live, and force a rollout restart
 
+<LabCard
+  title="Stage 1 Env Wiring, Base64 Decode & Rollout Restart Lab"
+  badge="STAGE 1 LAB"
+  directory="Apollo11"
+  command={`kubectl get deploy booking -n apollo-airlines -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{" <- "}{.valueFrom}{"\\n"}{end}'`}
+  environment="kind-apollo11 (namespace: apollo-airlines)"
+  duration="15 min"
+  verify="Live ConfigMap mutation leaves running env-demo Pod at v1 until rollout restart produces v2."
+  walkthroughTo="/docs/stage-1"
+  walkthroughLabel="Open Stage 1 walkthrough →"
+/>
+
 This lab follows the `STAGE1_ENV_PROBE` pattern from `stages/stage1/README.md` (Break 3).
 
 ### 1. Inspect `booking` env wiring and decode a Secret
 
-```bash
-# 1. Inspect how booking maps env vars from ConfigMaps and Secrets
-kubectl get deploy booking -n apollo-airlines \
-  -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{" <- "}{.valueFrom}{"\n"}{end}'
-
-# 2. Prove Secret .data is base64-encoded, not encrypted
-kubectl get secret apollo-airlines-secrets -n apollo-airlines \
+<TerminalOutput
+  title="Inspect booking envFrom/valueFrom & base64 Secret"
+  command={`kubectl get deploy booking -n apollo-airlines \\
+  -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{" <- "}{.valueFrom}{"\\n"}{end}'
+kubectl get secret apollo-airlines-secrets -n apollo-airlines \\
   -o jsonpath='{.data.POSTGRES_PASSWORD}'; echo
-kubectl get secret apollo-airlines-secrets -n apollo-airlines \
-  -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d; echo
-```
-
-Expected output:
-
-```text
-POSTGRES_PASSWORD <- {"secretKeyRef":{"key":"POSTGRES_PASSWORD","name":"apollo-airlines-secrets"}}
+kubectl get secret apollo-airlines-secrets -n apollo-airlines \\
+  -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d; echo`}
+  output={`POSTGRES_PASSWORD <- {"secretKeyRef":{"key":"POSTGRES_PASSWORD","name":"apollo-airlines-secrets"}}
 DATABASE_URL <-
 FLIGHT_SERVICE_URL <- {"configMapKeyRef":{"key":"FLIGHT_SERVICE_URL","name":"apollo-airlines-config"}}
 IDENTITY_SERVICE_URL <- {"configMapKeyRef":{"key":"IDENTITY_SERVICE_URL","name":"apollo-airlines-config"}}
@@ -209,8 +214,8 @@ JWT_SECRET <- {"secretKeyRef":{"key":"JWT_SECRET","name":"apollo-airlines-secret
 PORT <- {"configMapKeyRef":{"key":"PORT_BOOKING","name":"apollo-airlines-config"}}
 
 cG9zdGdyZXM=
-postgres
-```
+postgres`}
+/>
 
 ### 2. Break: mutate `apollo-airlines-config` and watch a running Pod keep stale values
 
@@ -308,23 +313,41 @@ configmap/apollo-airlines-config replaced
 
 ## Check your understanding
 
-<details>
-<summary>1. You rotate <code>JWT_SECRET</code> in <code>apollo-airlines-secrets</code>. Why do existing <code>booking</code> and <code>identity</code> Pods keep using the old key, and what does <code>kubectl rollout undo</code> do?</summary>
-
-Both Pods read `JWT_SECRET` via `env[].valueFrom.secretKeyRef`, copied once at container startup. Editing the Secret does not change `spec.template`, so no rollout runs. `kubectl rollout undo` only restores the previous `spec.template` and launches new Pods that read the **new** `JWT_SECRET`—it never reverts Secrets. Run `kubectl rollout restart deploy/identity deploy/booking -n apollo-airlines` to pick up the rotated key.
-</details>
-
-<details>
-<summary>2. In <code>booking-dep.yaml</code>, why is <code>POSTGRES_PASSWORD</code> listed before <code>DATABASE_URL</code>?</summary>
-
-Kubernetes evaluates `$(VAR_NAME)` expansion in `env[].value` sequentially from top to bottom. Listing `POSTGRES_PASSWORD` first ensures `kubelet` substitutes the decoded password into `DATABASE_URL` instead of passing the literal string `$(POSTGRES_PASSWORD)` to the Postgres driver.
-</details>
-
-<details>
-<summary>3. If a Pod mounts <code>apollo-airlines-config</code> using <code>subPath: app.conf</code>, will an edit to the ConfigMap appear inside the container after 2 minutes?</summary>
-
-No. Live ConfigMap volume updates rely on `kubelet` atomically swapping the `..data` directory symlink. A `subPath` mount bind-mounts a single file inode directly, bypassing directory symlink updates until the Pod is recreated.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: ConfigMaps and Secrets"
+  questions={[
+    {
+      question: "You rotate JWT_SECRET in apollo-airlines-secrets. Why do existing booking and identity Pods keep using the old key?",
+      options: [
+        "They read JWT_SECRET via env[].valueFrom, which is copied once at container startup; run kubectl rollout restart to pick up the new key.",
+        "Kubernetes Secrets are immutable once created.",
+        "etcd caches old Secret values for 24 hours."
+      ],
+      answer: 0,
+      explanation: "Linux process environ does not live-reload when a Secret changes, and editing a Secret does not trigger a Deployment rollout."
+    },
+    {
+      question: "In booking-dep.yaml, why must POSTGRES_PASSWORD appear before DATABASE_URL in containers[].env?",
+      options: [
+        "Secrets must always precede ConfigMaps alphabetically.",
+        "kubelet evaluates $(VAR_NAME) substitution strictly top-to-bottom.",
+        "Go reads environment variables in reverse order."
+      ],
+      answer: 1,
+      explanation: "If DATABASE_URL appears first, $(POSTGRES_PASSWORD) is passed literally instead of being substituted."
+    },
+    {
+      question: "If a Pod mounts apollo-airlines-config using subPath: app.conf, will an edit to the ConfigMap appear inside the container after 2 minutes?",
+      options: [
+        "Yes—kubelet updates all ConfigMap mounts automatically.",
+        "No—subPath bind-mounts a single file inode directly, bypassing ..data symlink swaps until Pod recreation.",
+        "Only if restartPolicy is Always."
+      ],
+      answer: 1,
+      explanation: "Directory mounts update via atomic ..data symlink rotation; subPath mounts never live-update."
+    }
+  ]}
+/>
 
 ---
 

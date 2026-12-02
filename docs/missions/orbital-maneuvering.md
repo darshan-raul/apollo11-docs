@@ -52,6 +52,18 @@ flowchart LR
 
 Follow the [Stage 7 walkthrough](../stage-7) from `Apollo11/stages/stage7`.
 
+<LabCard
+  title="Stage 7: Redis Cache-Aside, HPA Scaling & k6 Baseline"
+  badge="OFFLINE + 227 CHECKS"
+  directory="Apollo11"
+  command="bash learner-work/stage7/check.sh && bash stages/stage7/scripts/apply.sh --env dev --mode helm && bash stages/stage7/scripts/scaling-lab.sh"
+  environment="kind-apollo11 (metrics-server + HPA + Redis + k6)"
+  duration="35–45 min"
+  verify="X-Cache HITs verified, HPA scales search under k6 load, and Redis outage degrades gracefully."
+  walkthroughTo="/docs/stage-7"
+  walkthroughLabel="Open Stage 7 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Author first (optional offline lab):** Write `search-hpa.yaml` in `Apollo11/learner-work/stage7/` and validate it offline with `bash learner-work/stage7/check.sh`.
 - **Build & deploy** the upgraded `search` service with Redis cache-aside, `metrics-server`, `search-hpa`, `PriorityClass`es, and (outside dev) `search-vpa` (`updateMode: "Off"`) via Helm (227 checks) or Kustomize (216 checks).
@@ -61,10 +73,38 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Command Module when you can answer these without checking notes:
-
-1. Which baseline metrics must you capture *before* enabling caching or an HPA so you can prove your change actually helped?
-2. Compare adding a Redis cache-aside layer vs adding more `search` replicas: which one reduces work done per request, and which one increases aggregate capacity?
-3. Given an HPA targeting 50% CPU utilization on a Pod requesting `100m` CPU currently using `150m`, how many replicas does the HPA formula compute—and how does the downscale stabilization window avoid thrashing (without being a fixed sleep)?
-4. Why does Apollo configure VPA in `updateMode: "Off"` when an HPA is already scaling `search` on CPU?
-5. What happens to `GET /api/search` requests if `redis-0` becomes unreachable in Stage 7?
+<KnowledgeCheck
+  title="Stage 7 readiness check"
+  questions={[
+    {
+      question: "An HPA targets 50% CPU on a Pod requesting 100m CPU that is currently using 150m across 1 replica. How many replicas does the HPA formula compute?",
+      options: [
+        "2 replicas",
+        "3 replicas (ceil(1 * (150 / 50)) = 3)",
+        "5 replicas"
+      ],
+      answer: 1,
+      explanation: "Utilization is 150m / 100m = 150%. Desired = ceil(1 * 150 / 50) = 3 replicas."
+    },
+    {
+      question: "Why does Apollo set VPA updateMode: 'Off' whenever CPU HPA is active on search?",
+      options: [
+        "VPA in Auto mode changes CPU requests, which shifts HPA's utilization denominator and causes the two controllers to fight each other.",
+        "metrics-server cannot report memory to VPA.",
+        "HPA only runs when VPA CRDs are absent."
+      ],
+      answer: 0,
+      explanation: "In Off mode, VPA generates right-sizing recommendations for humans to review in Git without mutating requests under HPA."
+    },
+    {
+      question: "What happens to GET /api/search if redis-0 becomes unreachable in Stage 7?",
+      options: [
+        "search crashes with CrashLoopBackOff.",
+        "search fails open: logs/traces the Redis error and falls back to querying flight directly.",
+        "Envoy Gateway drops /api/search traffic immediately."
+      ],
+      answer: 1,
+      explanation: "Cache-aside is designed to degrade gracefully—a cache outage reduces speed rather than breaking search availability."
+    }
+  ]}
+/>

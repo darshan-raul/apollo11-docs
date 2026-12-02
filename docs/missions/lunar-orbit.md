@@ -62,12 +62,52 @@ flowchart LR
 - **Stage 9 requires a portability comparison:** After the AWS/EKS lifecycle and Velero restore rehearsal, Stage 9 concludes with a required **EKS-to-GKE architecture and manifest portability analysis** (hands-on GKE deployment is optional).
 - **Inspect the current boundary:** Review the unverified [EKS prototype boundary](../eks) (`stages/eks/`, research input only based on Stage 2 substage 5 + Stage 3) and the planned [Stage 9 capstone scope](../stage-9) (`stages/stage9/` contains `README.md` only) before running any cloud provisioning.
 
+<LabCard
+  title="Stage 9 (Planned): Inspect EKS Prototype Boundary"
+  badge="PLANNED · PROTOTYPE"
+  directory="Apollo11/stages/eks"
+  command="cat stages/stage9/README.md && ls -la stages/eks/"
+  environment="Architecture review (no live AWS apply until Stage 9 rebuild)"
+  duration="15–20 min"
+  verify="Understand local-to-cloud substitutions, AZ-pinned EBS limits, and ownership-scoped teardown."
+  walkthroughTo="/docs/eks"
+  walkthroughLabel="Inspect EKS prototype boundary →"
+/>
+
 ## Readiness gate: before you move on
 
-You are ready for the final Capstone when you can answer these without checking notes:
-
-1. Which three `kind`-specific components from Stages 2–3 are replaced by cloud-native equivalents on AWS EKS?
-2. Why can an EBS-backed `booking-db-0` Pod fail to reschedule onto a healthy worker node in a *different* Availability Zone?
-3. During a managed EKS minor-version upgrade, what order do control plane and worker nodes upgrade in, and how do Stage 4 `PodDisruptionBudget`s interact with node draining?
-4. What concrete evidence proves a Velero backup of Apollo Airlines is actually usable for disaster recovery?
-5. Why can running `terraform destroy` fail—or leave billable orphans behind—if Kubernetes `LoadBalancer` Services and PVCs were not deleted first?
+<KnowledgeCheck
+  title="Lunar Orbit readiness check"
+  questions={[
+    {
+      question: "Why can an EBS-backed booking-db-0 Pod fail to reschedule onto a healthy worker node in a different Availability Zone?",
+      options: [
+        "EBS volumes are zonal resources—a Pod mounting an AZ-a volume can only schedule onto nodes in AZ-a.",
+        "PostgreSQL refuses to boot in another AZ.",
+        "kube-scheduler ignores PVCs during node filtering."
+      ],
+      answer: 0,
+      explanation: "EBS CSI volumes are pinned to a single Availability Zone, constraining where StatefulSet Pods mounting that PVC can run."
+    },
+    {
+      question: "What concrete evidence proves a Velero backup of Apollo Airlines actually works for disaster recovery?",
+      options: [
+        "Seeing velero backup get report Phase: Completed.",
+        "Restoring the snapshot into a fresh namespace/cluster and verifying historical bookings via booking's API.",
+        "Checking that S3 bucket versioning is enabled."
+      ],
+      answer: 1,
+      explanation: "A backup is only proven once an end-to-end restore into a clean environment passes application-level checks."
+    },
+    {
+      question: "Why can running terraform destroy fail or leave billable orphans if Kubernetes LoadBalancer Services and PVCs were not deleted first?",
+      options: [
+        "Kubernetes controllers provisioned AWS NLBs/ALBs and EBS volumes outside Terraform state, blocking VPC/subnet deletion.",
+        "Terraform deletes S3 buckets before EKS.",
+        "EKS Pod Identity blocks IAM cleanup."
+      ],
+      answer: 0,
+      explanation: "Out-of-band cloud resources created by Kubernetes controllers hold ENIs/dependencies on VPC subnets and incur ongoing charges."
+    }
+  ]}
+/>

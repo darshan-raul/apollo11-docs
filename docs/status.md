@@ -4,11 +4,11 @@ title: "Mission Status — Where Apollo Stands"
 
 # Mission status
 
-- **Documentation source revision:** `23e6513d5b414fd1811a4b8c7f944ab469b711b2` (2026-11-22 alignment).
+- **Documentation source revision:** `18c887e6c2dde6f86cccc521686c636d0e3c3f34` (`18c887e` alignment).
 - Prepare the [pinned workspace](./labs/setup#prepare-the-verified-workspace).
-- Source of gap status: [`GAPS_TRACKER.md`](https://github.com/darshan-raul/Apollo11/blob/23e6513d5b414fd1811a4b8c7f944ab469b711b2/GAPS_TRACKER.md).
+- Source of gap status: [`docs/maintainers/GAPS_TRACKER.md`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/docs/maintainers/GAPS_TRACKER.md).
 - This docs revision was checked statically and built; it does not constitute a new cluster run.
-- **Evidence boundary:** the latest recorded live runs are from 2026-10-24, on code before the November 21–22 fixes (`9a1dcea`, `23e6513`). Those fixes — Secret-based `DATABASE_URL`s in Stages 1–4, script `--context`/`--help` handling, Stage 2 transition clean-up, Stage 3 apply ordering and Redis/seed fixes, Stage 4–7 code, verifier and Argo CD fixes — have not had a fresh lifecycle yet. Use each verifier's own summary, not the counts below, as the pass mark.
+- **Evidence boundary:** the latest recorded live runs are from 2026-10-24, on code before the November 21–22 fixes (`9a1dcea`, `23e6513`, `18c887e`). Those changes — Stage 1 `ClusterIP` alignment and `port-forward` flow, Stage 2 `08`/`09` `HTTPRoute`s and `fault-drill.sh`, Stage 3 `pg-backup` CronJob and Redis/seed fixes, Stage 4 `LimitRange`/`ResourceQuota` and `fault-drill.sh`, Stage 5 `release-lab.sh`/`compare-lab.sh`, Stage 6 `SIGNALS.md` and `fault-drill.sh`, `learner-work/` Author-Before-Bootstrap labs, `docs/maintainers/` relocation, and pruned legacy Stage 9–11 scaffolding — have not had a fresh cluster lifecycle yet. Use each verifier's own summary, not the counts below, as the pass mark.
 
 | Area | Recorded evidence and boundary | Do |
 |---|---|---|
@@ -28,8 +28,8 @@ title: "Mission Status — Where Apollo Stands"
 | Stage 10 | CloudNativePG and Falco have live evidence and teardown; other missions planned | Follow [the optional catalog](./stage-10) |
 | Stage 11 | Planned specializations | Read [Stage 11](./stage-11) |
 
-The [October 24 evidence](https://github.com/darshan-raul/Apollo11/tree/23e6513d5b414fd1811a4b8c7f944ab469b711b2/verification-runs)
-(`g1b`–`g1f`, `g15`, `g17`, `g21`, `g22`, `g27`, `g2a`) records successful
+The [October 24 evidence](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/docs/maintainers/verification-runs)
+(`g1b`–`g1f`, `g15`, `g17`, `g21`, `g22`, `g27`, `g2a`, including [`fix-2026-10-22`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/docs/maintainers/verification-runs/fix-2026-10-22/README.md)) records successful
 reruns alongside failed attempts and their fixes. The G1 lifecycle gap remains
 in progress; old counts alone do not close it. Conceptual chapters stand alone,
 and runnable commands require the matching snapshot.

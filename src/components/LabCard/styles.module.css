@@ -1,0 +1,119 @@
+.card {
+  margin: 1.5rem 0;
+  padding: 1.15rem 1.25rem;
+  border-radius: 12px;
+  border: 1px solid var(--apollo-border);
+  border-left: 4px solid var(--apollo-accent);
+  background: var(--apollo-surface-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.kickerRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.kicker {
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--apollo-accent);
+}
+
+.badge {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background: var(--apollo-accent-soft);
+  color: var(--apollo-accent);
+  border: 1px solid var(--apollo-accent-border);
+}
+
+.title {
+  margin: 0 !important;
+  font-size: 1.08rem !important;
+  color: var(--apollo-ink);
+}
+
+.metaRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  font-size: 0.82rem;
+  color: var(--apollo-ink-muted);
+}
+
+.metaItem code {
+  font-size: 0.8rem;
+}
+
+.commandWrap {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--apollo-surface);
+  border: 1px solid var(--apollo-border);
+  border-radius: 8px;
+  padding: 0.7rem 0.85rem;
+}
+
+.commandPre {
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  overflow-x: auto;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  flex: 1;
+}
+
+.copyBtn {
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.28rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface-muted);
+  color: var(--apollo-ink);
+  cursor: pointer;
+}
+
+.copyBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  font-size: 0.86rem;
+}
+
+.verify {
+  margin: 0 !important;
+  color: var(--apollo-ink-muted);
+}
+
+.walkthroughLink {
+  font-weight: 600;
+  white-space: nowrap;
+}

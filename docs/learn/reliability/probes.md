@@ -180,25 +180,33 @@ kubectl apply -f stages/stage4/k8s/apps/booking/booking-dep.yaml --dry-run=serve
 
 ## Lab: decouple readiness from liveness on booking
 
+<LabCard
+  title="Decouple Readiness from Liveness & Run Offline Probe Lab"
+  badge="STAGE 4 LAB"
+  directory="Apollo11"
+  command="bash learner-work/stage4/check.sh && kubectl scale statefulset booking-db -n apollo-airlines-apps --replicas=0"
+  environment="kind-apollo11 (namespace: apollo-airlines-apps)"
+  duration="15 min"
+  verify="booking Pods drop to 0/1 Running (RESTARTS=0, EndpointSlice empty) and recover cleanly when booking-db returns."
+  walkthroughTo="/docs/stage-4"
+  walkthroughLabel="Open Stage 4 walkthrough →"
+/>
+
 ### 1. Inspect active probe definitions and ready endpoints
 
-```bash
-kubectl describe pod -n apollo-airlines-apps -l app=booking | grep -E 'Name:|Liveness:|Readiness:|Startup:|Restart Count:'
-kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking
-```
-
-Expected output:
-
-```text
-Name:             booking-6d8f9c7b4-k2p9x
+<TerminalOutput
+  title="Inspect booking startup, liveness, and readiness probes"
+  command={`kubectl describe pod -n apollo-airlines-apps -l app=booking | grep -E 'Name:|Liveness:|Readiness:|Startup:|Restart Count:'
+kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking`}
+  output={`Name:             booking-6d8f9c7b4-k2p9x
     Restart Count:  0
     Liveness:       http-get http://:8082/healthz/live delay=15s timeout=1s period=10s #success=1 #failure=3
     Readiness:      http-get http://:8082/healthz/ready delay=5s timeout=1s period=5s #success=1 #failure=3
     Startup:        http-get http://:8082/healthz/startup delay=0s timeout=1s period=5s #success=1 #failure=6
 ...
 NAME            ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
-booking-9x4k2   IPv4          8082    10.244.1.14,10.244.2.19   12m
-```
+booking-9x4k2   IPv4          8082    10.244.1.14,10.244.2.19   12m`}
+/>
 
 ### 2. Break: stop `booking-db` and observe readiness vs. liveness
 
@@ -270,29 +278,41 @@ To practice writing these probes before bootstrapping, upgrade `learner-work/sta
 
 ## Check your understanding
 
-<details>
-<summary>1. A service takes up to 45 seconds to warm caches on cold start. Its <code>startupProbe</code> has <code>initialDelaySeconds: 0</code>, <code>periodSeconds: 5</code>, <code>failureThreshold: 6</code>. What happens on every boot?</summary>
-
-The startup budget is `0 + (5 × 6) = 30s`, which is shorter than the 45-second cold start. At ~30 seconds, the kubelet kills and restarts the container before initialization finishes, trapping the Pod in `CrashLoopBackOff`. Raising `failureThreshold` to at least `12` (60s budget) fixes it.
-</details>
-
-<details>
-<summary>2. During a 2-minute <code>booking-db</code> maintenance restart, <code>booking</code> Pods show <code>0/1 Running</code> and <code>RESTARTS: 0</code>. Is Kubernetes failing to self-heal?</summary>
-
-No—this is the exact intended behavior. `/healthz/ready` failed and removed `booking` from the EndpointSlice so Envoy Gateway stopped routing requests to it, while `/healthz/live` stayed `200` so the kubelet did not wastefully restart healthy Go processes. Once `booking-db` returns, `booking` becomes `1/1 Ready` automatically.
-</details>
-
-<details>
-<summary>3. Why does <code>booking-db</code> use <code>exec: ["pg_isready", ...]</code> instead of <code>tcpSocket</code> on port 5432?</summary>
-
-A `tcpSocket` probe succeeds as soon as the kernel accepts a TCP handshake on port `5432`, even while PostgreSQL is still in crash-recovery mode and rejecting SQL connections. `pg_isready` verifies that the PostgreSQL postmaster is actually accepting database connections.
-</details>
-
-<details>
-<summary>4. You deploy a new version of <code>booking</code> with a bug in <code>/healthz/ready</code> that always returns <code>503</code>. What happens during the Deployment rolling update?</summary>
-
-The new ReplicaSet creates a Pod that passes `startupProbe` and `livenessProbe` (`Running`), but never becomes `Ready` (`0/1`). Because the Deployment controller waits for the new Pod to be `Ready` before scaling down the old ReplicaSet, the rollout stalls while the existing healthy Pods continue serving traffic.
-</details>
+<KnowledgeCheck
+  title="Check your understanding: Kubernetes probes"
+  questions={[
+    {
+      question: "A service takes 45 seconds to warm caches on cold start. Its startupProbe has initialDelaySeconds: 0, periodSeconds: 5, failureThreshold: 6. What happens on boot?",
+      options: [
+        "Kubelet waits 45 seconds automatically.",
+        "Startup budget is 30s (5 x 6), so kubelet kills and restarts the container before initialization finishes (CrashLoopBackOff).",
+        "Readiness marks the Pod ready while startup keeps running."
+      ],
+      answer: 1,
+      explanation: "Raise failureThreshold (e.g., 12 for a 60s budget) so startupProbe covers worst-case initialization time."
+    },
+    {
+      question: "During a 2-minute booking-db restart, booking Pods show 0/1 Running and RESTARTS: 0. Is Kubernetes failing to self-heal?",
+      options: [
+        "No—/healthz/ready removed booking from the EndpointSlice while /healthz/live stayed 200 so healthy processes were not restarted.",
+        "Yes—readinessProbe should restart the Pods.",
+        "Yes—EndpointSlice only updates after liveness fails."
+      ],
+      answer: 0,
+      explanation: "Decoupling readiness from liveness prevents cascading restarts during transient downstream outages."
+    },
+    {
+      question: "Why does booking-db use exec: ['pg_isready', ...] instead of tcpSocket on port 5432?",
+      options: [
+        "tcpSocket cannot connect to port 5432.",
+        "tcpSocket succeeds as soon as the kernel accepts TCP, even if Postgres is still in crash recovery; pg_isready confirms SQL readiness.",
+        "exec probes use less memory than HTTP probes."
+      ],
+      answer: 1,
+      explanation: "pg_isready verifies that the PostgreSQL postmaster is genuinely accepting database connections."
+    }
+  ]}
+/>
 
 ## Where this leads
 

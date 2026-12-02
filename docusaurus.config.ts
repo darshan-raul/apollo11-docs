@@ -31,7 +31,20 @@ const config: Config = {
     locales: ['en'],
   },
 
-  themes: ['@docusaurus/theme-mermaid'],
+  themes: [
+    '@docusaurus/theme-mermaid',
+    [
+      '@easyops-cn/docusaurus-search-local',
+      {
+        hashed: true,
+        indexDocs: true,
+        indexBlog: false,
+        docsRouteBasePath: '/docs',
+        highlightSearchTermsOnTargetPage: true,
+        searchResultLimits: 8,
+      },
+    ],
+  ],
 
   // Geist is the homepage display face; the docs keep the Infima stack.
   headTags: [
@@ -125,6 +138,34 @@ const config: Config = {
     },
     footer: {
       style: 'dark',
+      links: [
+        {
+          title: 'Course',
+          items: [
+            {label: 'Flight Plan & Overview', to: '/docs'},
+            {label: 'Start Learning', to: '/docs/start/prerequisites'},
+            {label: 'Launchpad: Containers', to: '/docs/missions/launchpad'},
+            {label: 'Stage 7: Scaling', to: '/docs/missions/orbital-maneuvering'},
+          ],
+        },
+        {
+          title: 'Labs & Reference',
+          items: [
+            {label: 'Prepare Your Launchpad', to: '/docs/labs/setup'},
+            {label: 'Capstone Challenge', to: '/docs/capstone'},
+            {label: 'Command Cheat Sheet', to: '/docs/command-reference'},
+            {label: 'Mission Status', to: '/docs/status'},
+          ],
+        },
+        {
+          title: 'Repository',
+          items: [
+            {label: 'Apollo11 Lab Repo', href: 'https://github.com/darshan-raul/Apollo11'},
+            {label: 'Apollo11 Docs Repo', href: 'https://github.com/darshan-raul/apollo11-docs'},
+            {label: 'Report a Docs Issue', href: 'https://github.com/darshan-raul/apollo11-docs/issues/new'},
+          ],
+        },
+      ],
       copyright: `Copyright © ${new Date().getFullYear()} Apollo 11. Built with Docusaurus.`,
     },
     prism: {

@@ -1,0 +1,109 @@
+.block {
+  margin: 1.25rem 0;
+  border-radius: 10px;
+  border: 1px solid var(--apollo-border);
+  overflow: hidden;
+  background: var(--apollo-surface);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.5rem 0.85rem;
+  background: var(--apollo-code-header);
+  border-bottom: 1px solid var(--apollo-border);
+}
+
+.dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.dotRed,
+.dotAmber,
+.dotGreen {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.dotRed {
+  background: #ef4444;
+}
+
+.dotAmber {
+  background: #f59e0b;
+}
+
+.dotGreen {
+  background: #22c55e;
+}
+
+.title {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--apollo-ink-muted);
+}
+
+.copyBtn {
+  margin-left: auto;
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 5px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface);
+  color: var(--apollo-ink);
+  cursor: pointer;
+}
+
+.copyBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.command {
+  margin: 0 !important;
+  padding: 0.8rem 1rem !important;
+  border-radius: 0 !important;
+  border: none !important;
+  background: var(--apollo-surface) !important;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+.outputLabel {
+  display: inline-block;
+  margin-left: 0.85rem;
+  margin-top: 0.35rem;
+  padding: 0.12rem 0.5rem;
+  border-radius: 5px 5px 0 0;
+  background: var(--apollo-surface-muted);
+  border: 1px solid var(--apollo-border);
+  border-bottom: none;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--apollo-ink-subtle);
+}
+
+.output {
+  margin: 0 !important;
+  padding: 0.75rem 1rem !important;
+  border-radius: 0 !important;
+  border: none !important;
+  border-top: 1px solid var(--apollo-border) !important;
+  background: var(--apollo-surface-muted) !important;
+  color: var(--apollo-ink-muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  overflow-x: auto;
+}

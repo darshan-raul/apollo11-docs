@@ -56,6 +56,18 @@ flowchart LR
 
 Follow the [Stage 5 walkthrough](../stage-5) from `Apollo11/stages/stage5`.
 
+<LabCard
+  title="Stage 5: Helm Release, Kustomize Diff & Argo CD Sync"
+  badge="OFFLINE + 174 CHECKS"
+  directory="Apollo11"
+  command="bash learner-work/stage5/check.sh && bash stages/stage5/scripts/compare-lab.sh && bash stages/stage5/scripts/apply.sh --env dev --mode helm"
+  environment="kind-apollo11 (Helm v4 / Kustomize / Argo CD)"
+  duration="35–45 min"
+  verify="check.sh passes, Helm vs Kustomize diff matches, and verify.sh --mode helm passes."
+  walkthroughTo="/docs/stage-5"
+  walkthroughLabel="Open Stage 5 walkthrough →"
+/>
+
 In the walkthrough you will:
 - **Author first (optional offline lab):** Practice editing `Apollo11/learner-work/stage5/` (`chart/` + `kustomize/`) and validate offline with `bash learner-work/stage5/check.sh`.
 - **Build & deploy** Apollo Airlines through both the Helm chart (`stages/stage5/helm/apollo11/`, 174 checks) and the Kustomize overlays (`stages/stage5/overlays/`, 163 checks), plus inspect the optional Argo CD `AppProject` and `Application` definitions (74 live checks).
@@ -64,10 +76,38 @@ In the walkthrough you will:
 
 ## Readiness gate: before you move on
 
-You are ready for Stage 6 when you can answer these without checking notes:
-
-1. Distinguish **render**, **apply**, **sync**, and **healthy**: what exact evidence proves each one succeeded?
-2. Beyond the Kubernetes objects it creates, what release metadata does Helm store inside the cluster—and why can oversized CRD bundles break it?
-3. If an engineer manually runs `kubectl scale deployment/booking --replicas=5` on an Argo CD–managed Deployment with self-heal enabled, who wins and why?
-4. When you roll back a bad release via `helm rollback` or `git revert`, which Kubernetes state is restored and which database mutations stay behind?
-5. Why is referencing an image by `sha-<commit>` or digest safer for environment promotion than deploying `:latest`?
+<KnowledgeCheck
+  title="Stage 5 readiness check"
+  questions={[
+    {
+      question: "If an engineer runs `kubectl scale deployment/booking --replicas=5` on an Argo CD–managed Deployment with selfHeal enabled, what happens?",
+      options: [
+        "Argo CD commits the change back to Git.",
+        "Argo CD detects drift against Git (OutOfSync) and reverts replicas back to the Git-declared count.",
+        "Helm blocks Argo CD from touching the Deployment."
+      ],
+      answer: 1,
+      explanation: "With automated selfHeal enabled, Git is the source of truth—manual cluster drift is reconciled back to Git."
+    },
+    {
+      question: "Where does Helm store release revision history inside the cluster?",
+      options: [
+        "In ConfigMaps inside kube-system.",
+        "In release Secrets (sh.helm.release.v1.*) inside the release namespace.",
+        "Inside container image annotations."
+      ],
+      answer: 1,
+      explanation: "Helm stores compressed release state as sh.helm.release.v1.* Secrets, which is why huge CRD bundles can hit the 1 MiB Secret limit."
+    },
+    {
+      question: "Why is deploying image tag sha-<commit> safer for promotion than :latest?",
+      options: [
+        "sha-<commit> pins an immutable build artifact across dev, staging, and prod.",
+        ":latest cannot be pulled by containerd.",
+        "sha-<commit> skips Trivy vulnerability scanning."
+      ],
+      answer: 0,
+      explanation: ":latest is mutable and ambiguous across environments; immutable commit/digest tags guarantee the exact tested image is promoted."
+    }
+  ]}
+/>
