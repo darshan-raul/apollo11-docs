@@ -52,7 +52,7 @@ When a workload creates a PVC referencing a `StorageClass` with `volumeBindingMo
     {id: "api", label: "API Server", sublabel: "PVC Pending -> Bound", x: 325, y: 120, width: 155, height: 64, tone: "data"},
     {id: "sched", label: "kube-scheduler", sublabel: "Chooses feasible Node", x: 545, y: 55, width: 165, height: 60, tone: "control"},
     {id: "prov", label: "local-path-provisioner", sublabel: "Helper Pod mkdir + PV", x: 545, y: 185, width: 175, height: 60, tone: "warn"},
-    {id: "kub", label: "kubelet (worker)", sublabel: "Mounts PV -> /pgdata", x: 695, y: 120, width: 145, height: 64, tone: "workload"},
+    {id: "kub", label: "kubelet (worker)", sublabel: "Mounts PV -> /pgdata", x: 760, y: 120, width: 155, height: 64, tone: "workload"},
   ]}
   edges={[
     {id: "e-create", from: "sts", to: "api", label: "Create PVC + Pod", tone: "control"},

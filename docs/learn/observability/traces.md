@@ -130,7 +130,7 @@ If *any* service forgets to call `Inject` on an outbound request, the downstream
     {id: "apps", label: "Apollo Services", sublabel: "BatchSpanProcessor", x: 95, y: 108, width: 155, height: 64, tone: "workload"},
     {id: "col", label: "OTel Collector v0.99.0", sublabel: "memory_limiter + batch :4317", x: 300, y: 108, width: 175, height: 64, tone: "control"},
     {id: "tempo", label: "Grafana Tempo v2.3.1", sublabel: "distributor -> ingester (10s) -> WAL", x: 525, y: 108, width: 185, height: 64, tone: "data"},
-    {id: "graf", label: "Grafana Explore", sublabel: "HTTP :3100 /api/traces/:id", x: 685, y: 108, width: 135, height: 64, tone: "edge"},
+    {id: "graf", label: "Grafana Explore", sublabel: "HTTP :3100 /api/traces/:id", x: 750, y: 108, width: 155, height: 64, tone: "edge"},
   ]}
   edges={[
     {id: "e1", from: "apps", to: "col", label: "OTLP gRPC :4317", tone: "workload"},

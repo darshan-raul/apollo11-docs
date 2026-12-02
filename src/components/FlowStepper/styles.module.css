@@ -166,6 +166,7 @@
 }
 
 .edgeLineActive {
+  fill: none;
   stroke: var(--apollo-accent);
   stroke-width: 2.5;
   stroke-dasharray: 8 5;
@@ -173,11 +174,13 @@
 }
 
 .edgeLineIdle {
+  fill: none;
   stroke: var(--apollo-ink-subtle);
   stroke-width: 1.5;
 }
 
 .edgeLineDashed {
+  fill: none;
   stroke: var(--apollo-ink-subtle);
   stroke-width: 1.5;
   stroke-dasharray: 4 4;
@@ -200,10 +203,20 @@
   fill: var(--apollo-ink-subtle);
 }
 
+.edgeLabelGroup {
+  pointer-events: none;
+}
+
 .edgeLabelBg {
   fill: var(--apollo-surface);
   stroke: var(--apollo-border);
   stroke-width: 1;
+}
+
+.edgeLabelActiveBg {
+  fill: var(--apollo-surface-elevated);
+  stroke: var(--apollo-accent-border);
+  stroke-width: 1.25;
 }
 
 .edgeLabelActive {
@@ -216,7 +229,7 @@
 .edgeLabelIdle {
   font-family: var(--ifm-font-family-monospace);
   font-size: 10.5px;
-  fill: var(--apollo-ink-subtle);
+  fill: var(--apollo-ink-muted);
 }
 
 /* Nodes */
