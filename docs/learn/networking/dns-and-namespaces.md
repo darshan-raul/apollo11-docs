@@ -61,27 +61,53 @@ Trace what happens from `curl-client` in `apollo-airlines-ui`:
 | `identity.apollo-airlines-apps.svc.cluster.local` | 4 (`< 5`) | 1–3. Search-domain suffixes (`NXDOMAIN`)<br/>4. `identity.apollo-airlines-apps.svc.cluster.local` (**HIT**) | **Resolves** on lookup #4 |
 | `identity.apollo-airlines-apps.svc.cluster.local.` | trailing `.` | 1. `identity.apollo-airlines-apps.svc.cluster.local.` (**HIT**) | **Resolves** on lookup #1 (no search expansion) |
 
-```mermaid
-sequenceDiagram
-  participant C as curl-client (apollo-airlines-ui)
-  participant DNS as CoreDNS (10.96.0.10)
-
-  Note over C: Case 1: query "identity" (0 dots < ndots:5)
-  C->>DNS: A? identity.apollo-airlines-ui.svc.cluster.local
-  DNS-->>C: NXDOMAIN
-  C->>DNS: A? identity.svc.cluster.local
-  DNS-->>C: NXDOMAIN
-  C->>DNS: A? identity.cluster.local
-  DNS-->>C: NXDOMAIN
-  C->>DNS: A? identity
-  DNS-->>C: NXDOMAIN (client fails)
-
-  Note over C: Case 2: query "identity.apollo-airlines-apps" (1 dot < ndots:5)
-  C->>DNS: A? identity.apollo-airlines-apps.apollo-airlines-ui.svc.cluster.local
-  DNS-->>C: NXDOMAIN
-  C->>DNS: A? identity.apollo-airlines-apps.svc.cluster.local
-  DNS-->>C: 10.96.x.y (ClusterIP)
-```
+<FlowStepper
+  title="Cross-Namespace CoreDNS Search Order (ndots:5)"
+  subtitle="Why querying bare 'identity' from apollo-airlines-ui fails with NXDOMAIN, while 'identity.apollo-airlines-apps' resolves on the second search suffix."
+  viewBox="0 0 760 230"
+  nodes={[
+    {id: "client", label: "curl-client Pod", sublabel: "ns: apollo-airlines-ui", x: 105, y: 115, width: 155, height: 68, tone: "edge"},
+    {id: "ns-local", label: "Search #1 (.ui.svc)", sublabel: "*.apollo-airlines-ui.svc.cluster.local", x: 350, y: 50, width: 230, height: 58, tone: "warn"},
+    {id: "svc-local", label: "Search #2 (.svc.cluster)", sublabel: "*.svc.cluster.local -> CoreDNS 10.96.0.10", x: 350, y: 180, width: 230, height: 58, tone: "control"},
+    {id: "result", label: "ClusterIP Hit", sublabel: "10.96.x.y (identity.apollo-airlines-apps)", x: 635, y: 115, width: 190, height: 68, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-case1-a", from: "client", to: "ns-local", label: "Case 1: 'identity'", tone: "danger"},
+    {id: "e-case1-b", from: "ns-local", to: "svc-local", label: "NXDOMAIN -> keep walking", dashed: true, tone: "danger"},
+    {id: "e-case2-a", from: "client", to: "svc-local", label: "Case 2: 'identity.apollo-airlines-apps'", tone: "control"},
+    {id: "e-case2-hit", from: "svc-local", to: "result", label: "A? 10.96.x.y", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Bare 'identity' triggers Case 1 (< 5 dots -> search list)",
+      badge: "Case 1 · Fails",
+      description: "From apollo-airlines-ui, 'identity' has 0 dots (< ndots:5), so CoreDNS first queries identity.apollo-airlines-ui.svc.cluster.local and returns NXDOMAIN.",
+      activeNodes: ["client", "ns-local"],
+      activeEdges: ["e-case1-a"],
+    },
+    {
+      title: "2. Remaining search suffixes all return NXDOMAIN",
+      badge: "4 lookups · NXDOMAIN",
+      description: "The resolver appends identity.svc.cluster.local, identity.cluster.local, and bare identity — all return NXDOMAIN because identity lives in apollo-airlines-apps, so the client fails.",
+      activeNodes: ["ns-local", "svc-local", "client"],
+      activeEdges: ["e-case1-b"],
+    },
+    {
+      title: "3. 'identity.apollo-airlines-apps' (1 dot < 5) enters search #2",
+      badge: "Case 2 · Cross-ns",
+      description: "First lookup under .apollo-airlines-ui.svc.cluster.local misses (NXDOMAIN), then search suffix #2 queries identity.apollo-airlines-apps.svc.cluster.local.",
+      activeNodes: ["client", "svc-local"],
+      activeEdges: ["e-case2-a"],
+    },
+    {
+      title: "4. CoreDNS returns the target ClusterIP 10.96.x.y",
+      badge: "Resolved",
+      description: "CoreDNS matches Service identity in namespace apollo-airlines-apps and returns its ClusterIP immediately.",
+      activeNodes: ["svc-local", "result"],
+      activeEdges: ["e-case2-hit"],
+    },
+  ]}
+/>
 
 :::tip[External domains and `ndots:5` overhead]
 Notice a subtle consequence of `ndots:5`: an external hostname like `api.example.com` has only 2 dots (`< 5`). Every uncached lookup for `api.example.com` first sends 3 doomed internal queries (`api.example.com.apollo-airlines-apps.svc.cluster.local`, etc.) to CoreDNS before forwarding `api.example.com` upstream. High-throughput services calling external APIs mitigate this by appending a trailing dot (`api.example.com.`), tuning `dnsConfig.options` (`ndots: "2"`), or running `NodeLocal DNSCache`.

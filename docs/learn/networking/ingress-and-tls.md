@@ -28,12 +28,45 @@ Kubernetes models this separation across three distinct objects:
 
 If you apply an `Ingress` with no running controller (or a mismatched `ingressClassName`), `kube-apiserver` stores the object in `etcd`, `kubectl get ingress` shows it as present, and zero traffic routes.
 
-```mermaid
-flowchart LR
-  B["Client (SNI + Host: flight.apollo.local)"] -->|"HTTPS :30443 (TLS terminates)"| T["Traefik v3.1 Pod<br/>(control-plane DaemonSet)"]
-  T -.->|"watches API"| I["Ingress: flight<br/>ingressClassName: traefik"]
-  T -->|"plain HTTP to Pod IP<br/>via EndpointSlice"| P["flight Pod (:8081)"]
-```
+<FlowStepper
+  title="Ingress Control + Data Path via Traefik v3.1"
+  subtitle="Traefik watches Ingress objects in Kubernetes, terminates TLS at :30443, and forwards plain HTTP directly to EndpointSlice Pod IPs."
+  viewBox="0 0 760 220"
+  nodes={[
+    {id: "client", label: "Client Browser", sublabel: "SNI + Host: flight.apollo.local", x: 100, y: 115, width: 160, height: 64, tone: "edge"},
+    {id: "traefik", label: "Traefik v3.1 Pod", sublabel: "control-plane DaemonSet :30443", x: 380, y: 115, width: 175, height: 68, tone: "control"},
+    {id: "ing", label: "Ingress: flight", sublabel: "ingressClassName: traefik", x: 380, y: 35, width: 175, height: 50, tone: "data"},
+    {id: "pod", label: "flight Pod", sublabel: "EndpointSlice IP :8081", x: 650, y: 115, width: 155, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-https", from: "client", to: "traefik", label: "HTTPS :30443 (TLS terminates)", tone: "edge"},
+    {id: "e-watch", from: "traefik", to: "ing", label: "Watches API rules", dashed: true, tone: "data"},
+    {id: "e-http", from: "traefik", to: "pod", label: "Plain HTTP via EndpointSlice", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Traefik builds routing table from Ingress: flight",
+      badge: "API Watch",
+      description: "Traefik watches Ingress resources with ingressClassName: traefik and resolves flight.apollo.local to Service flight EndpointSlice Pod IPs.",
+      activeNodes: ["traefik", "ing"],
+      activeEdges: ["e-watch"],
+    },
+    {
+      title: "2. Client connects over HTTPS :30443 and terminates TLS at Traefik",
+      badge: "TLS termination",
+      description: "The client sends SNI and HTTP Host: flight.apollo.local to Traefik v3.1, where TLS is decrypted.",
+      activeNodes: ["client", "traefik"],
+      activeEdges: ["e-https"],
+    },
+    {
+      title: "3. Traefik forwards plain HTTP directly to flight Pod :8081",
+      badge: "Direct Pod IP",
+      description: "Traefik routes plain HTTP directly to the backend Pod IP from EndpointSlice (skipping kube-proxy overhead).",
+      activeNodes: ["traefik", "pod"],
+      activeEdges: ["e-http"],
+    },
+  ]}
+/>
 
 ## How Apollo wires Traefik v3 (five manifests)
 
@@ -227,20 +260,53 @@ kubectl explain ingressclass.spec
 
 Terminating TLS at the proxy means the encrypted tunnel ends at Traefik; backend Pods receive plain HTTP inside the cluster network:
 
-```mermaid
-sequenceDiagram
-  participant C as Client (curl / browser)
-  participant T as Traefik v3 (websecure :8443)
-  participant S as Secret (apollo-tls-secret)
-  participant B as booking Pod (:8082)
-  S-->>T: Loads tls.crt + tls.key
-  C->>T: TLS ClientHello (SNI: booking.apollo.local)
-  T-->>C: ServerHello + Certificate (SAN: *.apollo.local)
-  Note over C: Verifies signature (CA), SAN match, and dates
-  C->>T: Encrypted HTTP GET /readyz (Host: booking.apollo.local)
-  Note over T: Decrypts TLS
-  T->>B: Plain HTTP GET /readyz (via EndpointSlice Pod IP)
-```
+<FlowStepper
+  title="TLS Handshake & Edge Termination Sequence"
+  subtitle="How apollo-tls-secret authenticates booking.apollo.local to the client while delivering plaintext HTTP inside the cluster."
+  viewBox="0 0 760 220"
+  nodes={[
+    {id: "client", label: "Client (curl / browser)", sublabel: "Trusts dev CA", x: 100, y: 120, width: 165, height: 64, tone: "edge"},
+    {id: "sec", label: "Secret apollo-tls-secret", sublabel: "tls.crt + tls.key", x: 380, y: 38, width: 185, height: 52, tone: "data"},
+    {id: "traefik", label: "Traefik v3 (:8443)", sublabel: "websecure entrypoint", x: 380, y: 125, width: 170, height: 64, tone: "control"},
+    {id: "booking", label: "booking Pod (:8082)", sublabel: "EndpointSlice Pod IP", x: 650, y: 125, width: 165, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-load", from: "sec", to: "traefik", label: "Loads tls.crt + tls.key", dashed: true, tone: "data"},
+    {id: "e-hello", from: "client", to: "traefik", label: "ClientHello (SNI) <-> ServerHello (SAN)", tone: "control"},
+    {id: "e-enc", from: "client", to: "traefik", label: "Encrypted GET /readyz", tone: "edge"},
+    {id: "e-plain", from: "traefik", to: "booking", label: "Plain HTTP GET /readyz", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Traefik loads tls.crt and tls.key from apollo-tls-secret",
+      badge: "Cert loaded",
+      description: "Traefik watches Secret apollo-tls-secret in the API and binds the certificate/key pair to its websecure (:8443) TLS listener.",
+      activeNodes: ["sec", "traefik"],
+      activeEdges: ["e-load"],
+    },
+    {
+      title: "2. ClientHello SNI matches ServerHello SAN (*.apollo.local)",
+      badge: "TLS handshake",
+      description: "Client sends SNI booking.apollo.local; Traefik replies with ServerHello + Certificate whose SAN matches *.apollo.local, and the client validates CA signature + dates.",
+      activeNodes: ["client", "traefik"],
+      activeEdges: ["e-hello"],
+    },
+    {
+      title: "3. Client sends encrypted HTTP GET /readyz",
+      badge: "TLS decrypted",
+      description: "Client transmits encrypted HTTP with Host: booking.apollo.local; Traefik terminates TLS and decrypts the request.",
+      activeNodes: ["client", "traefik"],
+      activeEdges: ["e-enc"],
+    },
+    {
+      title: "4. Traefik forwards plain HTTP GET /readyz to booking Pod",
+      badge: "HTTP :8082",
+      description: "Traefik forwards the plaintext HTTP request over the cluster Pod network directly to a Ready booking Pod IP from EndpointSlice.",
+      activeNodes: ["traefik", "booking"],
+      activeEdges: ["e-plain"],
+    },
+  ]}
+/>
 
 ### How `generate-certs.sh` builds the wildcard certificate
 

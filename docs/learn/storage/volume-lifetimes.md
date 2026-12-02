@@ -31,22 +31,40 @@ A Kubernetes **Volume** is a directory — optionally pre-populated with data �
 
 Whether bytes survive an operational event depends on **which object owns the directory lifecycle** on the worker node:
 
-```mermaid
-flowchart TB
-    subgraph Node["Worker Node (kind container filesystem)"]
-        subgraph Sandbox["Pod Sandbox — owned by Pod UID (e.g. a9f1...)"]
-            subgraph Container["Container Instance (overlayfs)"]
-                RW["Writable Layer (upperdir)<br/>Destroyed on container restart"]
-            end
-            ED["/var/lib/kubelet/pods/&lt;UID&gt;/volumes/empty-dir/pg-data<br/>Destroyed on Pod deletion"]
-        end
-        PV["/var/local-path-provisioner/pvc-&lt;id&gt;_apollo-airlines-apps_pg-data-booking-db-0<br/>Outlives Pod UID; owned by PV/PVC lifecycle"]
-    end
-
-    RW -. "mount /tmp, /var/log" .- Container
-    ED -. "bind-mount (Stage 1-2)" .- Container
-    PV == "bind-mount (Stage 3)" ==> Container
-```
+<LayerStack
+  title="Kubernetes Storage Lifetimes: Container -> Pod -> Cluster PV"
+  subtitle="Match data durability to the layer that owns its lifecycle inside the worker node filesystem."
+  direction="top-down"
+  layers={[
+    {
+      id: "vl-container",
+      name: "Container Writable Layer (overlayfs upperdir)",
+      badge: "Destroyed on container restart",
+      sublabel: "Mounts /tmp, /var/log inside container",
+      tone: "danger",
+      detail: "Scoped to one container instance. A process crash + restart allocates a fresh upperdir and loses uncommitted local scratch files.",
+      items: ["Ephemeral scratch", "Crash/restart wipes it"],
+    },
+    {
+      id: "vl-pod",
+      name: "Pod Sandbox emptyDir (/var/lib/kubelet/pods/<UID>/volumes/...)",
+      badge: "Destroyed on Pod deletion",
+      sublabel: "Stage 1-2 bind-mount (pg-data)",
+      tone: "warn",
+      detail: "Survives container restarts inside the same Pod UID, so process crashes recover locally — but deleting or evicting the Pod wipes emptyDir completely.",
+      items: ["Pod UID lifetime", "ReplicaSet replacement creates empty dir"],
+    },
+    {
+      id: "vl-pv",
+      name: "PersistentVolume (/var/local-path-provisioner/pvc-<id>...)",
+      badge: "Outlives Pod UID",
+      sublabel: "Stage 3 bind-mount (owned by PV/PVC)",
+      tone: "workload",
+      detail: "Owned by the PV/PVC lifecycle independently of the Pod UID. Replacing booking-db-0 re-mounts the exact same directory with all Postgres tables intact.",
+      items: ["Independent of Pod UID", "Survives upgrades & rescheduling on PVC"],
+    },
+  ]}
+/>
 
 Keep the three lifecycle boundaries strictly separate:
 

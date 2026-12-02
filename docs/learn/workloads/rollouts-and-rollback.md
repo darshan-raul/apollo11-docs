@@ -36,13 +36,72 @@ For `replicas: 2`:
 - `maxSurge`: `ceil(2 × 0.25) = ceil(0.5) = 1` → up to **3** total Pods may exist.
 - `maxUnavailable`: `floor(2 × 0.25) = floor(0.5) = 0` → at least **2** Pods must remain Ready at every step.
 
-```mermaid
-flowchart TB
-  s0["Step 0: old RS = 2 Ready · new RS = 0<br/>Total = 2, Available = 2"] -->|"surge +1 (maxSurge=1)"| s1["Step 1: old RS = 2 Ready · new RS = 1 (waiting for Ready)<br/>Total = 3, Available = 2"]
-  s1 -->|"new Pod passes /readyz<br/>retire -1 old (maxUnavailable=0)"| s2["Step 2: old RS = 1 Ready · new RS = 1 Ready<br/>Total = 2, Available = 2"]
-  s2 -->|"surge +1"| s3["Step 3: old RS = 1 Ready · new RS = 2 (2nd waiting for Ready)<br/>Total = 3, Available = 2"]
-  s3 -->|"2nd new Pod passes /readyz<br/>retire last old Pod"| s4["Step 4: old RS = 0 · new RS = 2 Ready<br/>Total = 2, Available = 2"]
-```
+<TimelineViz
+  title="Step-by-Step RollingUpdate (replicas=2, maxSurge=1, maxUnavailable=0)"
+  subtitle="At least 2 Ready Pods always stay in Service endpoints while at most 3 total Pods exist temporarily."
+  stages={[
+    {
+      id: "ru-0",
+      time: "Step 0",
+      title: "Baseline: 2 old Ready Pods",
+      badge: "Total 2 · Ready 2",
+      tone: "data",
+      description: "Old RS serves full capacity (2 Ready); New RS is at 0.",
+      metrics: [
+        {label: "Old RS Ready", value: "2 / 2", percent: 100, tone: "data"},
+        {label: "New RS Ready", value: "0 / 2", percent: 0, tone: "workload"},
+      ],
+    },
+    {
+      id: "ru-1",
+      time: "Step 1",
+      title: "Surge +1 New Pod (waiting on /readyz)",
+      badge: "Total 3 · Ready 2",
+      tone: "warn",
+      description: "maxSurge=1 allows creating 1 new Pod before terminating any old Pod. Old RS remains at 2 Ready.",
+      metrics: [
+        {label: "Old RS Ready", value: "2 / 2", percent: 100, tone: "data"},
+        {label: "New RS Pending /Starting", value: "1 starting", percent: 25, tone: "warn"},
+      ],
+    },
+    {
+      id: "ru-2",
+      time: "Step 2",
+      title: "New Pod Ready -> retire 1 old Pod",
+      badge: "Total 2 · Ready 2",
+      tone: "workload",
+      description: "Once the first new Pod passes /readyz, Deployment shrinks old RS to 1 while holding 2 Ready.",
+      metrics: [
+        {label: "Old RS Ready", value: "1 / 2", percent: 50, tone: "data"},
+        {label: "New RS Ready", value: "1 / 2", percent: 50, tone: "workload"},
+      ],
+    },
+    {
+      id: "ru-3",
+      time: "Step 3",
+      title: "Surge +1 second New Pod",
+      badge: "Total 3 · Ready 2",
+      tone: "warn",
+      description: "New RS scales to 2 while the last old Pod still serves traffic cleanly.",
+      metrics: [
+        {label: "Old RS Ready", value: "1 / 2", percent: 50, tone: "data"},
+        {label: "New RS Ready + Starting", value: "1 Ready + 1 starting", percent: 75, tone: "warn"},
+      ],
+    },
+    {
+      id: "ru-4",
+      time: "Step 4",
+      title: "2nd New Pod Ready -> retire last old Pod",
+      badge: "Total 2 · Ready 2",
+      tone: "control",
+      description: "Old RS scales down to 0 (retained for rollback) and 2 new Ready Pods carry 100% of traffic.",
+      metrics: [
+        {label: "Old RS Ready", value: "0 / 2 (retained)", percent: 0, tone: "data"},
+        {label: "New RS Ready", value: "2 / 2", percent: 100, tone: "workload"},
+      ],
+    },
+  ]}
+/>
 
 Because `maxUnavailable` rounds down to `0`, the Deployment controller **never** terminates an old `booking` Pod until a replacement Pod in the new ReplicaSet has passed its `readinessProbe` (`/readyz`).
 
@@ -143,10 +202,45 @@ During every healthy rolling update (Step 2 in the diagram above), **old and new
 
 Split incompatible database changes into three releases:
 
-```mermaid
-flowchart LR
-  e["1. Expand<br/>Add new column/table<br/>(keep old column working)"] --> d["2. Deploy<br/>Roll out new code writing/reading new schema;<br/>rollback to old code remains safe"] --> c["3. Contract<br/>After old version is retired,<br/>drop old column in a later release"]
-```
+<TimelineViz
+  title="Expand-and-Contract Pattern for Zero-Downtime Rollbacks Across Schemas"
+  subtitle="Never couple a destructive column drop to an application deploy — split schema evolution into three safe phases."
+  stages={[
+    {
+      id: "ec-1",
+      time: "Phase 1",
+      title: "Expand: add new column or table",
+      badge: "Backward-compatible",
+      tone: "control",
+      description: "Keep existing columns and constraints working so both old and new application code run without errors.",
+      metrics: [
+        {label: "Old code safe?", value: "Yes (100%)", percent: 100, tone: "workload"},
+      ],
+    },
+    {
+      id: "ec-2",
+      time: "Phase 2",
+      title: "Deploy: roll out new app code",
+      badge: "Rollback remains safe",
+      tone: "workload",
+      description: "New code reads/writes the expanded schema (dual-writing if needed). Instant kubectl rollout undo stays safe because old columns still exist.",
+      metrics: [
+        {label: "Instant rollback safe?", value: "Yes (100%)", percent: 100, tone: "workload"},
+      ],
+    },
+    {
+      id: "ec-3",
+      time: "Phase 3",
+      title: "Contract: drop old column later",
+      badge: "Final cleanup",
+      tone: "data",
+      description: "Only after the new release is baked and no old Pods remain running does a separate migration drop legacy columns.",
+      metrics: [
+        {label: "Mixed-version risk", value: "Zero (old Pods gone)", percent: 100, tone: "data"},
+      ],
+    },
+  ]}
+/>
 
 ---
 

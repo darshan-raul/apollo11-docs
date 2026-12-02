@@ -30,11 +30,43 @@ In `kind`, Kubernetes nodes are Docker containers attached to the `kind` bridge 
 1. **Hop 1 — Docker port publishing (`extraPortMappings`):** `stages/ignition/kind-config.yaml` binds ports `30080`–`30084` and `30443` on your host interface to the same ports on the `apollo11-control-plane` container only (`apollo11-worker` and `apollo11-worker2` publish no host ports). If a port is missing from `extraPortMappings`, `localhost:<nodePort>` refuses connections immediately at the Docker layer.
 2. **Hop 2 — `kube-proxy` (`KUBE-NODEPORTS`):** When Docker delivers the packet to `apollo11-control-plane:30082`, Linux `netfilter` sends it through `KUBE-NODEPORTS` → `KUBE-SVC-*` → `KUBE-SEP-*`. `kube-proxy` selects a ready `booking` Pod IP from the `EndpointSlice` and rewrites the destination to `<PodIP>:8082` across the `172.18.0.0/16` Docker bridge—even when `booking` runs on `apollo11-worker` or `apollo11-worker2`.
 
-```mermaid
-flowchart LR
-  Laptop["Laptop curl / browser<br/>localhost:30082"] -->|"Hop 1: Docker extraPortMappings<br/>(kind-config.yaml → control-plane only)"| CP["apollo11-control-plane:30082<br/>iptables: KUBE-NODEPORTS → KUBE-SVC-*"]
-  CP -->|"Hop 2: SNAT (masquerade) + DNAT<br/>across Docker bridge (172.18.0.0/16)"| Worker["apollo11-worker / worker2<br/>booking Pod (10.244.1.9:8082)"]
-```
+<FlowStepper
+  title="NodePort Two-Hop Path on kind: Laptop -> Control Plane -> Worker Pod"
+  subtitle="kind forwards localhost:30082 only into apollo11-control-plane, where kube-proxy iptables SNATs and DNATs traffic to a worker Pod."
+  viewBox="0 0 760 210"
+  nodes={[
+    {id: "laptop", label: "Laptop curl / browser", sublabel: "localhost:30082", x: 105, y: 105, width: 165, height: 64, tone: "edge"},
+    {id: "cp", label: "apollo11-control-plane", sublabel: ":30082 KUBE-NODEPORTS", x: 380, y: 105, width: 190, height: 68, tone: "control"},
+    {id: "worker", label: "apollo11-worker / worker2", sublabel: "booking Pod (10.244.1.9:8082)", x: 650, y: 105, width: 175, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-hop1", from: "laptop", to: "cp", label: "Hop 1: extraPortMappings", tone: "edge"},
+    {id: "e-hop2", from: "cp", to: "worker", label: "Hop 2: SNAT + DNAT (172.18.0.0/16)", tone: "control"},
+  ]}
+  steps={[
+    {
+      title: "1. Request leaves laptop to localhost:30082",
+      badge: "Host listener",
+      description: "Docker binds localhost:30082 on your machine via extraPortMappings in kind-config.yaml.",
+      activeNodes: ["laptop"],
+      activeEdges: [],
+    },
+    {
+      title: "2. Hop 1 lands on apollo11-control-plane:30082",
+      badge: "KUBE-NODEPORTS",
+      description: "Control-plane receives the packet even though zero booking Pods run on control-plane; kube-proxy's KUBE-NODEPORTS -> KUBE-SVC-* chain picks a worker Pod.",
+      activeNodes: ["laptop", "cp"],
+      activeEdges: ["e-hop1"],
+    },
+    {
+      title: "3. Hop 2 crosses Docker bridge with SNAT + DNAT to Pod",
+      badge: "SNAT + DNAT",
+      description: "iptables SNATs (masquerades) the source to control-plane so the reply returns asymmetrically cleanly, and DNATs dst to booking Pod 10.244.1.9:8082 on worker/worker2.",
+      activeNodes: ["cp", "worker"],
+      activeEdges: ["e-hop2"],
+    },
+  ]}
+/>
 
 Every `NodePort` Service declares three distinct port numbers:
 

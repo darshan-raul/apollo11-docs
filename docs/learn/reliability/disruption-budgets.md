@@ -45,26 +45,60 @@ The **disruption controller** (inside `kube-controller-manager`) continuously wa
 
 When `kubectl drain` tries to evict two `booking` Pods (`replicas: 2`, `minAvailable: 1`):
 
-```mermaid
-sequenceDiagram
-  participant D as "kubectl drain"
-  participant API as "API Server (pods/eviction)"
-  participant PDB as "booking-pdb (minAvailable: 1)"
-  participant RS as "ReplicaSet Controller"
-
-  D->>API: "POST pods/booking-1/eviction"
-  API->>PDB: "Check: currentHealthy=2, desiredHealthy=1 -> allowed=1"
-  API-->>D: "201 Created (booking-1 enters Terminating)"
-  API->>RS: "ReplicaSet creates booking-3 on another node"
-  D->>API: "POST pods/booking-2/eviction"
-  API->>PDB: "Check: currentHealthy=1, desiredHealthy=1 -> allowed=0"
-  API-->>D: "429 Too Many Requests (Cannot evict pod as it would violate PDB)"
-  Note over D: "drain backs off and retries every few seconds..."
-  RS-->>API: "booking-3 passes readinessProbe (currentHealthy=2)"
-  D->>API: "Retry POST pods/booking-2/eviction"
-  API->>PDB: "Check: currentHealthy=2, desiredHealthy=1 -> allowed=1"
-  API-->>D: "201 Created (booking-2 evicted; drain completes)"
-```
+<FlowStepper
+  title="How PodDisruptionBudget Gates Voluntary Node Drains"
+  subtitle="kubectl drain calls the Eviction subresource (429 Retry) so at least minAvailable=1 healthy Pod remains live throughout node maintenance."
+  viewBox="0 0 760 230"
+  nodes={[
+    {id: "drain", label: "kubectl drain", sublabel: "POST pods/eviction", x: 95, y: 115, width: 150, height: 64, tone: "edge"},
+    {id: "api", label: "API Server", sublabel: "pods/eviction check", x: 300, y: 115, width: 155, height: 64, tone: "control"},
+    {id: "pdb", label: "booking-pdb", sublabel: "minAvailable: 1", x: 300, y: 35, width: 160, height: 52, tone: "warn"},
+    {id: "rs", label: "ReplicaSet Controller", sublabel: "Heals on healthy node", x: 585, y: 115, width: 175, height: 68, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-req", from: "drain", to: "api", label: "POST eviction", tone: "edge"},
+    {id: "e-pdb", from: "api", to: "pdb", label: "Check disruptionsAllowed", dashed: true, tone: "warn"},
+    {id: "e-heal", from: "api", to: "rs", label: "Create booking-3", tone: "workload"},
+    {id: "e-ready", from: "rs", to: "api", label: "booking-3 Ready=True", dashed: true, tone: "control"},
+  ]}
+  steps={[
+    {
+      title: "1. Evict booking-1 -> Allowed (2 healthy >= 1 minimum)",
+      badge: "201 Created",
+      description: "currentHealthy=2 vs desiredHealthy=1 -> disruptionsAllowed=1. API server evicts booking-1 cleanly while booking-2 stays Ready.",
+      activeNodes: ["drain", "api", "pdb"],
+      activeEdges: ["e-req", "e-pdb"],
+    },
+    {
+      title: "2. ReplicaSet starts replacement booking-3 on another node",
+      badge: "Scaling up",
+      description: "ReplicaSet notices only 1 active Pod remains and creates booking-3 on a healthy worker node (not yet Ready).",
+      activeNodes: ["api", "rs"],
+      activeEdges: ["e-heal"],
+    },
+    {
+      title: "3. Evict booking-2 -> Rejected (429 Too Many Requests)",
+      badge: "429 Blocked",
+      description: "currentHealthy=1 equals minAvailable=1 -> disruptionsAllowed=0. API rejects booking-2 eviction; kubectl drain backs off and retries.",
+      activeNodes: ["drain", "api", "pdb"],
+      activeEdges: ["e-req", "e-pdb"],
+    },
+    {
+      title: "4. booking-3 passes readinessProbe -> disruptionsAllowed=1",
+      badge: "Ready=True",
+      description: "booking-3 enters Service endpoints, raising currentHealthy back to 2 (disruptionsAllowed returns to 1).",
+      activeNodes: ["rs", "api"],
+      activeEdges: ["e-ready"],
+    },
+    {
+      title: "5. Drain retry succeeds -> booking-2 evicted with zero downtime",
+      badge: "201 Drain Done",
+      description: "Next drain eviction retry returns 201 Created for booking-2 while booking-3 handles 100% of traffic.",
+      activeNodes: ["drain", "api", "rs"],
+      activeEdges: ["e-req"],
+    },
+  ]}
+/>
 
 ### `minAvailable` vs. `maxUnavailable`
 

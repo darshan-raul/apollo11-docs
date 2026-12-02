@@ -33,27 +33,34 @@ In Stages 1 and 2, a single Init Job created both the schema and the demo rows o
 
 A common first instinct in Kubernetes is to put a `psql` schema-loader in an `initContainer` inside `identity-db-sts.yaml`. That design **always deadlocks** because kubelet runs all `initContainers` sequentially to completion (`exit 0`) *before* starting any regular `containers[]` in the same Pod:
 
-```mermaid
-flowchart LR
-    subgraph Deadlock["Anti-pattern: initContainer inside DB Pod (DEADLOCK)"]
-        I1["initContainer: load-schema<br/>Waits for 127.0.0.1:5432"]
-        M1["main container: postgres<br/>Blocked until initContainer exits 0"]
-        I1 -. "waits for port 5432" .-> M1
-        M1 -. "waits for exit 0" .-> I1
-    end
-
-    subgraph Working["Apollo Stage 3 Pattern (WORKS)"]
-        subgraph DBPod["booking-db-0 Pod"]
-            EP["docker-entrypoint.sh<br/>1. Check PGDATA<br/>2. If empty: initdb + temp postgres + /docker-entrypoint-initdb.d/*.sql<br/>3. exec real postgres :5432"]
-        end
-        subgraph AppPod["booking Deployment Pod"]
-            I2["initContainer: wait-for-booking-db<br/>Polls external Service booking-db:5432"]
-            M2["main container: booking API<br/>Starts once booking-db is Ready"]
-            I2 -->|"exit 0"| M2
-        end
-        I2 -->|"pg_isready -h booking-db"| EP
-    end
-```
+<ComparisonView
+  title="Self-Seeding Database vs. initContainer Wait Pattern"
+  subtitle="Putting schema-seeding inside a database Pod's own initContainer deadlocks; let Postgres initialize its data directory, while app Pods wait on the Service."
+  left={{
+    title: "Anti-pattern: initContainer Inside DB Pod",
+    badge: "DEADLOCK",
+    tone: "danger",
+    summary: "initContainers always run to exit 0 strictly before any main container in the same Pod can start.",
+    points: [
+      {label: "initContainer: load-schema", value: "Polls 127.0.0.1:5432 waiting for Postgres to listen"},
+      {label: "main container: postgres", value: "Blocked in PodScheduled/Init waiting for load-schema to exit 0"},
+      {label: "Result", value: "Circular wait forever — Pod stays stuck at Init:0/1"},
+    ],
+    verdict: "An initContainer can never talk to its own Pod's main application container.",
+  }}
+  right={{
+    title: "Apollo Stage 3 Pattern: Split Lifecycle",
+    badge: "WORKS CLEANLY",
+    tone: "workload",
+    summary: "Database Pods initialize on first empty boot; application Pods gate startup on the external Service.",
+    points: [
+      {label: "booking-db-0 Pod", value: "docker-entrypoint.sh checks PGDATA; if empty runs initdb + temp postgres + /docker-entrypoint-initdb.d/*.sql -> exec postgres :5432"},
+      {label: "booking App Pod initContainer", value: "wait-for-booking-db runs pg_isready -h booking-db:5432 across the Service"},
+      {label: "booking Main Container", value: "Starts cleanly after wait-for-booking-db exits 0"},
+    ],
+    verdict: "Clean dependency ordering across Pods without coupling app and DB inside one Pod.",
+  }}
+/>
 
 Notice the critical distinction demonstrated in Stage 3:
 - An `initContainer` **inside `booking-db-0`** waiting on `127.0.0.1:5432` deadlocks against its own main container.

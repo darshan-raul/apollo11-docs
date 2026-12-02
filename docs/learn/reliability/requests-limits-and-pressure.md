@@ -36,12 +36,34 @@ Kubernetes splits resource governance into two distinct layers: **placement acco
 
 `kube-scheduler` does **not** inspect live CPU or memory usage (`kubectl top`) when placing Pods. It sums the `requests` of all non-terminated Pods already bound to each node and subtracts that sum from the node's `Allocatable` capacity:
 
-```mermaid
-flowchart LR
-  Pod["New Pod<br/>requests: cpu 200m, mem 256Mi"] --> Check{"Allocatable - Sum(existing requests)<br/>>= Pod requests?"}
-  Check -->|"Yes"| Bind["Bind Pod to Node"]
-  Check -->|"No"| Pending["Pending: FailedScheduling<br/>Insufficient cpu / memory"]
-```
+<ComparisonView
+  title="Scheduler Admission Decision: Requests vs. Node Allocatable"
+  subtitle="kube-scheduler only reads spec.containers[].resources.requests (never live usage or limits) when checking Allocatable - Sum(existing requests) >= Pod requests."
+  left={{
+    title: "Fits Node Allocatable (>= Pod Requests)",
+    badge: "Binds to Node",
+    tone: "workload",
+    summary: "Node has enough unreserved CPU and memory requests remaining for the incoming Pod (e.g., cpu 200m, mem 256Mi).",
+    points: [
+      {label: "Scheduler predicate", value: "NodeResourcesFit passes"},
+      {label: "Action", value: "Binds Pod to the Node and adds its requests to the node's reserved tally"},
+      {label: "Watch out", value: "Actual live RAM might still be free, or nearly full — requests govern scheduling reservation"},
+    ],
+    verdict: "Even an idle node refuses new Pods once summed requests fill Allocatable.",
+  }}
+  right={{
+    title: "Exceeds Remaining Allocatable (< Pod Requests)",
+    badge: "Pending",
+    tone: "danger",
+    summary: "All nodes fail NodeResourcesFit because existing Pods already reserved the capacity.",
+    points: [
+      {label: "Scheduler result", value: "Pod stays Pending with FailedScheduling"},
+      {label: "Condition / Event", value: "0/3 nodes are available: Insufficient cpu / Insufficient memory"},
+      {label: "Fix", value: "Right-size over-requested Pods, remove stale jobs, or add worker capacity"},
+    ],
+    verdict: "Zero free CPU/memory request headroom blocks placement regardless of low idle utilization.",
+  }}
+/>
 
 If 20 idle Pods each request `200m` CPU on a 4-core node, the node is 100% allocated on paper even though actual CPU utilization is near zero.
 
@@ -64,14 +86,34 @@ A widespread myth claims kubelet always evicts `BestEffort` first, then `Burstab
 Because a `Guaranteed` Pod has `limit == request`, it cannot exceed its memory request (the kernel OOM-kills it first at `memory.max`), which is why `Guaranteed` Pods are only evicted when the node itself is under severe pressure and lower-priority/over-request Pods have already been cleared.
 :::
 
-```mermaid
-flowchart TD
-  P["Node crosses eviction threshold<br/>(e.g., memory.available low)"] --> Over{"Pods using MORE than<br/>their memory request?"}
-  Over -->|"Yes"| RankOver["Rank by: 1) Lowest Priority<br/>2) Largest usage-above-request"]
-  Over -->|"No"| RankUnder["Rank by: 1) Lowest Priority<br/>2) Highest usage relative to request"]
-  RankOver --> Evict["Evict top candidate;<br/>re-evaluate node pressure"]
-  RankUnder --> Evict
-```
+<ComparisonView
+  title="Kubelet Node-Pressure Eviction Ranking"
+  subtitle="When memory.available crosses kubelet's eviction threshold, kubelet targets Pods exceeding their memory request first."
+  left={{
+    title: "Pods Exceeding Memory Request",
+    badge: "Evicted First",
+    tone: "danger",
+    summary: "BestEffort (0 request) and Burstable Pods currently consuming more RAM than requested.",
+    points: [
+      {label: "1st tie-breaker", value: "Lowest PriorityClass evicted first"},
+      {label: "2nd tie-breaker", value: "Largest usage-above-request delta (actual - request)"},
+      {label: "Result", value: "Pod is Evicted immediately; kubelet re-evaluates node memory pressure"},
+    ],
+    verdict: "Noisy neighbors running unreserved memory spikes take the hit first.",
+  }}
+  right={{
+    title: "Pods Within Memory Request",
+    badge: "Protected Longer",
+    tone: "warn",
+    summary: "Guaranteed Pods (request == limit) and Burstable Pods staying below their declared request.",
+    points: [
+      {label: "1st tie-breaker", value: "Only considered after over-request Pods are insufficient to relieve pressure"},
+      {label: "2nd tie-breaker", value: "Lowest PriorityClass, then highest usage relative to request"},
+      {label: "Critical pods", value: "High-priority system & booking workloads survive longest"},
+    ],
+    verdict: "Accurate memory requests protect well-behaved workloads during node memory contention.",
+  }}
+/>
 
 ### Namespace guardrails: `LimitRange` and `ResourceQuota`
 

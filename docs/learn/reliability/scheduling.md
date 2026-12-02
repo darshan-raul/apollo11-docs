@@ -26,15 +26,49 @@ When a Deployment creates a new Pod, `spec.nodeName` is empty. In a multi-node c
 
 `kube-scheduler` watches the API server for Pods with `spec.nodeName == ""` and runs each Pod through a deterministic scheduling cycle:
 
-```mermaid
-flowchart TD
-  Q["Scheduling Queue<br/>(ordered by Pod Priority)"] --> F["1. Filter Phase (Hard predicates)<br/>Eliminate infeasible nodes"]
-  F --> Any{"Feasible nodes >= 1?"}
-  Any -->|"No"| Preempt["Attempt Preemption /<br/>Emit FailedScheduling (Pending)"]
-  Any -->|"Yes"| S["2. Score Phase (Soft weights)<br/>Rank feasible nodes 0..100"]
-  S --> B["3. Bind Phase<br/>Atomic write of spec.nodeName"]
-  B --> K["Target Node Kubelet<br/>pulls image & starts Pod"]
-```
+<LayerStack
+  title="kube-scheduler Pipeline: Queue -> Filter -> Score -> Bind -> Kubelet"
+  subtitle="Every Pending Pod passes through four deterministic scheduling stages before any container image is pulled."
+  direction="top-down"
+  layers={[
+    {
+      id: "sched-queue",
+      name: "1. Scheduling Queue (ordered by Pod Priority)",
+      badge: "spec.nodeName empty",
+      sublabel: "FIFO within priority bands",
+      tone: "edge",
+      detail: "Watches unscheduled Pods and places higher PriorityClass Pods ahead of low-priority background work.",
+      items: ["Priority ordering", "Backoff queue on retries"],
+    },
+    {
+      id: "sched-filter",
+      name: "2. Filter Phase (Hard Predicates)",
+      badge: "Feasible nodes >= 1?",
+      sublabel: "Taints/tolerations, NodeResourcesFit, affinity, volumes",
+      tone: "warn",
+      detail: "Eliminates every Node that cannot legally run the Pod. If zero feasible nodes remain, scheduler attempts Preemption or emits FailedScheduling (Pending).",
+      items: ["Hard pass/fail gates", "0 feasible -> FailedScheduling"],
+    },
+    {
+      id: "sched-score",
+      name: "3. Score Phase (Soft Weights 0..100)",
+      badge: "Rank feasible nodes",
+      sublabel: "Topology spread, image locality, resource balance",
+      tone: "control",
+      detail: "Scores every surviving Node against soft plugins to prefer spreading replicas across zones/nodes and balanced utilization.",
+      items: ["Weighted 0..100 score", "Top-scoring node wins"],
+    },
+    {
+      id: "sched-bind",
+      name: "4. Bind Phase -> Target Node Kubelet",
+      badge: "Atomic spec.nodeName write",
+      sublabel: "Pull image & start Pod",
+      tone: "workload",
+      detail: "Scheduler writes spec.nodeName atomically in etcd; only then does the winning Node's kubelet watch the assignment, pull images, and launch containers.",
+      items: ["Atomic etcd Binding", "kubelet CRI start"],
+    },
+  ]}
+/>
 
 | Phase | Plugin examples | Failure outcome |
 |---|---|---|

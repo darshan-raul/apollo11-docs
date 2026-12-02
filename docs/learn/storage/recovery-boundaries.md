@@ -39,21 +39,64 @@ Never collapse storage durability into a single word. Production systems treat *
 | **Replication** | Streaming WAL, synchronous/asynchronous replicas (Raft/Patroni/CNPG) | Worker node loss, Availability Zone outage | Accidental `DROP TABLE` (replicated to every standby within milliseconds!) |
 | **Backup** | Point-in-time copy stored **outside** the primary failure domain | Accidental `DROP`/`DELETE`, storage corruption, total cluster destruction | Unrestorable dumps, backups taken on the same failed disk, data written *after* the last backup |
 
-```mermaid
-flowchart TB
-    subgraph Cluster["Failure Domain A: Kubernetes Cluster / kind Node"]
-        DB["booking-db-0 + PVC pg-data-booking-db-0<br/>(Survives Pod replacement)"]
-        CJ["CronJob: pg-backup (02:00 UTC)<br/>pg_dump -> .sql.gz"]
-        BPVC["PVC: pg-backups (local-path)<br/>Survives accidental DROP TABLE<br/>DOES NOT survive node/cluster loss"]
-        DB -->|"pg_dump"| CJ -->|"writes gzipped SQL"| BPVC
-    end
-
-    subgraph OffCluster["Failure Domain B: Off-Cluster Object Storage (Production Target)"]
-        S3["S3 / GCS / Object Lock Bucket<br/>Survives worker loss, namespace deletion,<br/>and total cluster destruction"]
-    end
-
-    BPVC -. "Required in production (Stage 9 / Velero)" .-> S3
-```
+<ArchitectureCanvas
+  title="Failure Domain Blast Radius: Cluster-Local PVCs vs. Off-Cluster Object Storage"
+  subtitle="In-cluster PVC backups survive logical mistakes (accidental DROP TABLE), but only off-cluster immutable backups survive worker or cluster loss."
+  flow={["booking-db-0 PVC", "CronJob pg-backup (02:00 UTC)", "pg-backups local-path PVC", "S3 / GCS Object Lock"]}
+  zones={[
+    {
+      id: "fd-cluster",
+      title: "Failure Domain A: Kubernetes Cluster / kind Node",
+      subtitle: "Protected against Pod replacement & SQL errors — NOT node disk loss",
+      tone: "warn",
+      items: [
+        {
+          id: "fd-db",
+          name: "booking-db-0 + PVC pg-data",
+          badge: "Survives Pod deletion",
+          sublabel: "Pinned to worker disk",
+          tone: "workload",
+          detail: "Survives Pod restarts and StatefulSet Pod recreation, but dies if that single worker host disk is wiped.",
+          connectsTo: ["fd-cj"],
+        },
+        {
+          id: "fd-cj",
+          name: "CronJob: pg-backup",
+          badge: "02:00 UTC daily",
+          sublabel: "pg_dump -> .sql.gz",
+          tone: "control",
+          detail: "Streams a logical SQL snapshot every night independently of the live PostgreSQL data files.",
+          connectsTo: ["fd-bpvc"],
+        },
+        {
+          id: "fd-bpvc",
+          name: "PVC: pg-backups (local-path)",
+          badge: "Same cluster",
+          sublabel: "Survives DROP TABLE only",
+          tone: "warn",
+          detail: "Recovers accidental table drops or bad migrations, but lives on a kind node so it is lost if the cluster is destroyed.",
+          connectsTo: ["fd-s3"],
+        },
+      ],
+    },
+    {
+      id: "fd-offcluster",
+      title: "Failure Domain B: Off-Cluster Object Storage",
+      subtitle: "Production target (Stage 9 / Velero)",
+      tone: "data",
+      items: [
+        {
+          id: "fd-s3",
+          name: "S3 / GCS / Object Lock Bucket",
+          badge: "Independent failure domain",
+          sublabel: "Survives cluster destruction",
+          tone: "data",
+          detail: "Separate durability zone & IAM boundary — restores full database state even after total node, namespace, or cluster loss.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ### Measuring disaster recovery: RPO and RTO
 

@@ -33,16 +33,52 @@ A `PriorityClass` (`scheduling.k8s.io/v1`) is a cluster-scoped object mapping a 
 2. **Queue ordering:** `kube-scheduler` pops higher-priority Pods from the scheduling queue first.
 3. **Preemption (when Filter returns 0 feasible nodes):** If a high-priority Pod cannot fit anywhere, the scheduler runs the `PostFilter` (`DefaultPreemption`) plugin:
 
-```mermaid
-flowchart TD
-  P["High-priority Pod unschedulable<br/>(e.g., booking, priority 1000000)"] --> Scan["Simulate evicting lower-priority Pods<br/>on each node (e.g., notification, -100000)"]
-  Scan --> Found{"Node where eviction frees<br/>enough capacity?"}
-  Found -->|"No"| Wait["Pod stays Pending<br/>(FailedScheduling)"]
-  Found -->|"Yes"| Pick["Select victim node<br/>(fewest PDB violations, lowest victim priority)"]
-  Pick --> Evict["Delete victim Pods & set<br/>status.nominatedNodeName on preemptor"]
-  Evict --> Recreate["Victim ReplicaSet creates replacement<br/>(stays Pending until room exists)"]
-  Evict --> Bind["Preemptor binds once victim terminates"]
-```
+<FlowStepper
+  title="Priority Preemption Flow (booking 1,000,000 vs. notification -100,000)"
+  subtitle="When no node has free headroom, kube-scheduler simulates evicting lower-priority Pods, chooses the cleanest victim node, and nominates the preemptor."
+  viewBox="0 0 760 225"
+  nodes={[
+    {id: "high", label: "High-Priority Pod", sublabel: "booking (priority 1000000)", x: 100, y: 115, width: 165, height: 64, tone: "edge"},
+    {id: "sim", label: "Scheduler Simulation", sublabel: "Evict lower-priority victims", x: 315, y: 115, width: 185, height: 68, tone: "control"},
+    {id: "victim", label: "Victim Node Selected", sublabel: "Fewest PDB hits / lowest pri", x: 540, y: 55, width: 180, height: 60, tone: "warn"},
+    {id: "fail", label: "FailedScheduling", sublabel: "No feasible victim -> Pending", x: 540, y: 175, width: 180, height: 56, tone: "danger"},
+  ]}
+  edges={[
+    {id: "e-scan", from: "high", to: "sim", label: "Unschedulable -> scan", tone: "control"},
+    {id: "e-pick", from: "sim", to: "victim", label: "Frees enough room", tone: "warn"},
+    {id: "e-none", from: "sim", to: "fail", label: "Insufficient even if evicted", dashed: true, tone: "danger"},
+  ]}
+  steps={[
+    {
+      title: "1. Critical Pod fails initial Filter phase",
+      badge: "Unschedulable",
+      description: "booking (PriorityClass 1,000,000) cannot fit on any node cleanly, so kube-scheduler enters preemption simulation instead of leaving it Pending immediately.",
+      activeNodes: ["high"],
+      activeEdges: [],
+    },
+    {
+      title: "2. Simulate evicting lower-priority Pods per node",
+      badge: "notification -100000",
+      description: "For each node, scheduler tests whether removing lower-priority Pods (such as notification at -100,000) frees enough CPU/memory without failing constraints.",
+      activeNodes: ["high", "sim"],
+      activeEdges: ["e-scan"],
+    },
+    {
+      title: "3. Pick cleanest victim node (or leave Pending)",
+      badge: "Fewest PDB violations",
+      description: "If no node frees enough room, Pod stays Pending (FailedScheduling). Otherwise scheduler chooses the victim node minimizing PDB disruption and victim priority.",
+      activeNodes: ["sim", "victim", "fail"],
+      activeEdges: ["e-pick", "e-none"],
+    },
+    {
+      title: "4. Evict victims, nominate node, bind preemptor",
+      badge: "nominatedNodeName",
+      description: "Scheduler deletes victim Pods and sets status.nominatedNodeName on booking. Victim ReplicaSet spawns a Pending replacement while booking binds once victims terminate.",
+      activeNodes: ["victim", "high"],
+      activeEdges: ["e-pick"],
+    },
+  ]}
+/>
 
 :::warning[Preemption deletes victims; it does not migrate them]
 Preemption calls `DELETE` on the lower-priority victim Pods (respecting their `terminationGracePeriodSeconds` and honoring PDBs on a *best-effort* basis, not a hard guarantee). The victim's Deployment/ReplicaSet immediately creates a replacement Pod, which remains `Pending` until cluster capacity frees up. If you want a high-priority Pod to jump the scheduling queue *without* evicting running Pods, set `preemptionPolicy: Never` on its `PriorityClass`.

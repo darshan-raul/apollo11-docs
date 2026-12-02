@@ -46,26 +46,64 @@ A `Deployment` places replicas onto whichever worker nodes the scheduler chooses
 4. **Same-node routing:** If `booking` (`10.244.1.5`) sends a packet to `flight` (`10.244.1.6`) on the same node, the packet leaves `booking`'s `eth0`, emerges on the node's root `netns` via its `veth`, hits the node's routing table (`10.244.1.6 dev vethYYYY`), and is forwarded directly into `flight`'s `veth`.
 5. **Cross-node routing:** If `booking` (`10.244.1.5`) sends a packet to `search` (`10.244.2.4`) on `apollo11-worker2`, `apollo11-worker`'s kernel matches the route installed by the `kindnet` DaemonSet: `10.244.2.0/24 via 172.18.0.4 dev eth0`. The packet traverses the Docker bridge (`172.18.0.0/16`) to `apollo11-worker2` (`172.18.0.4`), where `apollo11-worker2`'s kernel delivers it into `search`'s `veth`.
 
-```mermaid
-flowchart LR
-  subgraph W1["apollo11-worker (Node IP: 172.18.0.3 | PodCIDR: 10.244.1.0/24)"]
-    direction TB
-    B["booking Pod netns<br/>eth0: 10.244.1.5"]
-    V1["veth (root netns)"]
-    R1["Kernel route table:<br/>10.244.2.0/24 via 172.18.0.4"]
-    B <--> V1 <--> R1
-  end
-
-  subgraph W2["apollo11-worker2 (Node IP: 172.18.0.4 | PodCIDR: 10.244.2.0/24)"]
-    direction TB
-    R2["Kernel route table:<br/>10.244.2.4 dev veth-search"]
-    V2["veth (root netns)"]
-    S["search Pod netns<br/>eth0: 10.244.2.4"]
-    R2 <--> V2 <--> S
-  end
-
-  R1 <-->|"Docker L2 network (172.18.0.0/16)<br/>No NAT on Pod-to-Pod traffic"| R2
-```
+<ArchitectureCanvas
+  title="Cross-Node Pod-to-Pod Routing (No NAT)"
+  subtitle="Every Pod has a unique IP in its Node's PodCIDR; CNI veth pairs and host route tables preserve original Pod source/destination IPs."
+  flow={["booking netns (10.244.1.5)", "veth + route table", "Docker L2 172.18.0.0/16 (No NAT)", "veth-search", "search netns (10.244.2.4)"]}
+  zones={[
+    {
+      id: "cni-w1",
+      title: "apollo11-worker (Node 172.18.0.3)",
+      subtitle: "PodCIDR: 10.244.1.0/24",
+      tone: "worker",
+      items: [
+        {
+          id: "w1-pod",
+          name: "booking Pod netns",
+          badge: "eth0: 10.244.1.5",
+          sublabel: "Isolated Pod network namespace",
+          tone: "workload",
+          detail: "Packets leave eth0 with src=10.244.1.5, dst=10.244.2.4 directly — zero masquerading.",
+          connectsTo: ["w1-veth"],
+        },
+        {
+          id: "w1-veth",
+          name: "veth + host route table",
+          badge: "Root netns",
+          sublabel: "10.244.2.0/24 via 172.18.0.4",
+          tone: "control",
+          detail: "Kernel route table sees dst 10.244.2.4 belongs to worker2 PodCIDR and forwards over Docker bridge via 172.18.0.4.",
+          connectsTo: ["w2-route"],
+        },
+      ],
+    },
+    {
+      id: "cni-w2",
+      title: "apollo11-worker2 (Node 172.18.0.4)",
+      subtitle: "PodCIDR: 10.244.2.0/24",
+      tone: "data",
+      items: [
+        {
+          id: "w2-route",
+          name: "Host route + veth-search",
+          badge: "Root netns",
+          sublabel: "10.244.2.4 dev veth-search",
+          tone: "control",
+          detail: "Receives packet on 172.18.0.4 with original dst 10.244.2.4 and delivers it down the local veth pair.",
+          connectsTo: ["w2-pod"],
+        },
+        {
+          id: "w2-pod",
+          name: "search Pod netns",
+          badge: "eth0: 10.244.2.4",
+          sublabel: "Sees real src 10.244.1.5",
+          tone: "workload",
+          detail: "search Pod observes booking Pod's true IP 10.244.1.5 — required for NetworkPolicy and per-Pod observability.",
+        },
+      ],
+    },
+  ]}
+/>
 
 :::note[Direct routing vs. overlay encapsulation]
 `kindnet` works with plain L3 static routes because all `kind` nodes share a single L2 Docker bridge (`172.18.0.0/16`). In multi-subnet cloud or bare-metal clusters where underlying switches do not know about Pod CIDRs, CNI plugins such as Calico, Cilium, or Flannel either advertise Pod CIDRs via BGP, encapsulate packets in VXLAN/Geneve tunnels, or use native VPC routing (such as the AWS VPC CNI in Stage 9).

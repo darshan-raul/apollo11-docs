@@ -43,24 +43,34 @@ A normal `ClusterIP` Service allocates a virtual IP (`10.96.x.x`), and CoreDNS r
 
 Setting `spec.clusterIP: None` disables virtual IP allocation and kube-proxy packet rewriting entirely. Instead, CoreDNS watches the Service's `EndpointSlice` objects and returns the **actual Pod IPs** directly in DNS responses:
 
-```mermaid
-flowchart LR
-    Client["identity Pod<br/>(apollo-airlines-apps)"]
-
-    subgraph Normal["Path 1: Ordinary ClusterIP Service"]
-        DNS1["CoreDNS: identity-db<br/>A -> 10.96.x.x (Virtual IP)"]
-        KP["kube-proxy (iptables/IPVS)<br/>DNAT 10.96.x.x -> 10.244.1.15"]
-    end
-
-    subgraph Headless["Path 2: Headless Governing Service"]
-        DNS2["CoreDNS: identity-db-0.identity-db-headless<br/>A -> 10.244.1.15 (Direct Pod IP)"]
-    end
-
-    Pod["identity-db-0<br/>Pod IP: 10.244.1.15:5432"]
-
-    Client -->|"App DATABASE_URL"| DNS1 --> KP --> Pod
-    Client -->|"Direct member lookup"| DNS2 --> Pod
-```
+<ComparisonView
+  title="Ordinary ClusterIP Service vs. Headless Governing Service (clusterIP: None)"
+  subtitle="Application queries use the stable ClusterIP VIP; StatefulSet peer discovery uses headless DNS straight to Pod identity IPs."
+  left={{
+    title: "Path 1: Ordinary ClusterIP Service",
+    badge: "Virtual IP load-balanced",
+    tone: "control",
+    summary: "App DATABASE_URL connects to identity-db and lets kube-proxy forward to any Ready Pod.",
+    points: [
+      {label: "CoreDNS answer", value: "identity-db -> A 10.96.x.x (virtual ClusterIP)"},
+      {label: "Packet forwarding", value: "kube-proxy (iptables/IPVS) DNATs 10.96.x.x -> 10.244.1.15:5432"},
+      {label: "Best for", value: "Generic client reads/writes that should not hardcode a single Pod ordinal"},
+    ],
+    verdict: "Indirection via ClusterIP hides individual StatefulSet member identities behind one VIP.",
+  }}
+  right={{
+    title: "Path 2: Headless Governing Service",
+    badge: "Direct Pod IP (No VIP)",
+    tone: "workload",
+    summary: "clusterIP: None skips virtual IP allocation and publishes A records per ordinal Pod.",
+    points: [
+      {label: "CoreDNS answer", value: "identity-db-0.identity-db-headless -> A 10.244.1.15 directly"},
+      {label: "Packet forwarding", value: "Direct Pod-to-Pod TCP connection — zero kube-proxy DNAT"},
+      {label: "Best for", value: "Primary/replica elections, cluster peers, or targeting ordinal -0 / -1 explicitly"},
+    ],
+    verdict: "Stable DNS per ordinal gives stateful nodes predictable identity across restarts and reschedules.",
+  }}
+/>
 
 When a StatefulSet sets `spec.serviceName: identity-db-headless`, the StatefulSet controller populates each Pod's `spec.hostname` (`identity-db-0`) and `spec.subdomain` (`identity-db-headless`). CoreDNS then synthesizes the per-member FQDN:
 

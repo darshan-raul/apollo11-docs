@@ -35,16 +35,54 @@ Maintaining three separate copies of every manifest breaks immediately: a readin
 
 `kube-apiserver` never sees a Helm chart or Go template syntax. It receives standard `Deployment`, `StatefulSet`, `Service`, `HTTPRoute`, and `PodDisruptionBudget` manifests, validates them through normal API admission, persists them in `etcd`, and leaves reconciliation to Kubernetes controllers (`kube-controller-manager`, `kube-scheduler`, and node `kubelet`s).
 
-```mermaid
-flowchart LR
-  T["templates/<br/>(21 files)"] --> Schema["1. Merge values<br/>validate values.schema.json"]
-  V["values.yaml + values-&lt;env&gt;.yaml + --set"] --> Schema
-  Schema --> Render["2. Go template render<br/>to plain YAML"]
-  Render -->|helm template| Out["Local stdout / diff"]
-  Render -->|helm upgrade --install| API["3. kube-apiserver<br/>3-way merge + admission"]
-  API --> Sec["Release Secret<br/>sh.helm.release.v1.apollo11.vN"]
-  API --> Ctrl["Controllers + kubelet<br/>(Reconciliation / CRI pull)"]
-```
+<FlowStepper
+  title="Helm Rendering & Server Release Pipeline"
+  subtitle="Helm merges values, validates against values.schema.json, renders 21 templates, and either prints local YAML or applies a tracked release Secret."
+  viewBox="0 0 780 230"
+  nodes={[
+    {id: "inputs", label: "Templates + Values", sublabel: "21 files + values-<env>.yaml", x: 95, y: 115, width: 165, height: 64, tone: "edge"},
+    {id: "schema", label: "1. Merge & Schema", sublabel: "values.schema.json check", x: 300, y: 115, width: 160, height: 64, tone: "warn"},
+    {id: "render", label: "2. Go Template Render", sublabel: "Outputs plain YAML", x: 490, y: 115, width: 155, height: 64, tone: "control"},
+    {id: "local", label: "Local stdout / diff", sublabel: "helm template", x: 675, y: 50, width: 155, height: 54, tone: "data"},
+    {id: "api", label: "3. kube-apiserver", sublabel: "3-way merge + Release Secret", x: 675, y: 175, width: 175, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e1", from: "inputs", to: "schema", label: "Merge + --set", tone: "edge"},
+    {id: "e2", from: "schema", to: "render", label: "Validated inputs", tone: "warn"},
+    {id: "e3", from: "render", to: "local", label: "helm template", dashed: true, tone: "data"},
+    {id: "e4", from: "render", to: "api", label: "helm upgrade --install", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Merge values layers and validate values.schema.json",
+      badge: "Schema gate",
+      description: "Helm combines chart defaults (values.yaml), values-<env>.yaml, and --set flags, then checks types/constraints against values.schema.json.",
+      activeNodes: ["inputs", "schema"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. Render 21 Go templates into plain Kubernetes YAML",
+      badge: "Pure client render",
+      description: "Helm evaluates _helpers.tpl and all 21 template files into concrete Kubernetes manifests.",
+      activeNodes: ["schema", "render"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3A. Dry inspection via helm template (no cluster changes)",
+      badge: "Offline preview",
+      description: "helm template prints rendered manifests directly to stdout/diff without contacting kube-apiserver or writing Release Secrets.",
+      activeNodes: ["render", "local"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "3B. helm upgrade --install applies 3-way merge & Release Secret",
+      badge: "sh.helm.release.v1",
+      description: "kube-apiserver validates admission rules, controllers + kubelet reconcile workloads, and Helm stores sh.helm.release.v1.apollo11.vN in a cluster Secret.",
+      activeNodes: ["render", "api"],
+      activeEdges: ["e4"],
+    },
+  ]}
+/>
 
 ## How Helm 4 builds, validates, and records a release
 

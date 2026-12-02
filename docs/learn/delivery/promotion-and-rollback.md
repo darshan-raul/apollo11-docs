@@ -201,11 +201,34 @@ Setting `revisionHistoryLimit: 0` on a `Deployment` deletes prior `ReplicaSet`s 
 | **Helm / Argo History** | Creates a new Helm revision (`Rollback to N`) or Argo `OutOfSync` state (`prod` emergency) | Database schema alterations (`ALTER TABLE`, dropped columns) executed by the bad release |
 | **Init SQL** | Reverts `values.yaml` / ConfigMap text | **Existing Postgres PVCs:** `/docker-entrypoint-initdb.d/` runs only when `PGDATA` is empty on initial boot |
 
-```mermaid
-flowchart LR
-  Bad["Broken v1.1.0 runs 15 min<br/>writes rows to booking-db<br/>fires notification events"] -->|helm / git rollback| Good["Old v1.0.0 Pod template restored<br/>Pods Ready, traffic recovers"]
-  Bad -.->|"Persists after rollback"| Side["Bad DB rows + emitted events<br/>remain for data reconciliation"]
-```
+<ComparisonView
+  title="What Rollback Undoes vs. What Persists After a Faulty Release"
+  subtitle="Reverting a Deployment or Helm revision restores stateless Pod templates cleanly, while external state mutated by v1.1.0 remains."
+  left={{
+    title: "Restored by Helm / Git Rollback",
+    badge: "Traffic recovers",
+    tone: "workload",
+    summary: "Control-plane manifests and running Pods revert cleanly to v1.0.0.",
+    points: [
+      {label: "Pod template", value: "v1.0.0 container image, args, and ConfigMaps restored"},
+      {label: "Workloads", value: "Deployment rolls new Ready v1.0.0 Pods back into Service endpoints"},
+      {label: "Application availability", value: "API HTTP errors stop once v1.1.0 Pods terminate"},
+    ],
+    verdict: "Stateless Kubernetes configuration and compute rollback deterministically.",
+  }}
+  right={{
+    title: "Persists After v1.1.0 Runs for 15 Minutes",
+    badge: "Manual reconciliation needed",
+    tone: "danger",
+    summary: "Side effects emitted while broken v1.1.0 served live requests outlive the Pod template rollback.",
+    points: [
+      {label: "booking-db rows", value: "Bad / malformed rows committed during the 15-minute window stay in Postgres"},
+      {label: "Emitted events", value: "Published notification emails, webhooks, or queue messages cannot be unsent"},
+      {label: "Recovery action", value: "Run compensating SQL cleanup / PITR restore or idempotent data repair"},
+    ],
+    verdict: "Schema backward-compatibility + compensating data fixes are still mandatory alongside fast rollback.",
+  }}
+/>
 
 ### Safe database evolution: Expand → Deploy → Verify → Contract
 

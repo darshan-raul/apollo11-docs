@@ -34,26 +34,36 @@ When a ReplicaSet replaces a deleted Pod, it instantiates a brand-new Pod from `
 | `ConfigMap` and `Secret` references | **`emptyDir` volumes:** scratch directories provisioned on the node for the Pod's lifetime |
 | Volume mount definitions | **Pod identity:** Pod name suffix, Pod UID, and Pod IP address |
 
-```mermaid
-flowchart LR
-  subgraph Old["Old Pod: booking-db-5f8d9c7b4-xk2lp"]
-    M1["Process RAM"]
-    FS1["overlayfs writable layer"]
-    ED1["emptyDir: pg-data<br/>(/var/lib/postgresql/data + bookings table)"]
-    IP1["Pod IP: 10.244.1.8"]
-  end
-
-  Old -->|"Pod deleted / evicted"| GONE["Node kubelet tears down<br/>cgroup + overlayfs + emptyDir"]
-
-  RS["ReplicaSet: booking-db-5f8d9c7b4"] -->|"creates from spec.template"| New
-
-  subgraph New["New Pod: booking-db-5f8d9c7b4-m9r4q"]
-    M2["Fresh RAM"]
-    FS2["Clean overlayfs"]
-    ED2["Brand-new emptyDir: pg-data<br/>(Postgres runs initdb: 0 tables!)"]
-    IP2["New Pod IP: 10.244.2.11"]
-  end
-```
+<ComparisonView
+  title="Why Deleting an emptyDir Database Pod Wipes All Tables"
+  subtitle="ReplicaSet replaces the Pod template cleanly — along with brand-new empty RAM, overlayfs, Pod IP, and emptyDir."
+  left={{
+    title: "Old Pod: booking-db-5f8d9c7b4-xk2lp",
+    badge: "Deleted / Evicted",
+    tone: "warn",
+    summary: "Node kubelet tears down the cgroup, writable overlayfs layer, and emptyDir directory tied to the old Pod UID.",
+    points: [
+      {label: "Process RAM", value: "Torn down immediately when Postgres exits"},
+      {label: "overlayfs writable layer", value: "Destroyed with container teardown"},
+      {label: "emptyDir: pg-data", value: "Wiped along with /var/lib/postgresql/data + bookings rows"},
+      {label: "Pod IP", value: "10.244.1.8 released"},
+    ],
+    verdict: "Nothing inside a Pod's local directory survives Pod deletion.",
+  }}
+  right={{
+    title: "New Pod: booking-db-5f8d9c7b4-m9r4q",
+    badge: "ReplicaSet heals",
+    tone: "danger",
+    summary: "ReplicaSet stamps a replacement Pod from spec.template on any available worker node.",
+    points: [
+      {label: "Process RAM", value: "Fresh empty buffer pool"},
+      {label: "overlayfs writable layer", value: "Clean image filesystem"},
+      {label: "emptyDir: pg-data", value: "Brand-new empty directory — Postgres runs initdb: 0 tables!"},
+      {label: "Pod IP", value: "New Pod IP 10.244.2.11 assigned"},
+    ],
+    verdict: "Self-healing preserves process uptime, NOT database state — StatefulSets + PVCs solve this in Stage 3.",
+  }}
+/>
 
 ### Two distinct Stage 1 patterns: `booking-db` (`emptyDir`) vs. `redis` (zero volumes)
 

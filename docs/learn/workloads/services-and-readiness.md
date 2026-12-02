@@ -36,22 +36,99 @@ A Kubernetes `Service` is a declarative API object stored in etcd—not a proxy 
 
 Two completely separate pipelines turn that API object into working network traffic:
 
-```mermaid
-flowchart LR
-  subgraph Control["Control Path (Kubernetes API & Nodes)"]
-    SVC["Service: booking<br/>selector app=booking<br/>ClusterIP 10.96.x.y:8082"] --> ESC["EndpointSlice Controller<br/>(kube-controller-manager)"]
-    PODS["Pods matching app=booking<br/>Condition: Ready=True"] --> ESC
-    ESC -->|"writes Pod IPs + ports"| EPS["EndpointSlice object<br/>(routing data in etcd)"]
-    EPS -->|"watches slices"| KP["kube-proxy<br/>(DaemonSet on every node)"]
-    KP -->|"programs kernel rules"| KERNEL["Node netfilter / iptables<br/>or IPVS table"]
-  end
-
-  subgraph Data["Data Path (Packet Flow)"]
-    CALLER["Caller Pod<br/>curl http://booking:8082/readyz"] -->|"1. DNS query"| DNS["CoreDNS<br/>returns 10.96.x.y"]
-    CALLER -->|"2. TCP SYN to 10.96.x.y:8082"| DNAT["Node Kernel DNAT<br/>rewrites dst to Ready Pod IP"]
-    DNAT -->|"3. Direct packet"| POD["booking Pod<br/>10.244.x.z:8082"]
-  end
-```
+<ArchitectureCanvas
+  title="Service Control Path vs. Data Path"
+  subtitle="EndpointSlice + kube-proxy program kernel NAT rules asynchronously; every packet travels directly from caller to a Ready Pod IP."
+  flow={["EndpointSlice Controller", "kube-proxy", "Kernel iptables/IPVS", "Direct Pod IP"]}
+  zones={[
+    {
+      id: "svc-control",
+      title: "Control Path (Kubernetes API & Nodes)",
+      subtitle: "Populates Ready endpoints into node kernels",
+      tone: "control",
+      items: [
+        {
+          id: "ctl-svc",
+          name: "Service: booking",
+          badge: "ClusterIP 10.96.x.y",
+          sublabel: "selector app=booking :8082",
+          tone: "control",
+          detail: "Stable virtual IP and selector definition stored in etcd.",
+          connectsTo: ["ctl-esc"],
+        },
+        {
+          id: "ctl-pods",
+          name: "Matching Pods",
+          badge: "Condition: Ready=True",
+          sublabel: "app=booking",
+          tone: "workload",
+          detail: "Only Pods passing readinessProbe qualify for endpoint inclusion.",
+          connectsTo: ["ctl-esc"],
+        },
+        {
+          id: "ctl-esc",
+          name: "EndpointSlice Controller",
+          badge: "kube-controller-manager",
+          sublabel: "Writes Ready Pod IPs + ports",
+          tone: "control",
+          detail: "Reconciles Service selector + Pod Ready condition into EndpointSlice objects.",
+          connectsTo: ["ctl-kp"],
+        },
+        {
+          id: "ctl-kp",
+          name: "kube-proxy -> Netfilter",
+          badge: "Every Node",
+          sublabel: "iptables / IPVS DNAT rules",
+          tone: "data",
+          detail: "Watches EndpointSlices and reprograms kernel NAT rules on every node.",
+          connectsTo: ["dp-dnat"],
+        },
+      ],
+    },
+    {
+      id: "svc-data",
+      title: "Data Path (Packet Flow)",
+      subtitle: "Zero proxy hop in the request path",
+      tone: "worker",
+      items: [
+        {
+          id: "dp-caller",
+          name: "Caller Pod",
+          badge: "http://booking:8082/readyz",
+          sublabel: "1. DNS query -> 2. TCP SYN",
+          tone: "edge",
+          detail: "Resolves booking to ClusterIP 10.96.x.y via CoreDNS, then opens TCP connection.",
+          connectsTo: ["dp-dns", "dp-dnat"],
+        },
+        {
+          id: "dp-dns",
+          name: "CoreDNS",
+          badge: "10.96.x.y",
+          sublabel: "Returns Service ClusterIP",
+          tone: "data",
+          detail: "Answers booking.apollo-airlines.svc.cluster.local with the stable virtual ClusterIP.",
+        },
+        {
+          id: "dp-dnat",
+          name: "Node Kernel DNAT",
+          badge: "Netfilter",
+          sublabel: "Rewrites dst -> Ready Pod IP",
+          tone: "control",
+          detail: "Kernel immediately rewrites destination 10.96.x.y:8082 to an active Ready backend Pod IP.",
+          connectsTo: ["dp-pod"],
+        },
+        {
+          id: "dp-pod",
+          name: "booking Pod",
+          badge: "10.244.x.z:8082",
+          sublabel: "Direct Pod delivery",
+          tone: "workload",
+          detail: "Handles HTTP request directly over Pod network.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ### Step-by-step control path
 

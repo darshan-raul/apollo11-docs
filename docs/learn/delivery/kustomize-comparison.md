@@ -29,14 +29,88 @@ description: "Base plus overlay: how Kustomize transforms plain Kubernetes YAML 
 
 Kustomize never operates as a text search-and-replace tool. It parses every input YAML document into typed Kubernetes resource objects in memory, applies structured transformations by `Group/Version/Kind`, `namespace`, and `name`, and serializes the resulting YAML stream to `stdout`. That object-model parsing is why Kustomize can locate `Deployment/booking` regardless of document order—and why YAML comments in `generated.yaml` are stripped during build.
 
-```mermaid
-flowchart LR
-  Base["overlays/base<br/>generated.yaml (plain K8s YAML)<br/>+ base labels (includeSelectors: false)"] --> Dev["overlays/dev<br/>replicas: 1, :latest"]
-  Base --> Stg["overlays/staging<br/>replicas: 2, inherits :latest"]
-  Base --> Prod["overlays/prod<br/>replicas: 3, GHCR :v1.0.0<br/>+ pdb.yaml + JSON patch Always"]
-  Dev --> K1["kubectl kustomize<br/>(offline AST transform)"] --> Y1["Plain YAML → stdout / kubectl apply -k"]
-  Prod --> K2["kubectl kustomize<br/>(offline AST transform)"] --> Y2["Plain YAML → stdout / kubectl apply -k"]
-```
+<ArchitectureCanvas
+  title="Kustomize Overlays: Shared Base Transformed Offline Per Environment"
+  subtitle="One plain-YAML base powers dev, staging, and prod overlays via kubectl kustomize AST transforms — zero template strings."
+  flow={["overlays/base", "Per-env overlay patches", "kubectl kustomize (offline AST)", "Plain YAML -> kubectl apply -k"]}
+  zones={[
+    {
+      id: "kus-base",
+      title: "Shared Base (overlays/base)",
+      subtitle: "Single source of truth",
+      tone: "control",
+      items: [
+        {
+          id: "k-base",
+          name: "generated.yaml",
+          badge: "includeSelectors: false",
+          sublabel: "Plain Kubernetes YAML + base labels",
+          tone: "control",
+          detail: "Shared Deployments, Services, and config baseline without mutating immutable label selectors.",
+          connectsTo: ["k-dev", "k-stg", "k-prod"],
+        },
+      ],
+    },
+    {
+      id: "kus-envs",
+      title: "Environment Overlays",
+      subtitle: "Declarative strategic merge & JSON patches",
+      tone: "worker",
+      items: [
+        {
+          id: "k-dev",
+          name: "overlays/dev",
+          badge: "replicas: 1",
+          sublabel: ":latest image tag",
+          tone: "workload",
+          detail: "Single-replica local footprint iterating quickly against :latest.",
+          connectsTo: ["k-out-dev"],
+        },
+        {
+          id: "k-stg",
+          name: "overlays/staging",
+          badge: "replicas: 2",
+          sublabel: "Inherits :latest",
+          tone: "warn",
+          detail: "Multi-replica pre-prod topology testing rollouts and probes.",
+        },
+        {
+          id: "k-prod",
+          name: "overlays/prod",
+          badge: "replicas: 3 · GHCR :v1.0.0",
+          sublabel: "+ pdb.yaml + JSON patch Always",
+          tone: "data",
+          detail: "Production hardening: pinned release tag, PodDisruptionBudgets, and imagePullPolicy Always.",
+          connectsTo: ["k-out-prod"],
+        },
+      ],
+    },
+    {
+      id: "kus-render",
+      title: "Offline Client-Side Output",
+      subtitle: "No Helm Tiller/Release state needed",
+      tone: "edge",
+      items: [
+        {
+          id: "k-out-dev",
+          name: "Dev Rendered YAML",
+          badge: "kubectl kustomize",
+          sublabel: "stdout / kubectl apply -k",
+          tone: "edge",
+          detail: "Offline AST transformation emits deterministic plain YAML ready for diffing or apply -k.",
+        },
+        {
+          id: "k-out-prod",
+          name: "Prod Rendered YAML",
+          badge: "kubectl kustomize",
+          sublabel: "stdout / kubectl apply -k",
+          tone: "edge",
+          detail: "Auditable plain Kubernetes YAML with prod replicas, GHCR digest/tag, and PDBs baked in.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ## How Kustomize transforms objects in four stages
 

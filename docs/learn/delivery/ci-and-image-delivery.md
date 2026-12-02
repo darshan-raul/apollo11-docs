@@ -24,13 +24,61 @@ Answering *"Is commit `abc1234` actually serving traffic?"* requires tracing an 
 4. **Kubernetes manifest:** declares `spec.containers[0].image` (what was *asked for*).
 5. **Node runtime (`kubelet` + `containerd`):** pulls or loads the layers onto a node and records `status.containerStatuses[0].imageID` (the exact bytes *running*).
 
-```mermaid
-flowchart LR
-  C["1. Git commit<br/>abc1234"] --> CI["2. GitHub Actions<br/>lint → build + Trivy v0.75.0<br/>→ docker save artifact"]
-  CI --> R["3. GHCR (push/tag only)<br/>docker load → tag sha-abc1234, latest<br/>digest sha256:..."]
-  R --> M["4. Manifest<br/>spec.containers[0].image"]
-  M --> K["5. kubelet + containerd<br/>imagePullPolicy → Pod status.imageID"]
-```
+<FlowStepper
+  title="Supply Chain Pipeline: Git Commit -> Verified Digest on kubelet"
+  subtitle="Trace how source bytes become an immutable Trivy-scanned OCI artifact in GHCR and run via imagePullPolicy on each node."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "git", label: "1. Git Commit", sublabel: "abc1234", x: 75, y: 110, width: 120, height: 60, tone: "edge"},
+    {id: "ci", label: "2. GitHub Actions", sublabel: "lint -> build -> Trivy v0.75.0", x: 235, y: 110, width: 155, height: 64, tone: "control"},
+    {id: "ghcr", label: "3. GHCR", sublabel: "sha-abc1234 · sha256:...", x: 425, y: 110, width: 155, height: 64, tone: "data"},
+    {id: "man", label: "4. Manifest", sublabel: "containers[0].image", x: 575, y: 48, width: 135, height: 52, tone: "warn"},
+    {id: "kub", label: "5. kubelet + containerd", sublabel: "status.imageID", x: 655, y: 160, width: 170, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e1", from: "git", to: "ci", label: "Trigger CI", tone: "edge"},
+    {id: "e2", from: "ci", to: "ghcr", label: "docker save -> load (push/tag)", tone: "control"},
+    {id: "e3", from: "ghcr", to: "man", label: "Pin tag / digest", dashed: true, tone: "data"},
+    {id: "e4", from: "man", to: "kub", label: "imagePullPolicy pull", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Commit abc1234 pushed to repository",
+      badge: "Source",
+      description: "Git commit abc1234 triggers the CI workflow cleanly from a reproducible source tree.",
+      activeNodes: ["git"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. GitHub Actions builds, lints, and scans with Trivy v0.75.0",
+      badge: "CI Gate",
+      description: "CI builds the OCI image archive and scans it with Trivy v0.75.0 before any registry push occurs.",
+      activeNodes: ["ci"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Push / tag loads scanned artifact into GHCR",
+      badge: "sha256:...",
+      description: "On main/tag pushes, docker load publishes the verified archive tagged sha-abc1234 and latest under an immutable sha256 digest.",
+      activeNodes: ["ghcr"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "4. Manifest references image tag or sha256 digest",
+      badge: "spec.template",
+      description: "Deployment spec.containers[0].image declares the target artifact reference for Kubernetes.",
+      activeNodes: ["man"],
+      activeEdges: ["e4"],
+    },
+    {
+      title: "5. kubelet + containerd pull and record exact status.imageID",
+      badge: "Runtime verified",
+      description: "kubelet evaluates imagePullPolicy, pulls missing layers via containerd, and records the exact pulled sha256 in Pod status.containerStatuses[].imageID.",
+      activeNodes: ["kub", "ghcr"],
+      activeEdges: ["e4"],
+    },
+  ]}
+/>
 
 | Handoff | What it proves | What it does **not** prove |
 |---|---|---|

@@ -31,19 +31,91 @@ MetalLB deploys two distinct workloads into the `metallb-system` namespace:
 2. **`speaker` (`DaemonSet` on every node):** Configured by `L2Advertisement` (`apollo-l2`). Using a `memberlist` gossip ring across all cluster nodes, the speakers elect **one** leader node for `172.18.0.50`. When a client on the `172.18.0.0/16` Docker bridge sends an **ARP** broadcast (*"Who has `172.18.0.50`?"*), only the elected speaker replies with its node's MAC address.
 3. **Kernel delivery and failover:** Packets for `172.18.0.50:80` or `:443` land on the elected node's interface, where `kube-proxy` (`KUBE-SERVICES` → `KUBE-SVC-*` → `KUBE-SEP-*`) DNATs them to a ready backend Pod (Traefik in Substage 4, or Envoy Gateway in Substage 5). If the leader node fails, another `speaker` takes ownership and broadcasts a **gratuitous ARP** frame to update neighbors' ARP caches.
 
-```mermaid
-flowchart TB
-  subgraph Control["MetalLB Control Plane (metallb-system)"]
-    SVC["Service: traefik / Envoy<br/>type: LoadBalancer"] --> CTRL["MetalLB controller (Deployment)<br/>reads IPAddressPool 172.18.0.50-100"]
-    CTRL -->|"patches status.loadBalancer.ingress"| IP["Assigned EXTERNAL-IP:<br/>172.18.0.50"]
-  end
-
-  subgraph Data["L2 ARP Data Path (kind Docker bridge 172.18.0.0/16)"]
-    Client["Client → 172.18.0.50:80 / :443"] -->|"ARP: Who has 172.18.0.50?"| SPK["MetalLB speaker (DaemonSet, elected node)<br/>Replies with node MAC"]
-    SPK -->|"Packet arrives at node eth0"| IPT["kube-proxy iptables<br/>(KUBE-SERVICES → KUBE-SVC → DNAT)"]
-    IPT --> Pod["Traefik (Substage 4) or<br/>Envoy Gateway Pod (Substage 5)"]
-  end
-```
+<ArchitectureCanvas
+  title="MetalLB Control Plane & L2 ARP Data Path (kind Docker Bridge)"
+  subtitle="MetalLB controller allocates 172.18.0.50 in the Service status; an elected speaker DaemonSet answers L2 ARP for that IP."
+  flow={["IPAddressPool", "status.loadBalancer.ingress", "L2 ARP Speaker", "kube-proxy DNAT", "Ingress / Gateway Pod"]}
+  zones={[
+    {
+      id: "mlb-control",
+      title: "MetalLB Control Plane (metallb-system)",
+      subtitle: "Allocates external IPs from IPAddressPool 172.18.0.50-100",
+      tone: "control",
+      items: [
+        {
+          id: "mlb-svc",
+          name: "Service: traefik / Envoy",
+          badge: "type: LoadBalancer",
+          sublabel: "Requests external IP",
+          tone: "control",
+          detail: "LoadBalancer Service starts with <pending> EXTERNAL-IP until MetalLB controller claims an address.",
+          connectsTo: ["mlb-ctrl"],
+        },
+        {
+          id: "mlb-ctrl",
+          name: "MetalLB Controller",
+          badge: "Deployment",
+          sublabel: "Reads IPAddressPool 172.18.0.50-100",
+          tone: "control",
+          detail: "Picks a free address from the configured pool and patches Service status.loadBalancer.ingress.",
+          connectsTo: ["mlb-ip"],
+        },
+        {
+          id: "mlb-ip",
+          name: "EXTERNAL-IP: 172.18.0.50",
+          badge: "Assigned",
+          sublabel: "status.loadBalancer.ingress",
+          tone: "workload",
+          detail: "Now visible in kubectl get svc and advertised by MetalLB speakers on the L2 bridge.",
+          connectsTo: ["mlb-spk"],
+        },
+      ],
+    },
+    {
+      id: "mlb-data",
+      title: "L2 ARP Data Path (kind bridge 172.18.0.0/16)",
+      subtitle: "Node MAC ownership -> kube-proxy NAT -> Pod",
+      tone: "worker",
+      items: [
+        {
+          id: "mlb-cli",
+          name: "Client -> 172.18.0.50:80 / :443",
+          badge: "ARP Who has 172.18.0.50?",
+          sublabel: "L2 broadcast on Docker bridge",
+          tone: "edge",
+          detail: "Sender resolves 172.18.0.50 MAC address on 172.18.0.0/16 before sending TCP packets.",
+          connectsTo: ["mlb-spk"],
+        },
+        {
+          id: "mlb-spk",
+          name: "MetalLB Speaker (Elected Node)",
+          badge: "DaemonSet",
+          sublabel: "Replies with leader node MAC",
+          tone: "data",
+          detail: "One elected speaker answers ARP with its own node MAC so traffic lands on node eth0.",
+          connectsTo: ["mlb-ipt"],
+        },
+        {
+          id: "mlb-ipt",
+          name: "kube-proxy iptables",
+          badge: "KUBE-SERVICES -> DNAT",
+          sublabel: "Translates 172.18.0.50 -> Pod IP",
+          tone: "control",
+          detail: "Node netfilter DNATs incoming LoadBalancer traffic across Ready backend endpoints.",
+          connectsTo: ["mlb-pod"],
+        },
+        {
+          id: "mlb-pod",
+          name: "Traefik (Substage 4) or Envoy Pod (Substage 5)",
+          badge: "Gateway backend",
+          sublabel: "Handles HTTP/HTTPS",
+          tone: "workload",
+          detail: "Terminates TLS and routes traffic by hostname/path inside apollo-airlines.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ### How `externalTrafficPolicy: Local` changes speaker election
 

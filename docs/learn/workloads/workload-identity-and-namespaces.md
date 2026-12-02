@@ -30,23 +30,35 @@ By default, when a Pod omits `spec.serviceAccountName`, Kubernetes assigns the n
 
 A **`Namespace`** partitions resource names, RBAC scope, and deletion boundaries inside a single cluster. Stage 1 places all 10 Apollo Airlines components and 3 init Jobs inside `apollo-airlines`:
 
-```mermaid
-flowchart TB
-  subgraph Cluster["Cluster-Scoped Resources (No Namespace)"]
-    NS["Namespace: apollo-airlines"]
-    NODE["Nodes: control-plane, worker, worker2"]
-    PV["PersistentVolumes (Stage 3+)"]
-  end
-
-  subgraph Namespaced["Namespaced Resources inside apollo-airlines"]
-    SA["13 ServiceAccounts<br/>(automountServiceAccountToken: false)"]
-    DEP["10 Deployments + 3 Jobs"]
-    SVC["10 ClusterIP Services<br/>(<svc>.apollo-airlines.svc.cluster.local)"]
-    CFG["ConfigMaps & Secrets"]
-  end
-
-  NS --> Namespaced
-```
+<ComparisonView
+  title="Cluster-Scoped Objects vs. Namespaced Workload Objects"
+  subtitle="Namespaces isolate DNS names, ServiceAccounts, and workload resources without spinning up separate clusters."
+  left={{
+    title: "Cluster-Scoped Resources (Global)",
+    badge: "No Namespace",
+    tone: "control",
+    summary: "Global objects visible across the entire Kubernetes API server.",
+    points: [
+      {label: "Namespaces", value: "e.g. apollo-airlines (partitioning boundary itself is cluster-scoped)"},
+      {label: "Nodes", value: "control-plane, worker, worker2 compute hosts"},
+      {label: "PersistentVolumes (Stage 3+)", value: "Cluster-level storage objects bound by namespaced PVCs"},
+    ],
+    verdict: "Deleting a Namespace leaves Cluster-scoped Nodes intact (unless PVs have Delete reclaim policy).",
+  }}
+  right={{
+    title: "Namespaced Resources (inside apollo-airlines)",
+    badge: "Tenant Boundary",
+    tone: "workload",
+    summary: "Every service, identity, config, and workload for Apollo lives inside its namespace boundary.",
+    points: [
+      {label: "ServiceAccounts", value: "13 ServiceAccounts (automountServiceAccountToken: false)"},
+      {label: "Workloads", value: "10 Deployments + 3 Jobs"},
+      {label: "Services", value: "10 ClusterIP Services (<svc>.apollo-airlines.svc.cluster.local)"},
+      {label: "Config & Secrets", value: "Namespace-scoped ConfigMaps & Secrets"},
+    ],
+    verdict: "Deleting the apollo-airlines Namespace cascades and removes all namespaced resources inside it.",
+  }}
+/>
 
 Use `kubectl api-resources` to ask the live API server which object kinds live inside a Namespace and which are cluster-wide:
 

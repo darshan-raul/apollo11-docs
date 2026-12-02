@@ -38,10 +38,53 @@ for the canonical clone → pinned checkout → bootstrap → verification seque
 
 ## Learning loop used throughout
 
-```mermaid
-flowchart LR
-  B["Briefing: what hurts now"] --> R["Chapters: the concepts"] --> W["Walkthrough: run it, see why"] --> N["What is still missing"] --> B
-```
+<FlowStepper
+  title="How Every Apollo Stage Teaches Kubernetes"
+  subtitle="Follow the four-step learning loop across each stage: feel the failure first, study the mechanism, verify on your cluster, then spot the next gap."
+  viewBox="0 0 760 220"
+  nodes={[
+    {id: "brief", label: "1. Briefing", sublabel: "What hurts now", x: 115, y: 60, width: 170, height: 64, tone: "warn"},
+    {id: "chapters", label: "2. Chapters", sublabel: "The concepts", x: 645, y: 60, width: 170, height: 64, tone: "control"},
+    {id: "walk", label: "3. Walkthrough", sublabel: "Run it, see why", x: 645, y: 165, width: 170, height: 64, tone: "workload"},
+    {id: "missing", label: "4. Next Gap", sublabel: "What is still missing", x: 115, y: 165, width: 170, height: 64, tone: "danger"},
+  ]}
+  edges={[
+    {id: "e1", from: "brief", to: "chapters", label: "Why it breaks", tone: "warn"},
+    {id: "e2", from: "chapters", to: "walk", label: "Apply & observe", tone: "control"},
+    {id: "e3", from: "walk", to: "missing", label: "Spot new trade-off", tone: "workload"},
+    {id: "e4", from: "missing", to: "brief", label: "Next stage opens", dashed: true, tone: "danger"},
+  ]}
+  steps={[
+    {
+      title: "1. Start with what hurts now",
+      badge: "Mission Briefing",
+      description: "Inspect the live limitation in Apollo's current deployment before adding any new YAML.",
+      activeNodes: ["brief"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. Learn the underlying mechanism",
+      badge: "Concept Chapters",
+      description: "Read the focused concept chapters that explain how Kubernetes objects, controllers, or networking solve that limitation.",
+      activeNodes: ["chapters"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Execute and observe the diff",
+      badge: "Live Walkthrough",
+      description: "Deploy the stage onto your kind cluster and prove the new behavior with kubectl and HTTP checks.",
+      activeNodes: ["walk"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "4. Identify what is still missing",
+      badge: "Repeat for next stage",
+      description: "Every solved problem exposes the next production boundary (for example, stateless Pods work, so database state now needs a PVC), launching the next stage.",
+      activeNodes: ["missing", "brief"],
+      activeEdges: ["e4"],
+    },
+  ]}
+/>
 
 - Every stage starts from a limit of the previous one, and ends by naming the next one.
 - Read each step's **Why this way** and **Compared with** bullets. They matter more than the commands.

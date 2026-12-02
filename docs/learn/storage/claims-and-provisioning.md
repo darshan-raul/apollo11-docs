@@ -43,26 +43,62 @@ The Kubernetes API objects live in etcd; they contain **metadata only**, never y
 
 When a workload creates a PVC referencing a `StorageClass` with `volumeBindingMode: WaitForFirstConsumer` (the default on kind's `standard` StorageClass and modern cloud CSI drivers), provisioning is intentionally **delayed** until the scheduler places the first consuming Pod:
 
-```mermaid
-sequenceDiagram
-    participant STS as StatefulSet Controller
-    participant API as API Server
-    participant Sched as kube-scheduler
-    participant Prov as local-path-provisioner
-    participant Kubelet as kubelet (target worker)
-
-    STS->>API: Create PVC "pg-data-identity-db-0" (Phase: Pending)
-    STS->>API: Create Pod "identity-db-0" referencing PVC
-    Note over Prov: WaitForFirstConsumer:<br/>Provisioner waits; does NOT create PV yet
-    Sched->>API: Evaluate feasible nodes (CPU, memory, taints, affinity)
-    Sched->>API: Annotate PVC volume.kubernetes.io/selected-node="apollo11-worker"
-    Prov->>API: Watch PVC annotation; run helper Pod on apollo11-worker
-    Prov->>Prov: mkdir /var/local-path-provisioner/pvc-...
-    Prov->>API: Create PV with spec.nodeAffinity -> apollo11-worker
-    API->>API: Bind PVC <-> PV (Phase: Bound)
-    Sched->>API: Bind Pod "identity-db-0" to apollo11-worker
-    Kubelet->>Kubelet: Bind-mount host directory to /var/lib/postgresql/data & start postgres
-```
+<FlowStepper
+  title="WaitForFirstConsumer Dynamic Provisioning Handshake"
+  subtitle="local-path-provisioner delays creating the host directory and PV until kube-scheduler picks a Node for the Pod."
+  viewBox="0 0 780 240"
+  nodes={[
+    {id: "sts", label: "StatefulSet Controller", sublabel: "Creates PVC + Pod", x: 105, y: 120, width: 165, height: 64, tone: "control"},
+    {id: "api", label: "API Server", sublabel: "PVC Pending -> Bound", x: 325, y: 120, width: 155, height: 64, tone: "data"},
+    {id: "sched", label: "kube-scheduler", sublabel: "Chooses feasible Node", x: 545, y: 55, width: 165, height: 60, tone: "control"},
+    {id: "prov", label: "local-path-provisioner", sublabel: "Helper Pod mkdir + PV", x: 545, y: 185, width: 175, height: 60, tone: "warn"},
+    {id: "kub", label: "kubelet (worker)", sublabel: "Mounts PV -> /pgdata", x: 695, y: 120, width: 145, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-create", from: "sts", to: "api", label: "Create PVC + Pod", tone: "control"},
+    {id: "e-sel", from: "sched", to: "api", label: "Annotate selected-node", tone: "control"},
+    {id: "e-prov", from: "api", to: "prov", label: "Watch selected-node", dashed: true, tone: "warn"},
+    {id: "e-pv", from: "prov", to: "api", label: "Create PV (nodeAffinity)", tone: "data"},
+    {id: "e-bind", from: "api", to: "kub", label: "Bind Pod + Mount PV", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. StatefulSet creates Pending PVC + identity-db-0 Pod",
+      badge: "WaitForFirstConsumer",
+      description: "StatefulSet creates PVC pg-data-identity-db-0 (Phase: Pending) and Pod identity-db-0. WaitForFirstConsumer tells local-path-provisioner NOT to create a PV yet.",
+      activeNodes: ["sts", "api"],
+      activeEdges: ["e-create"],
+    },
+    {
+      title: "2. kube-scheduler picks worker and annotates PVC",
+      badge: "selected-node",
+      description: "Scheduler evaluates CPU, memory, taints, and affinity, picks apollo11-worker, and stamps volume.kubernetes.io/selected-node=apollo11-worker on the PVC.",
+      activeNodes: ["sched", "api"],
+      activeEdges: ["e-sel"],
+    },
+    {
+      title: "3. Provisioner runs helper Pod to mkdir on chosen worker",
+      badge: "On-node mkdir",
+      description: "local-path-provisioner sees the annotation and launches a helper Pod on apollo11-worker to create /var/local-path-provisioner/pvc-....",
+      activeNodes: ["api", "prov"],
+      activeEdges: ["e-prov"],
+    },
+    {
+      title: "4. PV created with nodeAffinity -> PVC <-> PV Bound",
+      badge: "Phase: Bound",
+      description: "Provisioner creates the PV pinned to apollo11-worker via spec.nodeAffinity, and Kubernetes binds pg-data-identity-db-0 <-> PV.",
+      activeNodes: ["prov", "api"],
+      activeEdges: ["e-pv"],
+    },
+    {
+      title: "5. Pod binds to apollo11-worker and kubelet starts Postgres",
+      badge: "Running",
+      description: "Scheduler binds identity-db-0 to apollo11-worker; kubelet bind-mounts the host PV directory into /var/lib/postgresql/data and launches postgres.",
+      activeNodes: ["api", "kub"],
+      activeEdges: ["e-bind"],
+    },
+  ]}
+/>
 
 Why does delayed binding matter? Under `volumeBindingMode: Immediate`, the provisioner creates the PV the moment the PVC is submitted — before any Pod exists. If the provisioner picks `apollo11-worker2` (or `us-east-1b` in AWS), and the scheduler later cannot place `identity-db-0` there due to taints, resource limits, or topology constraints, the Pod deadlocks in `Pending` (`volume node affinity conflict`). `WaitForFirstConsumer` lets the scheduler choose the node first, then instructs the provisioner to materialize the storage in that exact topology domain.
 
