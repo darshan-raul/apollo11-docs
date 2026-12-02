@@ -5,6 +5,7 @@ import KnowledgeCheck from '@site/src/components/KnowledgeCheck';
 import LessonMeta from '@site/src/components/LessonMeta';
 import DefenseMatrix from '@site/src/components/DefenseMatrix';
 import FlowStepper from '@site/src/components/FlowStepper';
+import ArchitectureCanvas from '@site/src/components/ArchitectureCanvas';
 
 export default {
   ...MDXComponents,
@@ -14,4 +15,5 @@ export default {
   LessonMeta,
   DefenseMatrix,
   FlowStepper,
+  ArchitectureCanvas,
 };

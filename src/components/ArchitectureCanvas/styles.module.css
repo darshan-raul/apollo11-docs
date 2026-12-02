@@ -1,0 +1,337 @@
+.wrapper {
+  margin: 1.5rem 0;
+  border-radius: 14px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface-muted);
+  overflow: hidden;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.9rem 1.15rem;
+  background: var(--apollo-surface);
+  border-bottom: 1px solid var(--apollo-border);
+}
+
+.kicker {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--apollo-accent);
+  margin-bottom: 0.15rem;
+}
+
+.title {
+  margin: 0 !important;
+  font-size: 1.05rem !important;
+  color: var(--apollo-ink);
+}
+
+.subtitle {
+  margin: 0.15rem 0 0 !important;
+  font-size: 0.84rem;
+  color: var(--apollo-ink-subtle);
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.counter {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 0.24rem 0.55rem;
+  border-radius: 999px;
+  background: var(--apollo-surface-muted);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink-muted);
+  margin-right: 0.15rem;
+}
+
+.ctrlBtn {
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.34rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface-muted);
+  color: var(--apollo-ink);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ctrlBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.ctrlPrimary {
+  background: var(--apollo-accent);
+  border-color: var(--apollo-accent);
+  color: #ffffff;
+}
+
+.ctrlPrimary:hover {
+  background: var(--apollo-accent-hover);
+  border-color: var(--apollo-accent-hover);
+  color: #ffffff;
+}
+
+.flowRibbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.7rem 1.15rem;
+  background: var(--apollo-surface);
+  border-bottom: 1px solid var(--apollo-border);
+}
+
+.flowStep {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.22rem 0.58rem;
+  border-radius: 999px;
+  background: var(--apollo-surface-muted);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink);
+}
+
+.flowArrow {
+  color: var(--apollo-accent);
+  font-weight: 700;
+  font-size: 0.86rem;
+}
+
+.zonesGrid,
+.zonesGridThree {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+  gap: 0.9rem;
+  padding: 1rem 1.15rem;
+}
+
+.zone {
+  border-radius: 12px;
+  border: 1.5px dashed var(--apollo-border-strong);
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.zone_control {
+  background: rgba(124, 58, 237, 0.05);
+  border-color: rgba(124, 58, 237, 0.3);
+}
+
+.zone_worker {
+  background: rgba(59, 130, 246, 0.05);
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+.zone_data {
+  background: rgba(16, 185, 129, 0.05);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+
+.zone_edge {
+  background: rgba(6, 182, 212, 0.05);
+  border-color: rgba(6, 182, 212, 0.3);
+}
+
+.zone_warn {
+  background: rgba(245, 158, 11, 0.05);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.zoneHead {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.zoneTitle {
+  font-size: 0.76rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--apollo-ink);
+}
+
+.zoneSubtitle {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.72rem;
+  color: var(--apollo-ink-subtle);
+}
+
+.itemsGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.itemCard {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  padding: 0.65rem 0.75rem;
+  border-radius: 9px;
+  border: 1.5px solid var(--apollo-border);
+  background: var(--apollo-surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.itemCard:hover {
+  transform: translateY(-1px);
+  border-color: var(--apollo-accent);
+}
+
+.itemSelected {
+  box-shadow: 0 0 0 2px var(--apollo-accent), 0 6px 16px rgba(124, 58, 237, 0.14);
+}
+
+.itemConnected {
+  border-style: dashed;
+  box-shadow: 0 0 0 1px var(--apollo-accent-border);
+}
+
+.tone_control {
+  border-left: 4px solid #8b5cf6;
+}
+
+.tone_workload {
+  border-left: 4px solid #3b82f6;
+}
+
+.tone_data {
+  border-left: 4px solid #10b981;
+}
+
+.tone_edge {
+  border-left: 4px solid #06b6d4;
+}
+
+.tone_warn {
+  border-left: 4px solid #f59e0b;
+}
+
+.tone_danger {
+  border-left: 4px solid #ef4444;
+}
+
+.itemTop {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.itemName {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--apollo-ink);
+  line-height: 1.25;
+}
+
+.itemBadge {
+  flex-shrink: 0;
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.4rem;
+  border-radius: 5px;
+  background: var(--apollo-surface-muted);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink-muted);
+}
+
+.itemSub {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.73rem;
+  color: var(--apollo-ink-subtle);
+  line-height: 1.35;
+}
+
+.inspector {
+  padding: 0.85rem 1.15rem;
+  background: var(--apollo-surface);
+  border-top: 1px solid var(--apollo-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
+.inspectorHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.inspectorTone {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+}
+
+.pill_control {
+  background: rgba(124, 58, 237, 0.14);
+  color: var(--apollo-accent);
+}
+
+.pill_workload {
+  background: rgba(59, 130, 246, 0.14);
+  color: #3b82f6;
+}
+
+.pill_data {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+
+.pill_edge {
+  background: rgba(6, 182, 212, 0.14);
+  color: #06b6d4;
+}
+
+.pill_warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+}
+
+.pill_danger {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.inspectorName {
+  font-size: 0.94rem;
+  color: var(--apollo-ink);
+}
+
+.inspectorBadge {
+  font-size: 0.74rem !important;
+}
+
+.inspectorDetail {
+  margin: 0 !important;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  color: var(--apollo-ink-muted);
+}

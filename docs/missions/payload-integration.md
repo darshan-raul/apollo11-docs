@@ -20,18 +20,90 @@ Stage 5 does not change Apollo Airlines' application behavior. Instead, it wraps
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  GIT["Git Repository<br/>code + manifests"] --> CI["GitHub Actions CI<br/>lint · build · push"]
-  CI --> GHCR["GHCR Registry<br/>sha-commit / latest"]
-  GIT --> PKG{"Packaging Layer"}
-  PKG -->|"templated release"| HELM["Helm Chart<br/>values-dev / staging / prod"]
-  PKG -->|"patch overlays"| KUST["Kustomize<br/>overlays/base + env overlays"]
-  HELM --> ARGO["Argo CD<br/>AppProject + 3 Applications"]
-  KUST -.-> ARGO
-  ARGO -->|"reconcile & drift detection"| K8S["Kubernetes Cluster<br/>10 Stage 4 workloads"]
-  GHCR -.->|"image pull"| K8S
-```
+<ArchitectureCanvas
+  title="Stage 5: Helm, Kustomize, GitHub Actions CI & Argo CD GitOps"
+  subtitle="Stage 5 wraps the exact Stage 4 workloads in parameterized packaging, immutable GHCR builds, and pull-based reconciliation."
+  flow={["Git Repo (Apollo11)", "CI + Trivy -> GHCR", "Helm / Kustomize", "Argo CD Sync", "kind Cluster (10 Workloads)"]}
+  zones={[
+    {
+      id: "source",
+      title: "Source & Container Registry",
+      subtitle: "Git + GitHub Actions + GHCR",
+      tone: "edge",
+      items: [
+        {
+          id: "git",
+          name: "Git Repository",
+          badge: "Truth",
+          sublabel: "charts · overlays · app code",
+          tone: "control",
+          connectsTo: ["ci", "helm", "kustomize"],
+          detail: "Holds both application source and declarative environment definitions—enabling peer-reviewed promotion across dev, staging, and prod."
+        },
+        {
+          id: "ci",
+          name: "GitHub Actions + GHCR",
+          badge: "Trivy-gated",
+          sublabel: "sha-<commit> & :latest (non-root)",
+          tone: "edge",
+          connectsTo: ["cluster"],
+          detail: "Runs Helm v4.3.1/kubectl v1.37.1/Go 1.27.3 validation, Trivy v0.75.0 scans, and publishes exact artifact tarballs for Stages 5–7 to GHCR."
+        }
+      ]
+    },
+    {
+      id: "pkg",
+      title: "Packaging Layer",
+      subtitle: "Dual-mode comparison",
+      tone: "control",
+      items: [
+        {
+          id: "helm",
+          name: "Helm Chart (Canonical)",
+          badge: "174 checks",
+          sublabel: "values-dev / staging / prod.yaml",
+          tone: "control",
+          connectsTo: ["argo"],
+          detail: "Canonical source of truth from Stage 5 onward. Supports values.schema.json validation, helm rollback, and helm test smoke hooks."
+        },
+        {
+          id: "kustomize",
+          name: "Kustomize Overlays",
+          badge: "163 checks",
+          sublabel: "overlays/base + env patches",
+          tone: "workload",
+          connectsTo: ["argo"],
+          detail: "Helm-generated base + strategic patches for pure-YAML comparison without Go template syntax."
+        }
+      ]
+    },
+    {
+      id: "gitops",
+      title: "GitOps Reconciliation",
+      subtitle: "argocd -> kind",
+      tone: "data",
+      items: [
+        {
+          id: "argo",
+          name: "Argo CD (Substage 5B)",
+          badge: "74 checks",
+          sublabel: "AppProject + 3 Applications",
+          tone: "warn",
+          connectsTo: ["cluster"],
+          detail: "Pulls Git continuously, computes ServerSideDiff, syncs apollo11-{dev,staging,prod}, and self-heals manual kubectl drift."
+        },
+        {
+          id: "cluster",
+          name: "Kubernetes Cluster",
+          badge: "Stage 4 stack",
+          sublabel: "10 workloads + Envoy Gateway",
+          tone: "data",
+          detail: "Pulls GHCR images onto worker nodes and maintains live resources matching Git."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Delivery paths compared in Stage 5
 

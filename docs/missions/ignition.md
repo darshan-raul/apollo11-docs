@@ -20,17 +20,89 @@ Ignition strips Apollo Airlines down to a single BusyBox HTTP Pod on a 3-node `k
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  U["kubectl apply"] --> API["kube-apiserver"]
-  API <--> ETCD[("etcd<br/>desired state")]
-  CTRL["kube-controller-manager<br/>Deployment -> ReplicaSet -> Pod"] <--> API
-  SCHED["kube-scheduler<br/>binds Pod -> Node"] <--> API
-  subgraph NODES["Worker Nodes (kind)"]
-    K["kubelet + containerd<br/>pulls image & starts Pod"]
-  end
-  API <--> K
-```
+<ArchitectureCanvas
+  title="Ignition Cluster Model: 3-Node kind Architecture"
+  subtitle="Every component reads and writes desired vs. observed state through kube-apiserver—never via direct node RPCs."
+  flow={["kubectl apply", "kube-apiserver (:6443)", "etcd (store)", "kube-scheduler + controllers", "kubelet + containerd"]}
+  zones={[
+    {
+      id: "cli",
+      title: "Operator CLI",
+      subtitle: "127.0.0.1:6443",
+      tone: "edge",
+      items: [
+        {
+          id: "kubectl",
+          name: "kubectl",
+          badge: "REST client",
+          sublabel: "apply · get · describe · logs",
+          tone: "edge",
+          connectsTo: ["apiserver"],
+          detail: "Submits stages/ignition/pod.yaml to kube-apiserver and exits 0 as soon as etcd persists the object—before scheduling or image pulling finishes."
+        }
+      ]
+    },
+    {
+      id: "cp",
+      title: "Control Plane",
+      subtitle: "apollo11-control-plane",
+      tone: "control",
+      items: [
+        {
+          id: "apiserver",
+          name: "kube-apiserver",
+          badge: ":6443",
+          sublabel: "Authn/Authz + Admission + Watch",
+          tone: "control",
+          connectsTo: ["etcd", "sched", "cm", "kubelet"],
+          detail: "The sole gateway to cluster state. Validates schemas, serves Watch streams, and rejects bad manifests immediately with 401/403/422."
+        },
+        {
+          id: "etcd",
+          name: "etcd",
+          badge: "Store",
+          sublabel: "MVCC key-value store",
+          tone: "data",
+          detail: "Persists desired cluster objects and resourceVersion counters. Never talks to kubectl, kubelet, or schedulers directly."
+        },
+        {
+          id: "sched",
+          name: "kube-scheduler",
+          badge: "Placement",
+          sublabel: "Writes spec.nodeName",
+          tone: "control",
+          connectsTo: ["apiserver"],
+          detail: "Watches unscheduled Pods, filters taints/resources, and assigns spec.nodeName. Pods stuck Pending show FailedScheduling events here."
+        },
+        {
+          id: "cm",
+          name: "kube-controller-manager",
+          badge: "Loops",
+          sublabel: "Deployment -> ReplicaSet -> Pod",
+          tone: "control",
+          connectsTo: ["apiserver"],
+          detail: "Runs reconciliation loops comparing desired spec against observed status. Bare Pods without a controller are never replaced if deleted."
+        }
+      ]
+    },
+    {
+      id: "workers",
+      title: "Worker Nodes",
+      subtitle: "apollo11-worker & worker2",
+      tone: "worker",
+      items: [
+        {
+          id: "kubelet",
+          name: "kubelet + containerd",
+          badge: "Node Agent",
+          sublabel: "CRI + kindnet CNI (10.244.0.0/16)",
+          tone: "workload",
+          detail: "Pulls busybox:1.36.1, creates the pause sandbox, starts apollo-shell, restarts crashed containers in place (same UID), and reports ImagePullBackOff/CrashLoopBackOff."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Control-plane & node responsibilities
 

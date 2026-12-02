@@ -20,15 +20,88 @@ Stage 7 teaches disciplined, measurement-first elasticity: record a load baselin
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  LOAD["Load Traffic<br/>GET /api/search"] --> SEARCH["search Deployment<br/>search-hpa: 1 -> 3 -> 1 replicas"]
-  SEARCH -->|"1. cache.get (TTL 300s)"| REDIS[("Redis 7<br/>HIT -> X-Cache: HIT")]
-  SEARCH -->|"2. on MISS / Redis down"| FLIGHT["flight Service -> Postgres<br/>X-Cache: MISS"]
-  MS["metrics-server"] -->|"CPU utilization"| HPA["search-hpa (HPA)<br/>bounds + stabilization window"]
-  HPA -.->|"scales replicas"| SEARCH
-  VPA["search-vpa (VPA 1.7.0)<br/>updateMode: Off (recommend only)"] -.->|"tracks usage"| SEARCH
-```
+<ArchitectureCanvas
+  title="Stage 7: Cache-Aside, HPA Scaling & VPA Right-Sizing"
+  subtitle="Measure first with k6, eliminate redundant work with Redis cache-aside, and autoscale search replicas safely."
+  flow={["k6 Load", "search Deployment", "Redis Cache (HIT / MISS)", "flight -> Postgres", "metrics-server + HPA + VPA (Off)"]}
+  zones={[
+    {
+      id: "traffic",
+      title: "Load & Request Path",
+      subtitle: "GET /api/search",
+      tone: "edge",
+      items: [
+        {
+          id: "k6",
+          name: "k6 Load Generator",
+          badge: "Baseline",
+          sublabel: "search.js & capacity.js",
+          tone: "edge",
+          connectsTo: ["search"],
+          detail: "Captures before/after p95 latency, error rate, and dropped iterations so caching and HPA gains are proven quantitatively."
+        },
+        {
+          id: "search",
+          name: "search Deployment",
+          badge: "1–3+ replicas",
+          sublabel: "HPA + topologySpread + PriorityClass",
+          tone: "workload",
+          connectsTo: ["redis", "flight"],
+          detail: "Checks Redis first, exposes cache_hits_total / cache_misses_total and X-Cache headers, and scales across workers via search-hpa."
+        }
+      ]
+    },
+    {
+      id: "cache",
+      title: "Cache & Upstream",
+      subtitle: "Graceful degradation",
+      tone: "data",
+      items: [
+        {
+          id: "redis",
+          name: "Redis 7 Cache-Aside",
+          badge: "300s TTL",
+          sublabel: "search:{origin}:{dest}:{date}",
+          tone: "data",
+          detail: "Returns X-Cache: HIT in milliseconds when warm. If redis-0 goes down, search fails open to flight instead of failing readiness."
+        },
+        {
+          id: "flight",
+          name: "flight -> flight-db",
+          badge: "MISS path",
+          sublabel: "X-Cache: MISS populates Redis",
+          tone: "workload",
+          detail: "Queried on cache misses (or Redis outages). booking always calls flight directly so seat inventory is never stale."
+        }
+      ]
+    },
+    {
+      id: "autoscale",
+      title: "Autoscaling & Capacity",
+      subtitle: "metrics-server + VPA 1.7.0",
+      tone: "control",
+      items: [
+        {
+          id: "hpa",
+          name: "search-hpa (HPA)",
+          badge: "70% CPU",
+          sublabel: "metrics.k8s.io + 300s scaleDown",
+          tone: "control",
+          connectsTo: ["search"],
+          detail: "Polls metrics-server every 15s and scales search replicas within [minReplicas, maxReplicas] using a 300s downscale stabilization window."
+        },
+        {
+          id: "vpa",
+          name: "search-vpa (VPA)",
+          badge: "updateMode: Off",
+          sublabel: "Advisory CPU/RAM sizing",
+          tone: "warn",
+          detail: "Runs in Off mode (outside dev) to recommend right-sized resource requests for Git review without mutating CPU requests under HPA."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Elasticity & caching controls introduced
 

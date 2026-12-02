@@ -20,14 +20,85 @@ Security in Kubernetes is never a single switch. Each control guards a different
 
 ## What changes in this module (planned architecture)
 
-```mermaid
-flowchart TB
-  API["1. API Boundary<br/>Authn + RBAC (ServiceAccount -> Role -> RoleBinding)"]
-  ADM["2. Admission & Runtime Boundary<br/>Pod Security Admission (Restricted) + Kyverno + seccomp/non-root"]
-  NET["3. Network Boundary<br/>Calico CNI + default-deny & per-service NetworkPolicies"]
-  SEC["4. Secrets & Supply Chain<br/>Vault / External Secrets Operator + Trivy / Cosign signatures"]
-  API --> ADM --> NET --> SEC
-```
+<ArchitectureCanvas
+  title="Stage 8 (Planned): Four-Layer Security Defense-in-Depth"
+  subtitle="Planned clean rebuild from Stage 7 Helm baseline—each layer protects a distinct boundary that the others cannot cover."
+  flow={["1. API RBAC", "2. Admission & PSA + Kyverno", "3. Calico NetworkPolicy", "4. Vault · ESO · Reloader · Cosign"]}
+  zones={[
+    {
+      id: "api",
+      title: "Layer 1 · API & Identity",
+      subtitle: "kube-apiserver boundary",
+      tone: "control",
+      items: [
+        {
+          id: "rbac",
+          name: "RBAC & ServiceAccounts",
+          badge: "Planned",
+          sublabel: "Role · RoleBinding · least privilege",
+          tone: "control",
+          detail: "Restricts who can read Secrets or mutate Deployments via kube-apiserver, while automountServiceAccountToken: false keeps unused JWTs out of app Pods."
+        }
+      ]
+    },
+    {
+      id: "runtime",
+      title: "Layer 2 · Admission & Runtime",
+      subtitle: "Object & kernel boundary",
+      tone: "worker",
+      items: [
+        {
+          id: "psa",
+          name: "PSA Restricted + Kyverno",
+          badge: "Admission",
+          sublabel: "Non-root · seccomp · readOnlyRootfs",
+          tone: "workload",
+          detail: "Enforces Restricted Pod Security Admission and Kyverno policies at admission time, paired with native sidecars and kubectl debug for shell-less containers."
+        }
+      ]
+    },
+    {
+      id: "net",
+      title: "Layer 3 · Network Isolation",
+      subtitle: "Calico CNI enforcement",
+      tone: "edge",
+      items: [
+        {
+          id: "calico",
+          name: "Calico NetworkPolicies",
+          badge: "East-West",
+          sublabel: "Default-deny + explicit allowlists",
+          tone: "edge",
+          detail: "Replaces kindnet so NetworkPolicies actually enforce L3/L4 packet filtering—blocking lateral frontend-to-DB connections while allowing CoreDNS :53."
+        }
+      ]
+    },
+    {
+      id: "supply",
+      title: "Layer 4 · Secrets & Supply Chain",
+      subtitle: "External secrets + signatures",
+      tone: "data",
+      items: [
+        {
+          id: "vault",
+          name: "Vault + ESO + Reloader",
+          badge: "Rotation",
+          sublabel: "Reloader v1.4.22 (opt-in, no PG)",
+          tone: "warn",
+          detail: "External Secrets Operator syncs secrets from Vault without committing plaintext to Git; opt-in Reloader rolls app Deployments on external Secret rotation."
+        },
+        {
+          id: "cosign",
+          name: "Trivy + Cosign Verification",
+          badge: "Supply chain",
+          sublabel: "Verify signed GHCR images",
+          tone: "data",
+          detail: "Blocks vulnerable or unsigned container images before deployment by verifying Cosign signatures and Trivy scan gates."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Four security boundaries (planned Stage 8 target)
 

@@ -93,27 +93,69 @@ In Stages 4–7, Envoy Gateway's `apollo-gateway` terminates TLS on port `443` u
 
 Kubernetes self-healing restores **compute capacity**, not the transactional outcome of an interrupted HTTP request:
 
-```mermaid
-sequenceDiagram
-  participant C as Passenger / Browser
-  participant E as Envoy Gateway
-  participant P as booking Pod (Old UID)
-  participant F as flight Service
-  participant D as booking-db-0
-  participant RS as ReplicaSet Controller
-
-  C->>E: POST /api/bookings {"flightId": "..."}
-  E->>P: Forward request (traceparent + X-Request-ID)
-  P->>F: PATCH /api/flights/:id/seats {"delta": -1}
-  F-->>P: 200 OK (seat reserved)
-  P->>D: INSERT INTO bookings (...)
-  D-->>P: COMMIT (row persisted on PVC)
-  P--xE: Pod OOMKilled / SIGKILL before writing HTTP 201
-  E-->>C: 502 Bad Gateway / connection reset
-  RS->>RS: Observed replicas (1) < Desired (2)
-  RS->>RS: Create replacement booking Pod (New UID)
-  Note over C,D: Row exists in booking-db, seat is taken, but client saw 502.<br/>Safe client retry requires an idempotency key!
-```
+<FlowStepper
+  title="Mid-Request Pod Crash: Why Self-Healing Still Needs Idempotency"
+  subtitle="Trace what happens when booking commits to booking-db-0 and is OOMKilled before writing HTTP 201 back to the passenger."
+  viewBox="0 0 900 340"
+  zones={[
+    {id: "edge", label: "Edge & Client", x: 16, y: 18, width: 222, height: 304, tone: "edge"},
+    {id: "apps", label: "App Compute (Pods & Controller)", x: 264, y: 18, width: 356, height: 304, tone: "worker"},
+    {id: "data", label: "Downstream & Persistence", x: 646, y: 18, width: 236, height: 304, tone: "data"}
+  ]}
+  nodes={[
+    {id: "client", label: "Passenger Browser", sublabel: "POST /api/bookings", x: 36, y: 66, width: 182, height: 56, tone: "edge"},
+    {id: "envoy", label: "Envoy Gateway", sublabel: "MetalLB :443 -> 502", x: 36, y: 204, width: 182, height: 56, tone: "warn"},
+    {id: "booking", label: "booking Pod (Old)", sublabel: "OOMKilled before 201!", x: 304, y: 66, width: 276, height: 58, tone: "danger"},
+    {id: "rs", label: "ReplicaSet Controller", sublabel: "Creates booking (New UID)", x: 304, y: 204, width: 276, height: 58, tone: "control"},
+    {id: "flight", label: "flight Service", sublabel: "PATCH seats delta -1 (200)", x: 668, y: 66, width: 192, height: 56, tone: "workload"},
+    {id: "db", label: "booking-db-0 (PVC)", sublabel: "INSERT bookings COMMIT", x: 668, y: 204, width: 192, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "client", to: "envoy", label: "HTTPS POST"},
+    {id: "e2", from: "envoy", to: "booking", label: "traceparent + X-Req-ID"},
+    {id: "e3", from: "booking", to: "flight", label: "Reserve seat"},
+    {id: "e4", from: "booking", to: "db", label: "COMMIT row"},
+    {id: "e5", from: "booking", to: "envoy", label: "SIGKILL -> 502", dashed: true},
+    {id: "e6", from: "rs", to: "booking", label: "Replace Pod", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Ingress",
+      title: "Browser submits POST /api/bookings through Envoy Gateway",
+      description: "Envoy terminates TLS on MetalLB 172.18.0.50, attaches W3C traceparent and X-Request-ID headers, and forwards to a Ready booking Pod.",
+      activeNodes: ["client", "envoy", "booking"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Step 2 · Seat Reserved",
+      title: "booking calls flight Service to decrement seat inventory",
+      description: "flight returns 200 OK after decrementing available seats in flight-db-0.",
+      activeNodes: ["booking", "flight"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 3 · Persisted",
+      title: "booking-db-0 commits the reservation row to its PVC",
+      description: "The booking row is now durably written to pg-data-booking-db-0 on disk.",
+      activeNodes: ["booking", "db"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 4 · Abrupt Crash",
+      title: "booking Pod is OOMKilled before sending HTTP 201",
+      description: "Before writing the response bytes back to Envoy, the kernel kills the container (Exit 137). Envoy returns 502 Bad Gateway to the passenger.",
+      activeNodes: ["booking", "envoy", "client"],
+      activeEdges: ["e5"]
+    },
+    {
+      badge: "Step 5 · Self-Heal & Idempotency",
+      title: "ReplicaSet replaces the Pod—but blind retries risk double booking",
+      description: "Kubernetes restores compute capacity with a new Pod UID, yet the seat is already taken and the row is committed. Safe retries require an application Idempotency-Key.",
+      activeNodes: ["rs", "booking", "db"],
+      activeEdges: ["e6"]
+    }
+  ]}
+/>
 
 During a planned rollout or node drain, Stage 4's `preStop` hook and graceful `SIGTERM` handler (both executing *within* `terminationGracePeriodSeconds`, not in addition to it) allow in-flight requests to finish before the socket closes. During an abrupt crash (`SIGKILL` / `OOMKilled` / power loss), only **application-level idempotency** (for example, an `Idempotency-Key` header checked against a unique constraint in `booking-db`) prevents a blind retry from creating a duplicate booking and decrementing a second seat.
 

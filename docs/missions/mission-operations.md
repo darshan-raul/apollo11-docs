@@ -20,26 +20,89 @@ Stage 6 instruments all five backend services without changing their public API:
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  subgraph APPS["ns: apollo-airlines-apps (5 instrumented backends)"]
-    SVC["identity · flight · booking<br/>search · notification<br/>/metrics · OTLP · JSON logs"]
-  end
-  subgraph OBS["ns: apollo-observability"]
-    PROM["Prometheus + Operator<br/>5 ServiceMonitors + Alerts"]
-    AM["Alertmanager + Blackbox"]
-    OTEL["OTel Collector (:4317)"] --> TEMPO["Tempo (Traces)"]
-    ALLOY["Grafana Alloy (DaemonSet)"] --> LOKI["Loki (Logs)"]
-    GRAF["Grafana<br/>grafana.apollo.local"]
-    PROM --> AM
-    PROM --> GRAF
-    TEMPO --> GRAF
-    LOKI --> GRAF
-  end
-  PROM -->|"scrapes /metrics"| SVC
-  SVC -->|"OTLP gRPC spans"| OTEL
-  ALLOY -->|"streams pods/log API"| SVC
-```
+<ArchitectureCanvas
+  title="Stage 6: Unified Metrics, Traces & Structured Logs Pipeline"
+  subtitle="Every booking carries trace_id and request_id so Grafana can pivot from a Prometheus alert to Tempo spans and Loki JSON logs."
+  flow={["5 Instrumented Backends", "Prometheus · OTel · Alloy", "Tempo · Loki · Alertmanager", "Grafana (grafana.apollo.local)"]}
+  zones={[
+    {
+      id: "apps",
+      title: "Instrumented Services",
+      subtitle: "ns: apollo-airlines-apps",
+      tone: "worker",
+      items: [
+        {
+          id: "backends",
+          name: "5 Backend Services",
+          badge: "OTel + Prom",
+          sublabel: "/metrics · OTLP :4317 · JSON logs",
+          tone: "workload",
+          connectsTo: ["prom", "otel", "alloy"],
+          detail: "identity, flight, booking, search, and notification emit RED histograms, propagate W3C traceparent headers, and log structured JSON with trace_id + request_id."
+        }
+      ]
+    },
+    {
+      id: "collect",
+      title: "Collection & Alerting",
+      subtitle: "ns: apollo-observability",
+      tone: "control",
+      items: [
+        {
+          id: "prom",
+          name: "Prometheus + Operator",
+          badge: "5 ServiceMonitors",
+          sublabel: "Scrapes /metrics + evaluates SLO rules",
+          tone: "warn",
+          connectsTo: ["am", "graf"],
+          detail: "Prometheus Operator v0.93.0 watches ServiceMonitors and PrometheusRules, while Prometheus scrapes /metrics and sends firing alerts to Alertmanager + Blackbox."
+        },
+        {
+          id: "am",
+          name: "Alertmanager + Blackbox",
+          badge: "Probes & Routes",
+          sublabel: "HTTP/HTTPS endpoint checks",
+          tone: "danger",
+          detail: "Blackbox Exporter probes internal and Envoy HTTPS routes; Alertmanager deduplicates, silences, and routes alerts to receivers."
+        },
+        {
+          id: "otel",
+          name: "OTel Collector -> Tempo",
+          badge: "Traces",
+          sublabel: "OTLP gRPC :4317 -> 1Gi Tempo",
+          tone: "control",
+          connectsTo: ["graf"],
+          detail: "Ingests spans from all 5 services and stores full distributed booking waterfalls in Grafana Tempo."
+        },
+        {
+          id: "alloy",
+          name: "Grafana Alloy -> Loki",
+          badge: "Logs",
+          sublabel: "DaemonSet pods/log -> 1Gi Loki",
+          tone: "edge",
+          connectsTo: ["graf"],
+          detail: "Streams container JSON logs via loki.source.kubernetes into Loki without indexing high-cardinality trace_id as a stream label."
+        }
+      ]
+    },
+    {
+      id: "ui",
+      title: "Correlation Surface",
+      subtitle: "Envoy Gateway HTTPS",
+      tone: "data",
+      items: [
+        {
+          id: "graf",
+          name: "Grafana Dashboards",
+          badge: "5 dashboards",
+          sublabel: "grafana.apollo.local",
+          tone: "data",
+          detail: "Wires tracesToLogsV2 (Tempo -> Loki) and derivedFields (Loki -> Tempo) so engineers never troubleshoot blind."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Observability stack in `apollo-observability`
 

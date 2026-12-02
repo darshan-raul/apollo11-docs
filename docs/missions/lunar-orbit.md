@@ -20,22 +20,79 @@ In the cloud, a `LoadBalancer` Service provisions a billable cloud Network Load 
 
 ## What changes in this module (local vs cloud boundary)
 
-```mermaid
-flowchart LR
-  subgraph LOCAL["Local kind (Stages 1-7)"]
-    L1["MetalLB L2 IP + /etc/hosts"]
-    L2["local-path node directory"]
-    L3["3 Docker containers on 1 host"]
-    L4["kind delete cluster ($0)"]
-  end
-  subgraph CLOUD["Managed Cloud EKS (Planned Stage 9)"]
-    C1["Cloud NLB + External DNS / TLS"]
-    C2["EBS CSI volumes (AZ-pinned)"]
-    C3["Multi-AZ Managed Node Groups + EKS Pod Identity"]
-    C4["Velero Backup/Restore + Terraform Destroy"]
-  end
-  LOCAL ==>|"same workload manifests,<br/>new failure domains & cost"| CLOUD
-```
+<ArchitectureCanvas
+  title="Stage 9 (Planned): Local kind vs. Managed AWS EKS Capstone"
+  subtitle="Application manifests stay portable while edge load balancers, storage zones, IAM ownership, and cloud costs change fundamentally."
+  flow={["Terraform VPC + EKS", "NLB + External TLS", "EBS CSI (AZ-Pinned)", "Cluster Autoscaler + Upgrades", "Velero Restore + Zero-Residue Teardown"]}
+  zones={[
+    {
+      id: "local",
+      title: "Local kind (Stages 1–7)",
+      subtitle: "Single-host learning cluster",
+      tone: "worker",
+      items: [
+        {
+          id: "l-net",
+          name: "MetalLB + /etc/hosts",
+          badge: "$0",
+          sublabel: "Self-signed local TLS",
+          tone: "edge",
+          connectsTo: ["c-net"],
+          detail: "Simulates LoadBalancer Services on Docker bridge IPs (172.18.0.50–100) with local hosts-file routing."
+        },
+        {
+          id: "l-sto",
+          name: "local-path Host Dir",
+          badge: "Single node",
+          sublabel: "rancher.io/local-path",
+          tone: "workload",
+          connectsTo: ["c-sto"],
+          detail: "Writes Postgres PVCs onto one kind worker container's disk. Destroyed instantly on kind delete cluster."
+        }
+      ]
+    },
+    {
+      id: "cloud",
+      title: "AWS EKS Capstone (Planned Stage 9)",
+      subtitle: "Multi-AZ managed infrastructure",
+      tone: "control",
+      items: [
+        {
+          id: "c-net",
+          name: "AWS NLB + Real DNS/TLS",
+          badge: "Cloud LB",
+          sublabel: "AWS Load Balancer Controller",
+          tone: "edge",
+          detail: "Provisions billable AWS load balancers and public TLS certificates—must be cleaned up before terraform destroy."
+        },
+        {
+          id: "c-sto",
+          name: "EBS CSI (AZ-Pinned)",
+          badge: "gp3",
+          sublabel: "Bound to 1 Availability Zone",
+          tone: "data",
+          detail: "EBS volumes are zonal: booking-db-0 cannot reschedule to a worker in a different AZ than its gp3 volume."
+        },
+        {
+          id: "c-iam",
+          name: "Terraform + EKS Pod Identity",
+          badge: "Multi-AZ",
+          sublabel: "Cluster Autoscaler + rolling upgrades",
+          tone: "control",
+          detail: "Separates Terraform infrastructure state from Kubernetes Helm ownership, maps IAM roles via EKS Pod Identity, and enforces PDBs during EKS node upgrades."
+        },
+        {
+          id: "c-dr",
+          name: "Velero + Teardown Audit",
+          badge: "DR & Cost",
+          sublabel: "Rehearsed restore + EKS->GKE guide",
+          tone: "warn",
+          detail: "Requires a live restore rehearsal proving bookings survive namespace/cluster loss, plus an audited zero-orphan teardown and EKS-to-GKE portability analysis."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Local `kind` vs managed cloud mapping
 

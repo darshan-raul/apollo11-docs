@@ -21,15 +21,89 @@ Stage 3 decouples storage lifetime from Pod lifetime across all four stateful wo
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  APP["booking / identity / flight<br/>uses stable ClusterIP Service"] --> CIPS["ClusterIP Service<br/>booking-db:5432"]
-  CIPS --> POD["StatefulSet Pod<br/>booking-db-0"]
-  HSVC["Headless Service<br/>clusterIP: None"] -.->|"booking-db-0.booking-db-headless"| POD
-  POD --> PVC["PVC (1Gi)<br/>pg-data-booking-db-0"]
-  PVC -->|"WaitForFirstConsumer"| PV["PV (standard StorageClass /<br/>rancher.io/local-path on kind)"]
-  CM["Init SQL ConfigMap<br/>/docker-entrypoint-initdb.d/"] -.->|"runs only on empty PGDATA"| POD
-```
+<ArchitectureCanvas
+  title="Stage 3: Dual-Service StatefulSets, PVCs & Backup Separation"
+  subtitle="Separates data persistence (PVCs), stable ordinal reconnection (StatefulSets + headless DNS), and initialization/backups."
+  flow={["App Services", "ClusterIP (booking-db:5432)", "StatefulSet (booking-db-0)", "PVC (pg-data-booking-db-0)", "PV (local-path) + pg-backup"]}
+  zones={[
+    {
+      id: "svc",
+      title: "Client & Peer Discovery",
+      subtitle: "Two Services per DB",
+      tone: "edge",
+      items: [
+        {
+          id: "cips",
+          name: "ClusterIP Service",
+          badge: ":5432",
+          sublabel: "booking-db / identity-db / flight-db",
+          tone: "edge",
+          connectsTo: ["sts"],
+          detail: "App clients keep connecting to stable ClusterIP names (booking-db:5432) decoupled from StatefulSet ordinal numbers."
+        },
+        {
+          id: "hsvc",
+          name: "Headless Service",
+          badge: "clusterIP: None",
+          sublabel: "booking-db-0.booking-db-headless",
+          tone: "control",
+          connectsTo: ["sts"],
+          detail: "Publishes Pod IPs directly in CoreDNS so operators or peer tools can address a specific ordinal (-0) directly."
+        }
+      ]
+    },
+    {
+      id: "sts",
+      title: "Stateful Workload & Seeding",
+      subtitle: "4 StatefulSets",
+      tone: "worker",
+      items: [
+        {
+          id: "sts",
+          name: "booking-db-0 (+ 3 peers)",
+          badge: "StatefulSet",
+          sublabel: "identity-db-0 · flight-db-0 · redis-0",
+          tone: "workload",
+          connectsTo: ["pvc"],
+          detail: "Deleting booking-db-0 recreates the exact ordinal name booking-db-0 and reattaches its sticky PVC, while booking's initContainer waits on pg_isready."
+        },
+        {
+          id: "init",
+          name: "Init SQL & Seed Jobs",
+          badge: "Idempotent",
+          sublabel: "/docker-entrypoint-initdb.d/",
+          tone: "warn",
+          connectsTo: ["sts"],
+          detail: "Entrypoint scripts initialize schema only when PGDATA is empty; idempotent seed Jobs insert demo data without overwriting existing reservations."
+        }
+      ]
+    },
+    {
+      id: "storage",
+      title: "Claims, Volumes & Backups",
+      subtitle: "WaitForFirstConsumer",
+      tone: "data",
+      items: [
+        {
+          id: "pvc",
+          name: "1Gi PVCs -> PVs",
+          badge: "standard SC",
+          sublabel: "pg-data-booking-db-0 · redis AOF",
+          tone: "data",
+          detail: "rancher.io/local-path provisions a host directory on the scheduled worker node. Survives Pod replacement, not node or PVC deletion."
+        },
+        {
+          id: "backup",
+          name: "pg-backup CronJob",
+          badge: "0 2 * * *",
+          sublabel: "pg-backups 1Gi RWO PVC",
+          tone: "data",
+          detail: "Runs scheduled pg_dump backups into a dedicated backup PVC—reminding learners that local PVCs alone are not a disaster-recovery plan."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Three separated stateful responsibilities
 

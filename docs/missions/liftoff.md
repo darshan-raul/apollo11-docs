@@ -20,23 +20,81 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 
 ## What changes in this module
 
-```mermaid
-flowchart TB
-  subgraph NS["Namespace: apollo-airlines (42 rendered resources)"]
-    direction LR
-    CFG["ConfigMap + Secret<br/>+ 13 ServiceAccounts"]
-    JOBS["3 Bounded Init Jobs<br/>schema & 186 flight rows"]
-    subgraph APPS["6 App Deployments + ClusterIP Services"]
-      A["identity · flight · booking<br/>search · notification · frontend"]
-    end
-    subgraph INFRA["4 Infra Deployments + ClusterIP Services"]
-      I["identity-db · flight-db<br/>booking-db · redis (emptyDir)"]
-    end
-    CFG -.->|"env & identity"| APPS
-    JOBS -->|"psql ON_ERROR_STOP"| INFRA
-    APPS -->|"Service DNS"| INFRA
-  end
-```
+<ArchitectureCanvas
+  title="Stage 1: Apollo Airlines in Namespace apollo-airlines (42 Resources)"
+  subtitle="Deployments keep Pods alive, ClusterIP Services provide internal DNS, and ConfigMaps/Secrets/ServiceAccounts/Jobs wire startup."
+  flow={["ConfigMap + Secret + 13 SAs", "3 Init Jobs (psql)", "10 Deployments", "10 ClusterIP Services", "kubectl port-forward"]}
+  zones={[
+    {
+      id: "config",
+      title: "Config, Identity & Bootstrap",
+      subtitle: "Shared wiring",
+      tone: "control",
+      items: [
+        {
+          id: "cfg",
+          name: "ConfigMap & Secret",
+          badge: "5 objects",
+          sublabel: "apollo-airlines-config · secrets · init SQL",
+          tone: "control",
+          connectsTo: ["apps"],
+          detail: "Decouples ports, service URLs, and POSTGRES_PASSWORD / JWT_SECRET from container images. Edits require a rollout restart to reach env vars."
+        },
+        {
+          id: "sa",
+          name: "13 ServiceAccounts",
+          badge: "Identity",
+          sublabel: "automountServiceAccountToken: false",
+          tone: "warn",
+          connectsTo: ["apps"],
+          detail: "Gives every app, database, and seed Job its own Kubernetes identity without mounting unused API bearer tokens into containers."
+        },
+        {
+          id: "jobs",
+          name: "3 Bounded Init Jobs",
+          badge: "Job",
+          sublabel: "psql ON_ERROR_STOP · 186 flights",
+          tone: "edge",
+          connectsTo: ["infra"],
+          detail: "Runs PostgreSQL schema creation and seeding once to completion (backoffLimit bounded) instead of looping inside a Deployment."
+        }
+      ]
+    },
+    {
+      id: "apps",
+      title: "Application Tier",
+      subtitle: "6 Deployments + 6 ClusterIPs",
+      tone: "worker",
+      items: [
+        {
+          id: "apps",
+          name: "6 App Services",
+          badge: "2 replicas",
+          sublabel: "identity · flight · booking · search · notification · frontend",
+          tone: "workload",
+          connectsTo: ["infra"],
+          detail: "Each runs under a Deployment + ReplicaSet and exposes an internal ClusterIP Service. Local inspection uses kubectl port-forward (127.0.0.1:3000, 8080–8083)."
+        }
+      ]
+    },
+    {
+      id: "infra",
+      title: "Data Tier (Ephemeral in Stage 1)",
+      subtitle: "4 Deployments + 4 ClusterIPs",
+      tone: "data",
+      items: [
+        {
+          id: "infra",
+          name: "3 PostgreSQL + Redis",
+          badge: "emptyDir",
+          sublabel: "identity-db · flight-db · booking-db · redis",
+          tone: "data",
+          detail: "Reached over internal Service DNS (booking-db:5432), but still backed by emptyDir—deleting a DB Pod wipes post-seed bookings until Stage 3."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Kubernetes objects deployed in Stage 1
 

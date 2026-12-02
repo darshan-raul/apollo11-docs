@@ -20,19 +20,81 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  B["Browser (host)<br/>localhost:3000 / 8080-8083"] --> FE["frontend (NGINX :3000)"]
-  B --> APP
-  subgraph DC["Docker Compose bridge network"]
-    direction TB
-    APP["6 App Containers<br/>non-root · read-only rootfs · cap_drop ALL"]
-    INFRA["3 PostgreSQL 15 + Redis 7"]
-    VOL[("Named Volumes<br/>survive compose down")]
-    APP -->|"service DNS<br/>identity:8080, flight:8081"| INFRA
-    INFRA --> VOL
-  end
-```
+<ArchitectureCanvas
+  title="Launchpad Architecture: 10-Container Compose Stack"
+  subtitle="Click any component or step through with Next → to inspect host-to-bridge networking, volumes, and hardening."
+  flow={["Host Browser (:3000)", "frontend (NGINX)", "Backend APIs (:8080–8084)", "3× PostgreSQL 15 + Redis 7", "Named Volumes"]}
+  zones={[
+    {
+      id: "host",
+      title: "Host Machine",
+      subtitle: "localhost port mappings",
+      tone: "edge",
+      items: [
+        {
+          id: "browser",
+          name: "Browser / curl",
+          badge: "Host",
+          sublabel: "localhost:3000 & 8080–8083",
+          tone: "edge",
+          connectsTo: ["fe", "apps"],
+          detail: "Because React executes inside your host browser outside Docker's bridge network, frontend calls published localhost ports rather than Compose service names."
+        }
+      ]
+    },
+    {
+      id: "apps",
+      title: "Compose Bridge · App Containers",
+      subtitle: "non-root · read_only · cap_drop ALL",
+      tone: "worker",
+      items: [
+        {
+          id: "fe",
+          name: "frontend",
+          badge: "NGINX :3000",
+          sublabel: "USER nginx · /tmp tmpfs",
+          tone: "edge",
+          connectsTo: ["apps"],
+          detail: "Serves the Vite/React SPA from read-only rootfs, writing nginx.pid and proxy temp directories into RAM-backed /tmp tmpfs."
+        },
+        {
+          id: "apps",
+          name: "5 Backend Services",
+          badge: "Go + Python",
+          sublabel: "identity · flight · booking · search · notification",
+          tone: "workload",
+          connectsTo: ["dbs"],
+          detail: "All 5 backend services expose /healthz, /readyz, and /metrics, run as non-root UIDs with cap_drop: ALL and no-new-privileges, and call peers via Compose DNS (identity:8080, flight:8081)."
+        }
+      ]
+    },
+    {
+      id: "data",
+      title: "State & Persistence",
+      subtitle: "Bridge DNS + Named Volumes",
+      tone: "data",
+      items: [
+        {
+          id: "dbs",
+          name: "3 PostgreSQL 15 + Redis 7",
+          badge: "Data",
+          sublabel: "identity-db · flight-db · booking-db · redis",
+          tone: "data",
+          connectsTo: ["vols"],
+          detail: "Backends connect over internal Compose DNS. Stopping booking-db keeps booking's /healthz at 200 while /readyz drops to 503."
+        },
+        {
+          id: "vols",
+          name: "Named Volumes",
+          badge: "Persist",
+          sublabel: "Survive docker compose down",
+          tone: "warn",
+          detail: "PostgreSQL data persists across docker compose down / up cycles—and is deleted only when you explicitly pass docker compose down -v."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Runtime primitives introduced
 

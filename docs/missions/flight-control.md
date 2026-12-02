@@ -20,21 +20,80 @@ Worse, without resource bounds or placement policy, a noisy workload can starve 
 
 ## What changes in this module
 
-```mermaid
-flowchart TB
-  subgraph LIFECYCLE["Per-Pod Lifecycle & QoS (all 10 workloads)"]
-    P["3 Probes<br/>startup · liveness · readiness"]
-    D["Graceful Drain<br/>preStop sleep 5 inside terminationGracePeriodSeconds<br/>+ SIGTERM HTTP shutdown"]
-    Q["Guaranteed QoS<br/>requests == limits (CPU & Memory)"]
-  end
-  subgraph GOV["Namespace Governance & Placement"]
-    LR["LimitRange & ResourceQuota"]
-    PC["PriorityClasses<br/>app-critical (1000000) · app-low (-100000)"]
-    PL["Tolerations · nodeAffinity<br/>topologySpreadConstraints (maxSkew: 1)"]
-    PDB["PodDisruptionBudgets<br/>Eviction API guard"]
-  end
-  LIFECYCLE --> GOV
-```
+<ArchitectureCanvas
+  title="Stage 4: Lifecycle, Resource Governance, Placement & Disruption Controls"
+  subtitle="Every Apollo workload gains probes, zero-drop draining, Guaranteed QoS, quotas, topology spread, and PDB protection."
+  flow={["startup -> live + ready", "preStop + SIGTERM drain", "Guaranteed QoS + Quotas", "Priority + Topology Spread", "PDB Eviction Guard"]}
+  zones={[
+    {
+      id: "pod",
+      title: "Per-Pod Lifecycle & QoS",
+      subtitle: "All 10 workloads",
+      tone: "worker",
+      items: [
+        {
+          id: "probes",
+          name: "3 Decoupled Probes",
+          badge: "Health",
+          sublabel: "/healthz/startup · /live · /ready",
+          tone: "data",
+          connectsTo: ["drain"],
+          detail: "Startup gates boot; readiness gates EndpointSlices without restarts; liveness restarts wedged processes. DBs use pg_isready and redis-cli ping."
+        },
+        {
+          id: "drain",
+          name: "Graceful Termination",
+          badge: "30s grace",
+          sublabel: "preStop: sleep 5 + SIGTERM drain",
+          tone: "edge",
+          detail: "preStop holds the Pod open while Envoy and kube-proxy remove its IP asynchronously, then SIGTERM drains in-flight requests cleanly."
+        },
+        {
+          id: "qos",
+          name: "Guaranteed QoS",
+          badge: "requests == limits",
+          sublabel: "Predictable cgroup CPU/RAM",
+          tone: "control",
+          connectsTo: ["quota"],
+          detail: "Matching CPU and memory requests to limits locks Guaranteed QoS, preventing memory overcommit while isolating noisy-neighbor throttling."
+        }
+      ]
+    },
+    {
+      id: "cluster",
+      title: "Namespace Governance & Placement",
+      subtitle: "Scheduler + Eviction API",
+      tone: "control",
+      items: [
+        {
+          id: "quota",
+          name: "LimitRange & ResourceQuota",
+          badge: "Guardrails",
+          sublabel: "Namespace CPU/RAM ceilings",
+          tone: "warn",
+          detail: "Injects safe defaults onto unbounded containers/Jobs and caps total namespace compute so runaway workloads cannot starve the cluster."
+        },
+        {
+          id: "place",
+          name: "Priority & Topology Spread",
+          badge: "maxSkew: 1",
+          sublabel: "app-critical · nodeTaintsPolicy: Honor",
+          tone: "control",
+          connectsTo: ["pdb"],
+          detail: "PriorityClasses protect booking/search, nodeAffinity/tolerations guide placement, and topologySpreadConstraints distribute replicas across worker nodes."
+        },
+        {
+          id: "pdb",
+          name: "PodDisruptionBudgets",
+          badge: "Eviction API",
+          sublabel: "booking-pdb · frontend-pdb",
+          tone: "data",
+          detail: "Blocks kubectl drain and voluntary evictions whenever removing a Pod would violate minimum available replicas."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### Reliability controls added across all 10 workloads
 

@@ -20,19 +20,72 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
 
 ## What changes in this module
 
-```mermaid
-flowchart LR
-  C["Client / Browser<br/>*.apollo.local (HTTPS)"] --> LB["MetalLB L2 IP<br/>172.18.0.50-100"]
-  LB --> GW["Envoy Gateway v1.5.0<br/>Gateway + 6 core + 2 exercise HTTPRoutes"]
-  subgraph UI["ns: apollo-airlines-ui"]
-    RG["ReferenceGrant"] -.->|"authorizes cross-ns backend"| FE["frontend Service -> Pod"]
-  end
-  subgraph APPS["ns: apollo-airlines-apps"]
-    SVC["ClusterIP Services<br/>EndpointSlices + kube-proxy"] --> PODS["5 App Pods + 4 Infra Pods"]
-  end
-  GW --> FE
-  GW --> SVC
-```
+<ArchitectureCanvas
+  title="Stage 2 Canonical Edge: MetalLB + Envoy Gateway Across Namespaces"
+  subtitle="Substage 5 promotes Envoy Gateway v1.5.0 as Apollo's baseline ingress architecture for Stages 3–7."
+  flow={["Client (*.apollo.local)", "MetalLB (172.18.0.50)", "Envoy Gateway (:443 TLS)", "HTTPRoute + ReferenceGrant", "ClusterIP -> Ready Pod"]}
+  zones={[
+    {
+      id: "edge",
+      title: "Edge & Gateway Control",
+      subtitle: "envoy-gateway-system",
+      tone: "edge",
+      items: [
+        {
+          id: "metallb",
+          name: "MetalLB L2 Pool",
+          badge: "172.18.0.50–100",
+          sublabel: "type: LoadBalancer ARP/NDP",
+          tone: "edge",
+          connectsTo: ["envoy"],
+          detail: "Allocates a real reachable LAN/Docker IP for the Envoy Proxy LoadBalancer Service so browsers hit *.apollo.local without NodePorts or port-forwarding."
+        },
+        {
+          id: "envoy",
+          name: "Envoy Gateway v1.5.0",
+          badge: "Gateway API",
+          sublabel: "Gateway + 8 HTTPRoutes (xDS)",
+          tone: "control",
+          connectsTo: ["fe", "apps"],
+          detail: "Terminates local TLS, attaches 6 core + 2 exercise HTTPRoutes, and dynamically updates Envoy listeners/routes via xDS without restarting Proxy Pods."
+        }
+      ]
+    },
+    {
+      id: "ui",
+      title: "UI Namespace",
+      subtitle: "apollo-airlines-ui",
+      tone: "worker",
+      items: [
+        {
+          id: "fe",
+          name: "frontend Service + Pod",
+          badge: "Cross-ns",
+          sublabel: "Authorized by ReferenceGrant",
+          tone: "workload",
+          connectsTo: ["apps"],
+          detail: "Cross-namespace routing from apollo-airlines-apps HTTPRoutes (or Gateway listeners) to frontend requires explicit ReferenceGrant permission in apollo-airlines-ui."
+        }
+      ]
+    },
+    {
+      id: "apps",
+      title: "Apps Namespace",
+      subtitle: "apollo-airlines-apps",
+      tone: "data",
+      items: [
+        {
+          id: "apps",
+          name: "ClusterIPs & EndpointSlices",
+          badge: "kube-proxy",
+          sublabel: "5 App Pods + 4 Infra Pods",
+          tone: "data",
+          detail: "CoreDNS resolves cross-namespace FQDNs (<svc>.apollo-airlines-apps), while EndpointSlices and kube-proxy NAT rules forward packets to Ready Pods only."
+        }
+      ]
+    }
+  ]}
+/>
 
 ### The 5-substage progressive access ladder
 
