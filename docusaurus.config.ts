@@ -75,7 +75,17 @@ const config: Config = {
 
   themeConfig: {
     mermaid: {
-      theme: { light: 'neutral', dark: 'dark' },
+      theme: { light: 'default', dark: 'dark' },
+      options: {
+        fontFamily: "'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+        flowchart: {
+          curve: 'basis',
+          padding: 16,
+          nodeSpacing: 44,
+          rankSpacing: 52,
+          htmlLabels: true,
+        },
+      },
     },
     colorMode: {
       defaultMode: 'dark',

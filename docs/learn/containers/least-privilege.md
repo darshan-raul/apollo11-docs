@@ -61,27 +61,61 @@ Notice that **`docker-compose.yml` does not set a `user:` override**. Non-root r
 - `stages/launchpad/code/identity/Dockerfile`: `addgroup --system apollo && adduser --system --ingroup apollo --no-create-home apollo`, `COPY --chown=apollo:apollo . .`, `USER apollo`.
 - `stages/launchpad/code/frontend/Dockerfile`: `chown -R nginx:nginx /usr/share/nginx/html`, `USER nginx`.
 
-```mermaid
-flowchart LR
-  exploit["RCE or library exploit<br/>inside booking process"]
-  s1["Write malware to /app or /usr/bin"]
-  s2["Call chown or open raw ICMP/packet socket"]
-  s3["Execute setuid binary to gain UID 0"]
-  s4["Kernel escape attempt as UID 0"]
-  s5["Query booking-db using valid env creds"]
-  c1["read_only: true (MS_RDONLY)"]
-  c2["cap_drop: ALL (CapEff=0)"]
-  c3["no-new-privileges (PR_SET_NO_NEW_PRIVS)"]
-  c4["USER apollo (UID != 0)"]
-  none["NOT blocked by container flags:<br/>fix app code, rotate secrets, scope DB grants"]:::bad
-  exploit --> s1 & s2 & s3 & s4 & s5
-  s1 -.-x c1
-  s2 -.-x c2
-  s3 -.-x c3
-  s4 -.-x c4
-  s5 --> none
-  classDef bad stroke:#c62828,stroke-width:2px;
-```
+<DefenseMatrix
+  title="Launchpad Least-Privilege Kernel Boundaries"
+  subtitle="Click any path or step through with Next → to see what Docker Compose flags stop—and what they do not."
+  source={{
+    label: "RCE or library exploit inside booking",
+    detail: "Attacker gains code execution inside the running Go process"
+  }}
+  rows={[
+    {
+      id: "rootfs",
+      attempt: "Write malware to /app or /usr/bin",
+      attemptDetail: "Persist modified binary or script",
+      control: "read_only: true",
+      mechanism: "MS_RDONLY (EROFS)",
+      status: "blocked",
+      explanation: "The container root OverlayFS mount is read-only at the VFS layer, so attempts to modify /app or /usr/bin fail immediately with Read-only file system."
+    },
+    {
+      id: "caps",
+      attempt: "Call chown or open raw ICMP/packet socket",
+      attemptDetail: "Abuse Linux root capabilities",
+      control: "cap_drop: ALL",
+      mechanism: "CapEff = 0000000000000000",
+      status: "blocked",
+      explanation: "Dropping all capabilities strips Docker's ~14 default privileges (such as CAP_CHOWN and CAP_NET_RAW), leaving an empty capability mask."
+    },
+    {
+      id: "setuid",
+      attempt: "Execute setuid binary to gain UID 0",
+      attemptDetail: "Escalate privileges via execve()",
+      control: "no-new-privileges: true",
+      mechanism: "PR_SET_NO_NEW_PRIVS",
+      status: "blocked",
+      explanation: "The Linux kernel ignores setuid/setgid bits and file capabilities across execve(), blocking privilege escalation inside the container."
+    },
+    {
+      id: "nonroot",
+      attempt: "Kernel or host-mount escape as UID 0",
+      attemptDetail: "Exploit host root equivalence",
+      control: "USER apollo",
+      mechanism: "UID != 0 (unprivileged)",
+      status: "blocked",
+      explanation: "Each Dockerfile runs under an unprivileged non-root UID, limiting blast radius against host files or kernel vulnerabilities."
+    },
+    {
+      id: "db-creds",
+      attempt: "Query booking-db using valid env creds",
+      attemptDetail: "Read DATABASE_URL / JWT_SECRET from environ",
+      control: "NOT blocked by container flags",
+      mechanism: "Fix app code · rotate secrets · scope DB grants",
+      status: "exposed",
+      explanation: "Container hardening cannot distinguish a legitimate booking query from an exploited one using the same DATABASE_URL. App fixes, secret rotation, and least-privilege DB roles are still required."
+    }
+  ]}
+/>
 
 ### How NGINX survives `read_only: true` + non-root `USER nginx`
 

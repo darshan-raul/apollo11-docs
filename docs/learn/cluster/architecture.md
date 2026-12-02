@@ -94,25 +94,77 @@ This pull architecture produces three operational properties:
 
 Follow `apollo-shell` from `stages/ignition/pod.yaml` (`busybox:1.36.1` serving HTTP on port `8080`) through the cluster:
 
-```mermaid
-sequenceDiagram
-  participant CLI as kubectl
-  participant API as kube-apiserver + etcd
-  participant Sch as kube-scheduler
-  participant Kub as kubelet (apollo11-worker)
-  participant CRI as containerd + kindnet
-  CLI->>API: POST Pod apollo-shell (spec.nodeName empty)
-  API-->>CLI: 201 Created (Phase: Pending)
-  API-->>Sch: Watch event: unscheduled Pod apollo-shell
-  Sch->>Sch: Filter nodes (control-plane tainted -> worker/worker2 fit), Score
-  Sch->>API: POST pods/binding (spec.nodeName: apollo11-worker)
-  API-->>Sch: 201 Created · Event: Scheduled
-  API-->>Kub: Watch event: apollo-shell assigned to apollo11-worker
-  Kub->>CRI: Create PodSandbox + allocate IP from 10.244.0.0/16 (kindnet)
-  Kub->>CRI: Pull busybox:1.36.1 (if absent) & start httpd -p 8080
-  CRI-->>Kub: Container running (PID isolated, shares sandbox netns)
-  Kub->>API: PATCH status (Phase: Running, Ready: True, podIP: 10.244.1.x)
-```
+<FlowStepper
+  title="Pod Startup Flow: From kubectl apply to Running"
+  subtitle="Step through how apollo-shell (stages/ignition/pod.yaml) moves across Kubernetes components without direct component-to-component RPCs."
+  viewBox="0 0 900 340"
+  zones={[
+    {id: "cp", label: "Control Plane (apollo11-control-plane)", x: 205, y: 16, width: 675, height: 146, tone: "control"},
+    {id: "worker", label: "Worker Node (apollo11-worker)", x: 205, y: 178, width: 675, height: 142, tone: "worker"}
+  ]}
+  nodes={[
+    {id: "cli", label: "kubectl", sublabel: "apply -f pod.yaml", x: 20, y: 66, width: 148, height: 56, tone: "edge"},
+    {id: "api", label: "kube-apiserver", sublabel: ":6443 REST + Watch", x: 230, y: 66, width: 176, height: 56, tone: "control"},
+    {id: "etcd", label: "etcd", sublabel: "MVCC key-value store", x: 468, y: 34, width: 170, height: 52, tone: "data"},
+    {id: "sched", label: "kube-scheduler", sublabel: "Filter + Score", x: 684, y: 84, width: 174, height: 56, tone: "control"},
+    {id: "kubelet", label: "kubelet", sublabel: "Node agent", x: 230, y: 224, width: 176, height: 56, tone: "workload"},
+    {id: "cri", label: "containerd + kindnet", sublabel: "CRI + 10.244.0.0/16", x: 468, y: 224, width: 176, height: 56, tone: "edge"},
+    {id: "pod", label: "apollo-shell Pod", sublabel: "httpd :8080 Ready", x: 694, y: 224, width: 164, height: 56, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "cli", to: "api", label: "POST Pod"},
+    {id: "e2", from: "api", to: "etcd", label: "Persist Pending"},
+    {id: "e3", from: "api", to: "sched", label: "Watch / Bind node"},
+    {id: "e4", from: "api", to: "kubelet", label: "Watch spec.nodeName"},
+    {id: "e5", from: "kubelet", to: "cri", label: "Sandbox + Pull"},
+    {id: "e6", from: "cri", to: "pod", label: "Start container"},
+    {id: "e7", from: "kubelet", to: "api", label: "PATCH Ready", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Submit",
+      title: "kubectl sends Pod YAML to kube-apiserver",
+      description: "kubectl posts stages/ignition/pod.yaml to kube-apiserver on :6443. The API server authenticates, validates schema, and leaves spec.nodeName empty.",
+      activeNodes: ["cli", "api"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Persist",
+      title: "kube-apiserver writes Pending Pod to etcd",
+      description: "etcd persists the object and bumps resourceVersion. kubectl apply exits 0 immediately—even though no container exists yet.",
+      activeNodes: ["api", "etcd"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Schedule",
+      title: "kube-scheduler binds Pod to apollo11-worker",
+      description: "Watching unscheduled Pods, kube-scheduler filters out the tainted control-plane node, scores workers, and writes spec.nodeName=apollo11-worker via pods/binding.",
+      activeNodes: ["api", "sched"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Watch",
+      title: "kubelet picks up the newly bound Pod",
+      description: "Only the kubelet on apollo11-worker sees spec.nodeName match its own node name over its HTTPS Watch stream.",
+      activeNodes: ["api", "kubelet"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 5 · Runtime & CNI",
+      title: "containerd creates sandbox and kindnet allocates Pod IP",
+      description: "kubelet instructs containerd to start the pause sandbox container, kindnet assigns a 10.244.1.x IP, and busybox:1.36.1 is pulled if absent.",
+      activeNodes: ["kubelet", "cri", "pod"],
+      activeEdges: ["e5", "e6"]
+    },
+    {
+      badge: "Step 6 · Status",
+      title: "kubelet reports Phase: Running and Ready: True",
+      description: "Once httpd -p 8080 is running inside the Pod, kubelet patches Pod.status back to kube-apiserver with the Pod IP and Ready condition.",
+      activeNodes: ["pod", "kubelet", "api"],
+      activeEdges: ["e7"]
+    }
+  ]}
+/>
 
 Notice the clean handoff:
 

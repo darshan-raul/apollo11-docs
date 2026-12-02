@@ -40,22 +40,73 @@ The most common debugging mistake in Kubernetes networking is treating a `Servic
 5. The selected `KUBE-SEP-*` chain applies **DNAT**, rewriting the destination IP from `10.96.42.17:8081` to the chosen `flight` Pod IP (`10.244.2.14:8081`).
 6. Linux `conntrack` records the translation tuple in the connection tracking table. All subsequent packets in that TCP flow bypass random selection and follow the same Pod IP. When `flight` replies to `10.244.1.9`, `conntrack` on the source node automatically reverses the NAT so `booking` sees the reply coming from `10.96.42.17:8081`.
 
-```mermaid
-flowchart TB
-  subgraph CP["Control Path (API Server + Controllers — No App Packets)"]
-    SVC["Service: flight<br/>ClusterIP 10.96.42.17<br/>selector: app=flight"] --> ESC["EndpointSlice Controller"]
-    POD["flight Pods (replicas: 2)<br/>labels + kubelet /readyz"] --> ESC
-    ESC -->|"writes ready Pod IPs"| ES["EndpointSlice<br/>(routing metadata in etcd)"]
-    ES -->|"API watch"| KP["kube-proxy (DaemonSet on every node)"]
-    KP -->|"programs NAT chains"| IPT["Linux Kernel: iptables + conntrack<br/>(KUBE-SERVICES → KUBE-SVC → KUBE-SEP)"]
-  end
-
-  subgraph DP["Data Path (Kernel Packet Forwarding)"]
-    C["booking Pod<br/>src 10.244.1.9 → dst 10.96.42.17:8081"] --> IPT
-    IPT -->|"DNAT dst → 10.244.2.14:8081"| P1["flight Pod A (10.244.2.14:8081)"]
-    IPT -.->|"50% probability DNAT"| P2["flight Pod B (10.244.1.12:8081)"]
-  end
-```
+<FlowStepper
+  title="Kubernetes Service: Control Path vs. Data Path"
+  subtitle="Follow how EndpointSlice metadata turns into iptables DNAT rules—and why packets never traverse Service or EndpointSlice objects."
+  viewBox="0 0 900 350"
+  zones={[
+    {id: "cp", label: "Control Path — Asynchronous Reconciliation (No App Packets)", x: 16, y: 16, width: 868, height: 152, tone: "control"},
+    {id: "dp", label: "Data Path — Synchronous Kernel Packet Forwarding", x: 16, y: 184, width: 868, height: 148, tone: "data"}
+  ]}
+  nodes={[
+    {id: "svc", label: "Service: flight", sublabel: "ClusterIP 10.96.42.17", x: 36, y: 42, width: 168, height: 52, tone: "edge"},
+    {id: "pods", label: "flight Pods (2)", sublabel: "app=flight + /readyz", x: 36, y: 104, width: 168, height: 50, tone: "workload"},
+    {id: "esc", label: "EndpointSlice Ctrl", sublabel: "Selector + Ready check", x: 262, y: 72, width: 172, height: 56, tone: "control"},
+    {id: "es", label: "EndpointSlice", sublabel: "Ready Pod IPs in etcd", x: 488, y: 72, width: 164, height: 56, tone: "data"},
+    {id: "kp", label: "kube-proxy", sublabel: "DaemonSet per node", x: 706, y: 72, width: 158, height: 56, tone: "warn"},
+    {id: "booking", label: "booking Pod", sublabel: "dst 10.96.42.17:8081", x: 44, y: 232, width: 184, height: 56, tone: "workload"},
+    {id: "ipt", label: "iptables + conntrack", sublabel: "KUBE-SERVICES -> DNAT", x: 334, y: 232, width: 204, height: 56, tone: "warn"},
+    {id: "p1", label: "flight Pod A", sublabel: "10.244.2.14:8081 (50%)", x: 660, y: 204, width: 196, height: 50, tone: "data"},
+    {id: "p2", label: "flight Pod B", sublabel: "10.244.1.12:8081 (50%)", x: 660, y: 268, width: 196, height: 50, tone: "data"}
+  ]}
+  edges={[
+    {id: "c1", from: "svc", to: "esc", label: "selector"},
+    {id: "c2", from: "pods", to: "esc", label: "Ready=True"},
+    {id: "c3", from: "esc", to: "es", label: "writes IPs"},
+    {id: "c4", from: "es", to: "kp", label: "Watch"},
+    {id: "c5", from: "kp", to: "ipt", label: "iptables-restore"},
+    {id: "d1", from: "booking", to: "ipt", label: "TCP SYN"},
+    {id: "d2", from: "ipt", to: "p1", label: "DNAT 50%"},
+    {id: "d3", from: "ipt", to: "p2", label: "DNAT 50%", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Control · Step 1",
+      title: "EndpointSlice controller matches flight Pods",
+      description: "Service flight allocates virtual ClusterIP 10.96.42.17. The EndpointSlice controller watches Pod labels (app=flight) and kubelet /readyz status.",
+      activeNodes: ["svc", "pods", "esc"],
+      activeEdges: ["c1", "c2"]
+    },
+    {
+      badge: "Control · Step 2",
+      title: "Ready Pod IPs are written into EndpointSlice",
+      description: "Only Pods that match the selector AND pass readiness get conditions.ready: true inside the flight EndpointSlice stored in etcd.",
+      activeNodes: ["esc", "es"],
+      activeEdges: ["c3"]
+    },
+    {
+      badge: "Control · Step 3",
+      title: "kube-proxy watches EndpointSlices and programs iptables",
+      description: "Every node's kube-proxy DaemonSet watches Service + EndpointSlice updates and installs KUBE-SERVICES / KUBE-SVC / KUBE-SEP NAT rules in the Linux kernel.",
+      activeNodes: ["es", "kp", "ipt"],
+      activeEdges: ["c4", "c5"]
+    },
+    {
+      badge: "Data · Step 4",
+      title: "booking sends TCP SYN to virtual ClusterIP 10.96.42.17:8081",
+      description: "The packet leaves booking's veth interface and hits netfilter on booking's node. No userspace proxy or API server call happens on this packet.",
+      activeNodes: ["booking", "ipt"],
+      activeEdges: ["d1"]
+    },
+    {
+      badge: "Data · Step 5",
+      title: "Kernel applies DNAT and caches flow in conntrack",
+      description: "iptables statistic --mode random picks one ready backend (e.g. flight Pod A at 10.244.2.14:8081) and rewrites the destination IP via DNAT; conntrack pins the connection.",
+      activeNodes: ["booking", "ipt", "p1", "p2"],
+      activeEdges: ["d1", "d2", "d3"]
+    }
+  ]}
+/>
 
 :::info[iptables vs. IPVS vs. eBPF]
 Apollo's `kind` cluster uses `kube-proxy` in `iptables` mode, which evaluates Service chains sequentially (`O(n)` lookup cost per new connection—fine for dozens or hundreds of Services, slower at 5,000+ Services). Production clusters at scale often switch `kube-proxy` to **IPVS** (kernel hash tables, `O(1)` lookup, multiple scheduling algorithms) or replace `kube-proxy` entirely with **Cilium eBPF** (socket-level load balancing that skips `netfilter` chains altogether). In every mode, the core principle holds: `EndpointSlice` is control-plane data, and the kernel moves the packets.

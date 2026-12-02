@@ -3,6 +3,8 @@ import LabCard from '@site/src/components/LabCard';
 import TerminalOutput from '@site/src/components/TerminalOutput';
 import KnowledgeCheck from '@site/src/components/KnowledgeCheck';
 import LessonMeta from '@site/src/components/LessonMeta';
+import DefenseMatrix from '@site/src/components/DefenseMatrix';
+import FlowStepper from '@site/src/components/FlowStepper';
 
 export default {
   ...MDXComponents,
@@ -10,4 +12,6 @@ export default {
   TerminalOutput,
   KnowledgeCheck,
   LessonMeta,
+  DefenseMatrix,
+  FlowStepper,
 };

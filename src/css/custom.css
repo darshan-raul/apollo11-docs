@@ -411,11 +411,136 @@ html.docs-wrapper .theme-code-block {
 html.docs-wrapper .docusaurus-mermaid-container {
   background: var(--apollo-surface-muted);
   border: 1px solid var(--apollo-border);
-  border-radius: 12px;
-  padding: 1.25rem;
+  border-radius: 14px;
+  padding: 1.35rem;
   margin: 1.5rem 0;
   overflow-x: auto;
   text-align: center;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container svg {
+  max-width: 100%;
+  height: auto;
+  font-family: var(--ifm-font-family-base) !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node rect,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node polygon,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node circle,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .node path {
+  fill: #18142b;
+  stroke: #8b5cf6;
+  stroke-width: 1.5px;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node rect,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node polygon,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node circle,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .node path {
+  fill: #ffffff;
+  stroke: #7c3aed;
+  stroke-width: 1.5px;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .node rect,
+html.docs-wrapper .docusaurus-mermaid-container .node polygon {
+  rx: 8px;
+  ry: 8px;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .nodeLabel,
+html.docs-wrapper .docusaurus-mermaid-container .label {
+  font-family: var(--ifm-font-family-base) !important;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--apollo-ink) !important;
+  fill: var(--apollo-ink) !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .cluster rect {
+  fill: rgba(139, 92, 246, 0.06) !important;
+  stroke: rgba(167, 139, 250, 0.35) !important;
+  stroke-width: 1.25px !important;
+  stroke-dasharray: 5 4;
+  rx: 12px;
+  ry: 12px;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .cluster rect {
+  fill: rgba(124, 58, 237, 0.04) !important;
+  stroke: rgba(124, 58, 237, 0.28) !important;
+  stroke-width: 1.25px !important;
+  stroke-dasharray: 5 4;
+  rx: 12px;
+  ry: 12px;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .cluster-label .nodeLabel,
+html.docs-wrapper .docusaurus-mermaid-container .cluster-label span {
+  font-weight: 700 !important;
+  font-size: 12px !important;
+  color: var(--apollo-accent) !important;
+  fill: var(--apollo-accent) !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .flowchart-link,
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .edgePath path {
+  stroke: #a78bfa !important;
+  stroke-width: 1.6px !important;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .flowchart-link,
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .edgePath path {
+  stroke: #64748b !important;
+  stroke-width: 1.6px !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container .marker {
+  fill: #a78bfa !important;
+  stroke: #a78bfa !important;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container .marker {
+  fill: #64748b !important;
+  stroke: #64748b !important;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel rect,
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel .labelBkg {
+  background-color: var(--apollo-surface) !important;
+  fill: var(--apollo-surface) !important;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel span,
+html.docs-wrapper .docusaurus-mermaid-container .edgeLabel text {
+  font-size: 12px !important;
+  color: var(--apollo-ink-muted) !important;
+  fill: var(--apollo-ink-muted) !important;
+}
+
+html.docs-wrapper[data-theme='dark'] .docusaurus-mermaid-container rect.actor {
+  fill: #18142b !important;
+  stroke: #8b5cf6 !important;
+  stroke-width: 1.5px !important;
+  rx: 8px;
+}
+
+html.docs-wrapper[data-theme='light'] .docusaurus-mermaid-container rect.actor {
+  fill: #ffffff !important;
+  stroke: #7c3aed !important;
+  stroke-width: 1.5px !important;
+  rx: 8px;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container text.actor > tspan,
+html.docs-wrapper .docusaurus-mermaid-container .messageText {
+  fill: var(--apollo-ink) !important;
+  font-family: var(--ifm-font-family-base) !important;
+}
+
+html.docs-wrapper .docusaurus-mermaid-container .messageLine0,
+html.docs-wrapper .docusaurus-mermaid-container .messageLine1 {
+  stroke: var(--apollo-accent) !important;
 }
 
 html.docs-wrapper .markdown table {

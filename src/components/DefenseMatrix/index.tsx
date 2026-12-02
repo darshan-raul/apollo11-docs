@@ -1,0 +1,170 @@
+import React, {useState} from 'react';
+import styles from './styles.module.css';
+
+export interface DefenseRow {
+  id: string;
+  attempt: string;
+  attemptDetail?: string;
+  control: string;
+  mechanism: string;
+  status: 'blocked' | 'exposed';
+  explanation: string;
+}
+
+export interface DefenseMatrixProps {
+  title: string;
+  subtitle?: string;
+  source: {
+    label: string;
+    detail: string;
+  };
+  rows: DefenseRow[];
+}
+
+export default function DefenseMatrix({
+  title,
+  subtitle,
+  source,
+  rows,
+}: DefenseMatrixProps): React.JSX.Element {
+  // -1 means "overview / show all"; 0..rows.length-1 steps through individual paths
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+
+  const activeRow =
+    activeIndex >= 0 && activeIndex < rows.length ? rows[activeIndex] : null;
+
+  const prev = () => {
+    setActiveIndex((idx) => (idx <= 0 ? rows.length - 1 : idx - 1));
+  };
+
+  const next = () => {
+    setActiveIndex((idx) => (idx < 0 || idx >= rows.length - 1 ? 0 : idx + 1));
+  };
+
+  return (
+    <section className={styles.wrapper} aria-label={title}>
+      <div className={styles.toolbar}>
+        <div>
+          <span className={styles.kicker}>INTERACTIVE BOUNDARY MATRIX</span>
+          <h4 className={styles.title}>{title}</h4>
+          {subtitle && <p className={styles.subtitle}>{subtitle}</p>}
+        </div>
+        <div className={styles.controls}>
+          <button
+            type="button"
+            className={styles.ctrlBtn}
+            onClick={prev}
+            aria-label="Previous path">
+            ← Prev
+          </button>
+          <button
+            type="button"
+            className={`${styles.ctrlBtn} ${styles.ctrlPrimary}`}
+            onClick={next}
+            aria-label="Next path">
+            Next →
+          </button>
+          <button
+            type="button"
+            className={
+              activeIndex === -1
+                ? `${styles.ctrlBtn} ${styles.ctrlActive}`
+                : styles.ctrlBtn
+            }
+            onClick={() => setActiveIndex(-1)}>
+            All paths
+          </button>
+        </div>
+      </div>
+
+      <div className={styles.canvas}>
+        <div className={styles.sourceCol}>
+          <div className={styles.sourceCard}>
+            <span className={styles.sourceTag}>TRIGGER</span>
+            <div className={styles.sourceLabel}>{source.label}</div>
+            <div className={styles.sourceDetail}>{source.detail}</div>
+          </div>
+        </div>
+
+        <div className={styles.rowsCol}>
+          {rows.map((row, idx) => {
+            const isSelected = activeIndex === idx;
+            const isDimmed = activeIndex !== -1 && !isSelected;
+            const isBlocked = row.status === 'blocked';
+
+            return (
+              <button
+                key={row.id}
+                type="button"
+                onClick={() => setActiveIndex(idx)}
+                className={[
+                  styles.rowBtn,
+                  isSelected ? styles.rowSelected : '',
+                  isDimmed ? styles.rowDimmed : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}>
+                <div className={styles.attemptCard}>
+                  <span className={styles.stepNum}>{idx + 1}</span>
+                  <div>
+                    <div className={styles.attemptTitle}>{row.attempt}</div>
+                    {row.attemptDetail && (
+                      <div className={styles.attemptDetail}>{row.attemptDetail}</div>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  className={
+                    isBlocked ? styles.connectorBlocked : styles.connectorExposed
+                  }
+                  aria-hidden="true">
+                  <span className={styles.line} />
+                  <span className={styles.statusPill}>
+                    {isBlocked ? '✕ BLOCKED' : '→ EXPOSED'}
+                  </span>
+                  <span className={styles.line} />
+                </div>
+
+                <div
+                  className={
+                    isBlocked ? styles.controlCard : styles.exposedCard
+                  }>
+                  <div className={styles.controlTitle}>{row.control}</div>
+                  <code className={styles.mechanism}>{row.mechanism}</code>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className={styles.narration}>
+        {activeRow ? (
+          <>
+            <span
+              className={
+                activeRow.status === 'blocked'
+                  ? styles.badgeBlocked
+                  : styles.badgeExposed
+              }>
+              {activeRow.status === 'blocked'
+                ? `Path ${activeIndex + 1} · Blocked by ${activeRow.control}`
+                : `Path ${activeIndex + 1} · Not stopped by container flags`}
+            </span>
+            <p className={styles.narrationText}>{activeRow.explanation}</p>
+          </>
+        ) : (
+          <>
+            <span className={styles.badgeOverview}>Overview · All {rows.length} paths</span>
+            <p className={styles.narrationText}>
+              Container flags isolate the host filesystem, capabilities, and UID—but cannot stop an
+              exploited app from abusing its own valid credentials or database grants. Click any row
+              or press <strong>Next →</strong> to inspect each boundary.
+            </p>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
