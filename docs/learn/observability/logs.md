@@ -26,14 +26,52 @@ Running `kubectl logs -n apollo-airlines-apps deploy/booking` helps for one live
 
 ## Structured stdout JSON, Alloy DaemonSet collection, and Loki's label index
 
-```mermaid
-flowchart LR
-  App["App container<br/>logContext() JSON -> stdout"] --> CRI["containerd<br/>node log file (rotated)"]
-  CRI --> API["kubelet / kube-apiserver<br/>pods/log stream"]
-  API --> Alloy["Grafana Alloy DaemonSet<br/>(scoped to NODE_NAME)<br/>adds namespace, service, pod, container"]
-  Alloy -- "HTTP POST<br/>/loki/api/v1/push" --> Loki["Grafana Loki (v2.9.8)<br/>TSDB v13 label index +<br/>compressed chunks (168h)"]
-  Loki --> Grafana["Grafana Explore / LogQL"]
-```
+<FlowStepper
+  title="Kubernetes Structured Log Pipeline: stdout -> containerd -> Alloy -> Loki -> Grafana"
+  subtitle="Applications write JSON to stdout without knowing Loki exists; containerd and Grafana Alloy handle rotation, metadata enrichment, and push."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "app", label: "App Container", sublabel: "logContext() JSON -> stdout", x: 85, y: 110, width: 145, height: 64, tone: "workload"},
+    {id: "cri", label: "containerd + kubelet", sublabel: "/var/log/pods (rotated)", x: 265, y: 110, width: 155, height: 64, tone: "edge"},
+    {id: "alloy", label: "Grafana Alloy", sublabel: "DaemonSet scoped to NODE_NAME", x: 460, y: 110, width: 165, height: 64, tone: "control"},
+    {id: "loki", label: "Loki v2.9.8 + Grafana", sublabel: "TSDB v13 index (168h) / LogQL", x: 670, y: 110, width: 165, height: 64, tone: "data"},
+  ]}
+  edges={[
+    {id: "e1", from: "app", to: "cri", label: "stdout pipe", tone: "workload"},
+    {id: "e2", from: "cri", to: "alloy", label: "pods/log + labels", tone: "edge"},
+    {id: "e3", from: "alloy", to: "loki", label: "POST /loki/api/v1/push", tone: "control"},
+  ]}
+  steps={[
+    {
+      title: "1. Process emits single-line JSON to stdout",
+      badge: "logContext()",
+      description: "Service code writes structured JSON lines (timestamp, level, trace_id, msg) to stdout without any log-shipping SDK or local disk config.",
+      activeNodes: ["app"],
+      activeEdges: [],
+    },
+    {
+      title: "2. containerd writes & rotates node log files; kubelet serves pods/log",
+      badge: "CRI rotation",
+      description: "containerd captures stdout/stderr into node-local rotated files and exposes them via kubelet / kube-apiserver pods/log streams.",
+      activeNodes: ["app", "cri"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "3. Grafana Alloy enriches Kubernetes labels (namespace, service, pod)",
+      badge: "DaemonSet",
+      description: "Grafana Alloy watches pods on its local NODE_NAME and attaches low-cardinality Kubernetes stream labels (namespace, service, pod, container).",
+      activeNodes: ["cri", "alloy"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "4. Loki indexes labels (TSDB v13, 168h) for Grafana LogQL queries",
+      badge: "LogQL",
+      description: "Alloy pushes batches to Loki (HTTP POST /loki/api/v1/push); Grafana Explore runs fast LogQL queries correlated by trace_id.",
+      activeNodes: ["alloy", "loki"],
+      activeEdges: ["e3"],
+    },
+  ]}
+/>
 
 ### 1. Why structured JSON to `stdout`
 

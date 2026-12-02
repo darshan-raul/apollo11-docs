@@ -63,16 +63,56 @@ For **application-consistent** logical recovery, run `pg_dump` / `pg_basebackup`
 
 A restore is never "click restore and hope." Restoring Apollo Airlines requires reconstructing dependencies in order into an **isolated target** (a separate namespace or fresh cluster) so a flawed restore never overwrites forensic evidence or live traffic:
 
-```mermaid
-flowchart LR
-  S1["1. Identify Known-Good<br/>Backup + Timestamp"] --> S2["2. Provision Isolated<br/>Target Namespace / Cluster"]
-  S2 --> S3["3. Restore Secrets,<br/>ConfigMaps & StorageClass"]
-  S3 --> S4["4. Restore DB PVs /<br/>Logical Dump (booking-db)"]
-  S4 --> S5["5. Verify Schema &<br/>Row Counts (psql)"]
-  S5 --> S6["6. Start App Deployments<br/>(Matching Schema Version)"]
-  S6 --> S7["7. Run End-to-End Check<br/>(GET + POST /api/bookings)"]
-  S7 --> S8["8. Record Actual RTO,<br/>RPO & Runbook Gaps"]
-```
+<TimelineViz
+  title="Disaster Recovery Game-Day Restore Drill (Steps 1–8)"
+  subtitle="Never trust unverified backups: rehearse restoring into an isolated cluster, verify database invariants, test real bookings, and measure actual RTO/RPO."
+  stages={[
+    {
+      id: "dr-1",
+      time: "Steps 1–2",
+      title: "Select Known-Good Snapshot & Provision Isolated Target",
+      badge: "Clean sandbox",
+      tone: "control",
+      description: "Identify the known-good backup + timestamp, then stand up a clean isolated target namespace or DR cluster before touching production.",
+      metrics: [
+        {label: "Drill Progress", value: "25% (Target ready)", percent: 25, tone: "control"},
+      ],
+    },
+    {
+      id: "dr-2",
+      time: "Steps 3–4",
+      title: "Restore Secrets, ConfigMaps, StorageClass & Database PVs / Dumps",
+      badge: "booking-db restored",
+      tone: "data",
+      description: "Restore cluster credentials and StorageClass prerequisites first, then replay database PVs or logical dumps (booking-db).",
+      metrics: [
+        {label: "Drill Progress", value: "50% (State loaded)", percent: 50, tone: "data"},
+      ],
+    },
+    {
+      id: "dr-3",
+      time: "Steps 5–6",
+      title: "Verify Schema/Row Counts in psql -> Boot Matching App Version",
+      badge: "Integrity verified",
+      tone: "warn",
+      description: "Inspect Postgres schema & table row counts with psql before starting application Deployments pinned to the matching schema version.",
+      metrics: [
+        {label: "Drill Progress", value: "75% (Apps online)", percent: 75, tone: "warn"},
+      ],
+    },
+    {
+      id: "dr-4",
+      time: "Steps 7–8",
+      title: "End-to-End Smoke Check (GET + POST /api/bookings) & Record RTO/RPO",
+      badge: "Drill signed off",
+      tone: "workload",
+      description: "Verify live read + write API paths succeed cleanly, then record actual elapsed RTO, recovered RPO data loss window, and runbook gaps.",
+      metrics: [
+        {label: "Drill Progress", value: "100% (Verified)", percent: 100, tone: "workload"},
+      ],
+    },
+  ]}
+/>
 
 ### Inspecting Stage 3's local backup bridge on `kind-apollo11`
 
@@ -136,15 +176,45 @@ On `kind`, `kind delete cluster` destroys everything in 5 seconds. On AWS, Kuber
 
 If you run `terraform destroy` while the Envoy Gateway NLB still exists, AWS refuses to delete the cluster security group and subnets (`DependencyViolation`), leaving the cluster half-destroyed.
 
-```mermaid
-flowchart TB
-  D1["1. kubectl delete ns<br/>(apollo-airlines-apps, apollo-airlines-ui)"] --> D2["2. Destroy Envoy Gateway Stack<br/>(HTTPRoutes -> Gateway -> EnvoyProxy)"]
-  D2 --> D3["3. Poll AWS ELB API Until<br/>NLB + ENIs Are Fully Deleted"]
-  D3 --> D4["4. terraform destroy<br/>(EKS, Node Groups, Add-ons, NAT, VPC, IAM)"]
-  D4 --> D5["5. Optional ECR Purge<br/>(PURGE_ECR=1)"]
-  D5 --> D6["6. Ownership-Scoped EBS &<br/>ENI Sweep (Dry-Run First)"]
-  D6 --> D7["7. Provider Billing &<br/>Residue Audit = 0"]
-```
+<LayerStack
+  title="Ordered Cloud Teardown: Preventing Orphaned NLBs, ENIs, and EBS Volumes"
+  subtitle="Delete Kubernetes workloads and Gateways first so controllers clean up load balancers before Terraform destroys the underlying VPC."
+  direction="top-down"
+  layers={[
+    {
+      id: "td-1",
+      name: "1–2. Delete App Namespaces & Envoy Gateway Stack",
+      badge: "Workloads -> Gateway",
+      sublabel: "kubectl delete ns (apps/ui) -> HTTPRoutes -> Gateway -> EnvoyProxy",
+      tone: "edge",
+      detail: "Triggers Kubernetes finalizers so AWS Load Balancer Controller deregisters targets and begins deleting the AWS NLB.",
+    },
+    {
+      id: "td-2",
+      name: "3. Poll AWS ELB API Until NLB + ENIs Fully Delete",
+      badge: "Wait before Terraform",
+      sublabel: "Prevents VPC DependencyViolation errors",
+      tone: "warn",
+      detail: "Terraform destroy fails on subnets/security groups if any NLB network interface (ENI) still lingers in EC2.",
+    },
+    {
+      id: "td-3",
+      name: "4–5. terraform destroy + Optional ECR Purge (PURGE_ECR=1)",
+      badge: "EKS · VPC · NAT · IAM",
+      sublabel: "Removes cluster control plane, node groups, NAT gateways, and container registry",
+      tone: "control",
+      detail: "Tears down EKS, managed node groups, add-ons, NAT gateways, VPC, IAM roles, and optionally private ECR images.",
+    },
+    {
+      id: "td-4",
+      name: "6–7. Ownership-Scoped EBS & ENI Sweep -> Billing Audit = 0",
+      badge: "Dry-run first · Verify $0 spend",
+      sublabel: "Catch leaked Available EBS gp3 volumes or orphaned IPs",
+      tone: "workload",
+      detail: "Scans only tagged cluster resources in dry-run first, cleans stray disks/ENIs, and confirms zero ongoing cloud charges.",
+    },
+  ]}
+/>
 
 ### Annotated prototype teardown & ownership-scoped EBS sweep
 

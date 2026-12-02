@@ -41,29 +41,63 @@ A **trace** is a tree (DAG) of **spans** representing one end-to-end transaction
 
 Here is the real span sequence for a `POST /api/bookings` request in Apollo11 Stage 6:
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant C as "Client / frontend"
-  participant B as "booking (:8082)"
-  participant I as "identity (:8080)"
-  participant F as "flight (:8081)"
-  participant DB as "booking-db (:5432)"
-  participant N as "notification (:8084)"
-
-  Note over C,B: "trace_id = 4bf92f3577b34da6a3ce929d0e0e4736"
-  C->>B: "POST /api/bookings (traceparent)"
-  B->>I: "GET /api/users/:id (injected traceparent)"
-  I-->>B: "200 OK (FastAPI + psycopg2 spans)"
-  B->>F: "GET /api/flights/:id (injected traceparent)"
-  F-->>B: "200 OK"
-  B->>F: "PATCH /api/flights/:id/seats {delta:-1}"
-  F-->>B: "200 OK"
-  B->>DB: "INSERT INTO bookings ... RETURNING ..."
-  DB-->>B: "row committed"
-  B-->>C: "201 Created (BookingReference AA-...)"
-  B--)N: "async goroutine: POST /api/notify<br/>(context.WithoutCancel preserves traceparent)"
-```
+<FlowStepper
+  title="End-to-End traceparent Propagation Across Sync & Async Hops"
+  subtitle="One trace_id (4bf92f3577b34da6a3ce929d0e0e4736) stitches identity, flight, Postgres, and the async notification goroutine via context.WithoutCancel."
+  viewBox="0 0 780 245"
+  nodes={[
+    {id: "client", label: "Client / frontend", sublabel: "POST /api/bookings", x: 90, y: 120, width: 145, height: 64, tone: "edge"},
+    {id: "booking", label: "booking (:8082)", sublabel: "Propagates traceparent", x: 300, y: 120, width: 155, height: 68, tone: "control"},
+    {id: "id", label: "identity (:8080)", sublabel: "GET /api/users/:id", x: 525, y: 42, width: 150, height: 50, tone: "workload"},
+    {id: "fl", label: "flight (:8081)", sublabel: "GET flight + PATCH seats", x: 525, y: 105, width: 165, height: 50, tone: "workload"},
+    {id: "db", label: "booking-db (:5432)", sublabel: "INSERT RETURNING", x: 525, y: 168, width: 165, height: 50, tone: "data"},
+    {id: "notif", label: "notification (:8084)", sublabel: "async POST /api/notify", x: 700, y: 205, width: 150, height: 54, tone: "warn"},
+  ]}
+  edges={[
+    {id: "e-in", from: "client", to: "booking", label: "traceparent", tone: "edge"},
+    {id: "e-id", from: "booking", to: "id", label: "1. verify user", tone: "workload"},
+    {id: "e-fl", from: "booking", to: "fl", label: "2-3. check & decrement seat", tone: "workload"},
+    {id: "e-db", from: "booking", to: "db", label: "4. commit booking", tone: "data"},
+    {id: "e-notif", from: "booking", to: "notif", label: "5. context.WithoutCancel", dashed: true, tone: "warn"},
+  ]}
+  steps={[
+    {
+      title: "1. Client sends POST /api/bookings -> booking verifies user in identity",
+      badge: "Step 1 · Auth check",
+      description: "Client starts trace 4bf92f3577b34da6a3ce929d0e0e4736. booking injects W3C traceparent into GET /api/users/:id (FastAPI + psycopg2 child spans).",
+      activeNodes: ["client", "booking", "id"],
+      activeEdges: ["e-in", "e-id"],
+    },
+    {
+      title: "2. booking checks & decrements seat inventory in flight (:8081)",
+      badge: "Steps 2–3 · Reserve",
+      description: "booking calls GET /api/flights/:id then PATCH /api/flights/:id/seats {delta:-1}, propagating the same traceparent header on each HTTP call.",
+      activeNodes: ["booking", "fl"],
+      activeEdges: ["e-fl"],
+    },
+    {
+      title: "3. booking commits row in booking-db (:5432)",
+      badge: "Step 4 · Postgres",
+      description: "Executes INSERT INTO bookings ... RETURNING ... inside an instrumented DB span and commits the transaction.",
+      activeNodes: ["booking", "db"],
+      activeEdges: ["e-db"],
+    },
+    {
+      title: "4. booking returns 201 Created to Client",
+      badge: "201 AA-...",
+      description: "Passenger receives BookingReference immediately without blocking on notification delivery.",
+      activeNodes: ["booking", "client"],
+      activeEdges: ["e-in"],
+    },
+    {
+      title: "5. Async goroutine posts POST /api/notify via context.WithoutCancel",
+      badge: "Async child span",
+      description: "context.WithoutCancel detaches request deadline cancellation while preserving span/traceparent values so notification joins the exact same Tempo trace.",
+      activeNodes: ["booking", "notif"],
+      activeEdges: ["e-notif"],
+    },
+  ]}
+/>
 
 Notice step 10 in `stages/stage6/code/booking/main.go`: `booking` calls `notification` inside `go callService(context.WithoutCancel(c.Request.Context()), ...)`. Using `context.WithoutCancel` detaches the goroutine from the HTTP request's cancellation signal (so returning `201 Created` does not abort the notification call) while **preserving the OpenTelemetry `SpanContext`** so `notification`'s span still joins the exact same trace in Tempo!
 
@@ -88,12 +122,52 @@ If *any* service forgets to call `Inject` on an outbound request, the downstream
 
 ### 3. The Collector → Tempo transport pipeline
 
-```mermaid
-flowchart LR
-  Apps["Apollo Services<br/>(booking, identity, flight,<br/>search, notification)"] -- "OTLP gRPC :4317<br/>(BatchSpanProcessor)" --> Col["OTel Collector DaemonSet<br/>(v0.99.0)<br/>receivers: otlp<br/>processors: memory_limiter, batch"]
-  Col -- "OTLP gRPC :4317<br/>(otlp/tempo exporter)" --> Tempo["Grafana Tempo (v2.3.1)<br/>distributor -> ingester (10s idle)<br/>-> local WAL + blocks (48h)"]
-  Tempo -- "HTTP :3100<br/>/api/traces/:id" --> Grafana["Grafana Explore"]
-```
+<FlowStepper
+  title="OTel Trace Pipeline: Services -> OTel Collector -> Tempo -> Grafana"
+  subtitle="Services export spans asynchronously in memory; the OTel Collector DaemonSet protects node RAM and flushes batches to Tempo's WAL and block store."
+  viewBox="0 0 760 215"
+  nodes={[
+    {id: "apps", label: "Apollo Services", sublabel: "BatchSpanProcessor", x: 95, y: 108, width: 155, height: 64, tone: "workload"},
+    {id: "col", label: "OTel Collector v0.99.0", sublabel: "memory_limiter + batch :4317", x: 300, y: 108, width: 175, height: 64, tone: "control"},
+    {id: "tempo", label: "Grafana Tempo v2.3.1", sublabel: "distributor -> ingester (10s) -> WAL", x: 525, y: 108, width: 185, height: 64, tone: "data"},
+    {id: "graf", label: "Grafana Explore", sublabel: "HTTP :3100 /api/traces/:id", x: 685, y: 108, width: 135, height: 64, tone: "edge"},
+  ]}
+  edges={[
+    {id: "e1", from: "apps", to: "col", label: "OTLP gRPC :4317", tone: "workload"},
+    {id: "e2", from: "col", to: "tempo", label: "otlp/tempo exporter", tone: "control"},
+    {id: "e3", from: "tempo", to: "graf", label: ":3100 query", tone: "data"},
+  ]}
+  steps={[
+    {
+      title: "1. Instrumented Pods batch spans in-process and push over OTLP gRPC",
+      badge: "BatchSpanProcessor",
+      description: "booking, identity, flight, search, and notification emit spans asynchronously to OTel Collector :4317 without blocking user HTTP handlers.",
+      activeNodes: ["apps", "col"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. OTel Collector enforces memory limits and re-batches spans",
+      badge: "v0.99.0 DaemonSet",
+      description: "OTel Collector runs receivers: otlp, drops excess spikes at memory_limiter if downstream slows down, and batches spans efficiently.",
+      activeNodes: ["col"],
+      activeEdges: [],
+    },
+    {
+      title: "3. Tempo flushes complete traces to local WAL & 48h block store",
+      badge: "10s idle -> block",
+      description: "Tempo distributor routes by trace_id to the ingester (flushes after 10s idle) and persists blocks + local WAL for 48h retention.",
+      activeNodes: ["col", "tempo"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "4. Grafana Explore queries /api/traces/:id over HTTP :3100",
+      badge: "Waterfall UI",
+      description: "Engineers click a trace_id from Prometheus exemplars or Loki logs and view the full microservice waterfall in Grafana.",
+      activeNodes: ["tempo", "graf"],
+      activeEdges: ["e3"],
+    },
+  ]}
+/>
 
 - **OTel Collector (`otel-collector` DaemonSet + Service):** Receives OTLP gRPC (`:4317`) and HTTP (`:4318`), enforces `memory_limiter` (`limit_percentage: 75`) so a traffic burst cannot OOMKill the collector, batches spans (`timeout: 2s`), and exports to `tempo.apollo-observability.svc.cluster.local:4317`.
 - **Tempo (`2.3.1`):** Buffers incoming spans in its ingester (`trace_idle_period: 10s`), writes them to its local WAL and block storage (`/var/tempo/blocks` on a `1Gi` `tempo-data` PVC via a `Recreate`-strategy Deployment with a `checksum/config` annotation, `48h` retention), and serves trace lookups on HTTP `:3100`.

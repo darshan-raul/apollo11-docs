@@ -34,15 +34,52 @@ Upstream Kubernetes VPA (`kubernetes/autoscaler`, bundled at `v1.7.0` in `stages
 2. **`vpa-updater`:** Inspects running Pods against recommendations and evicts Pods whose requests drift outside `[lowerBound, upperBound]`—**only** when `updateMode` is `Auto` or `Recreate` (it is a no-op for `Off`).
 3. **`vpa-admission-controller`:** A mutating webhook that rewrites Pod `resources.requests` on creation. Apollo11 **intentionally omits** this webhook because `search-vpa` runs in `Off` mode; omitting an unused mutating webhook removes TLS certificate maintenance and a cluster-wide Pod-creation failure mode.
 
-```mermaid
-flowchart LR
-  P["search Pods<br/>(actual CPU & memory)"] --> MS["metrics-server"]
-  MS --> REC["vpa-recommender<br/>(kube-system)"]
-  REC -->|"writes status.recommendation<br/>(updateMode: Off)"| VPA["VPA/search-vpa<br/>(apollo-airlines-apps)"]
-  VPA -->|"operator reviews bounds"| ENG["Update Helm values.yaml<br/>(tiers.default.cpu / memory)"]
-  ENG -->|"helm upgrade"| DEP["Deployment/search<br/>(accurate requests.cpu)"]
-  DEP -->|"accurate denominator"| HPA["HPA/search-hpa"]
-```
+<FlowStepper
+  title="Safe VPA Loop: updateMode: Off Feeds Helm Right-Sizing and HPA"
+  subtitle="Using VPA in recommendation-only mode gives accurate per-Pod requests.cpu so HPA's percentage utilization denominator stops lying."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "pods", label: "search Pods", sublabel: "Actual CPU & RAM -> metrics-server", x: 95, y: 110, width: 155, height: 64, tone: "workload"},
+    {id: "rec", label: "vpa-recommender", sublabel: "kube-system (updateMode: Off)", x: 300, y: 110, width: 170, height: 64, tone: "control"},
+    {id: "helm", label: "Helm values.yaml", sublabel: "Operator reviews bounds -> upgrade", x: 515, y: 110, width: 170, height: 64, tone: "data"},
+    {id: "hpa", label: "HPA/search-hpa", sublabel: "Accurate CPU% denominator", x: 695, y: 110, width: 135, height: 64, tone: "edge"},
+  ]}
+  edges={[
+    {id: "e1", from: "pods", to: "rec", label: "Live usage", tone: "workload"},
+    {id: "e2", from: "rec", to: "helm", label: "VPA/search-vpa bounds", tone: "control"},
+    {id: "e3", from: "helm", to: "hpa", label: "Accurate requests.cpu", tone: "data"},
+  ]}
+  steps={[
+    {
+      title: "1. metrics-server collects real CPU and memory from search Pods",
+      badge: "Telemetry input",
+      description: "Live usage shows whether search Pods are starving on CPU or over-requesting idle memory.",
+      activeNodes: ["pods"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. vpa-recommender computes bounds without evicting Pods (Off mode)",
+      badge: "updateMode: Off",
+      description: "VPA/search-vpa writes target, lowerBound, and upperBound into status.recommendation with zero disruptive Pod restarts.",
+      activeNodes: ["pods", "rec"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "3. Operator updates Helm values.yaml and runs helm upgrade",
+      badge: "GitOps right-sizing",
+      description: "Operator adjusts tiers.default.cpu / memory in Git, keeping declared requests synchronized cleanly in version control.",
+      activeNodes: ["rec", "helm"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "4. Deployment/search runs accurate requests.cpu -> reliable HPA math",
+      badge: "HPA stabilized",
+      description: "Because HPA compares live CPU against spec.containers[].resources.requests.cpu, accurate requests prevent premature or blind scaling.",
+      activeNodes: ["helm", "hpa"],
+      activeEdges: ["e3"],
+    },
+  ]}
+/>
 
 ### Reading the four VPA recommendation fields
 
@@ -65,20 +102,56 @@ flowchart LR
 
 Running both controllers in automatic mode on the **same metric (CPU)** creates a closed-loop oscillation because VPA mutates the exact denominator (`requests.cpu`) that HPA uses to compute utilization:
 
-```mermaid
-sequenceDiagram
-  participant Load as Traffic Spike
-  participant HPA as HPA (CPU 70%)
-  participant Pods as search Pods
-  participant VPA as VPA (updateMode: Auto)
-
-  Load->>Pods: CPU rises to 140% of 100m request
-  HPA->>Pods: Scale out 2 -> 4 replicas
-  Note over Pods: Traffic spreads; per-Pod CPU drops to 35m (35%)
-  VPA->>Pods: Sees low per-Pod CPU -> evicts & shrinks request 100m -> 50m
-  Note over Pods: Same 35m load / 50m request = 70%+ utilization!
-  HPA->>Pods: Sees utilization jump -> scales out again!
-```
+<TimelineViz
+  title="Why Mixing HPA (CPU%) and VPA (updateMode: Auto) Causes Scaling Thrash"
+  subtitle="When HPA adds replicas, per-Pod CPU drops; VPA Auto shrinks requests in response, making HPA's percentage jump again in an oscillation loop."
+  stages={[
+    {
+      id: "hv-1",
+      time: "Step 1",
+      title: "Spike drives per-Pod CPU to 140% of 100m request",
+      badge: "140% CPU",
+      tone: "danger",
+      description: "Two search Pods each consume ~140m CPU against a 100m request, exceeding HPA's 70% target.",
+      metrics: [
+        {label: "Per-Pod Utilization", value: "140m / 100m (140%)", percent: 100, tone: "danger"},
+      ],
+    },
+    {
+      id: "hv-2",
+      time: "Step 2",
+      title: "HPA scales out 2 -> 4 replicas; per-Pod load halves",
+      badge: "HPA 2 -> 4",
+      tone: "control",
+      description: "Traffic spreads evenly across 4 Pods, lowering each Pod's raw consumption to 35m (35% of 100m).",
+      metrics: [
+        {label: "Per-Pod Utilization", value: "35m / 100m (35%)", percent: 35, tone: "workload"},
+      ],
+    },
+    {
+      id: "hv-3",
+      time: "Step 3",
+      title: "VPA Auto sees 35m usage and evicts + shrinks request 100m -> 50m",
+      badge: "VPA mutates req",
+      tone: "warn",
+      description: "VPA Auto treats per-Pod 35m as over-provisioning and lowers CPU request to 50m by recreating Pods.",
+      metrics: [
+        {label: "Same 35m / New 50m Request", value: "70%!", percent: 70, tone: "warn"},
+      ],
+    },
+    {
+      id: "hv-4",
+      time: "Step 4",
+      title: "Utilization jumps back >= 70% -> HPA scales out AGAIN on flat traffic!",
+      badge: "Thrash loop",
+      tone: "danger",
+      description: "Unchanged total traffic triggers another HPA scale-out because shrinking requests shrank HPA's denominator. Never pair VPA Auto CPU with HPA CPU%.",
+      metrics: [
+        {label: "False Utilization Trigger", value: "> 70% again", percent: 90, tone: "danger"},
+      ],
+    },
+  ]}
+/>
 
 The reverse loop also happens: if VPA raises `requests.cpu` during a spike, HPA sees utilization (`actual / request`) drop and scales replicas *in*, concentrating traffic onto fewer Pods so VPA raises requests even higher.
 
@@ -101,15 +174,33 @@ Separating the **control path** (`metrics-server` → `vpa-recommender` → `Ver
 
 Neither HPA nor VPA creates physical CPU cores or RAM. Autoscalers operate strictly at the **Pod scheduling layer**:
 
-```mermaid
-flowchart LR
-  L["Traffic surge"] --> H["HPA raises spec.replicas"]
-  H --> S{"kube-scheduler:<br/>node allocatable CPU/RAM<br/>+ topology spread + quota?"}
-  S -->|Yes| R["Pod Scheduled -> Ready"]
-  S -->|No| P["Pod stuck in Pending<br/>(Insufficient cpu / spread skew)"]
-  P -.->|"In cloud (Stage 9):<br/>Cluster Autoscaler"| N["Provision new worker node"]
-  N -.-> R
-```
+<ComparisonView
+  title="HPA Replica Scaling Stops at the Cluster Capacity Ceiling"
+  subtitle="HPA only changes spec.replicas; kube-scheduler and Cluster Autoscaler determine whether new Pods actually leave Pending."
+  left={{
+    title: "Node Headroom & Spread Constraints Pass",
+    badge: "Scheduled -> Ready",
+    tone: "workload",
+    summary: "Existing worker nodes have unreserved allocatable CPU/RAM, topology spread allows placement, and namespace quota is open.",
+    points: [
+      {label: "kube-scheduler", value: "Binds newly added HPA Pods to healthy worker nodes"},
+      {label: "EndpointSlices", value: "New Pods pass readiness probes and immediately relieve CPU load"},
+    ],
+    verdict: "Pod horizontal scaling completes locally within seconds.",
+  }}
+  right={{
+    title: "Insufficient CPU / Spread Skew Reached",
+    badge: "Pending",
+    tone: "warn",
+    summary: "HPA raised spec.replicas cleanly, but kube-scheduler has zero feasible nodes to bind them onto.",
+    points: [
+      {label: "Pod status", value: "Stuck Pending (Insufficient cpu or topologySpreadConstraints skew)"},
+      {label: "Cloud resolution (Stage 9)", value: "Cluster Autoscaler watches unschedulable Pending Pods and provisions a new EC2 worker node"},
+      {label: "Once node joins", value: "Scheduler binds Pending Pods and new replicas become Ready"},
+    ],
+    verdict: "HPA scales Pods inside nodes; Cluster Autoscaler scales nodes when the cluster fills up.",
+  }}
+/>
 
 On a fixed local `kind` cluster (or a cloud cluster at its node-group `maxSize`), once allocatable CPU is exhausted—or a scheduling constraint like `topologySpreadConstraints` (`whenUnsatisfiable: DoNotSchedule`) or a `ResourceQuota` is hit—additional replicas sit in `Pending` indefinitely. Even a cloud node autoscaler cannot rescue a Pod whose own constraints (unsatisfiable `nodeAffinity`, missing taint toleration, or namespace quota) forbid placement.
 

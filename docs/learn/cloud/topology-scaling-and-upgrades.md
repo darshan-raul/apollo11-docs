@@ -34,20 +34,34 @@ Every EC2 worker node receives a standard topology label from the cloud controll
 - If a `StorageClass` uses `volumeBindingMode: Immediate`, the EBS CSI driver creates the volume in an arbitrary AZ *before* `kube-scheduler` chooses a node for `booking-db-0`. If the Pod has other constraints (or resources are only available in `us-east-1b`), the Pod and PV land in opposite AZs and deadlock.
 - With `volumeBindingMode: WaitForFirstConsumer` (configured in `stages/eks/terraform/storage/storageclass.tf`), the PVC remains `Pending` until `kube-scheduler` selects a node with sufficient CPU/memory (say, `node-1a` in `us-east-1a`). The scheduler annotates the PVC with `volume.kubernetes.io/selected-node`, and only then does `aws-ebs-csi-driver` call `ec2:CreateVolume` in `us-east-1a`.
 
-```mermaid
-flowchart LR
-  subgraph Init["Initial Scheduling (WaitForFirstConsumer)"]
-    P0["booking-db-0<br/>(Pending)"] --> SCH["kube-scheduler<br/>(Checks CPU, RAM, Topology)"]
-    PVC["pg-data-booking-db-0<br/>(Unbound PVC)"] --> SCH
-    SCH --> N1A["Node in us-east-1a"]
-    N1A --> EBS1A["EBS gp3 Volume<br/>(Created in us-east-1a)"]
-  end
-
-  subgraph Fail["AZ Failure (us-east-1a Unavailable)"]
-    EBS1A -. "Zone-locked<br/>(nodeAffinity: 1a)" .-> P0R["Replacement booking-db-0<br/>(Stays Pending)"]
-    N1B["Healthy Node in us-east-1b<br/>(Free CPU, Cannot Attach 1a EBS)"] -. "Rejected by<br/>VolumeNodeAffinity" .-> P0R
-  end
-```
+<ComparisonView
+  title="Single-AZ EBS Lockout: WaitForFirstConsumer Creation vs. AZ Outage"
+  subtitle="EBS volumes cannot span Availability Zones — a StatefulSet pinned to a zone-locked PVC stays Pending even when another AZ has idle worker nodes."
+  left={{
+    title: "Initial Scheduling (Healthy Cluster)",
+    badge: "WaitForFirstConsumer",
+    tone: "workload",
+    summary: "booking-db-0 and unbound PVC pg-data-booking-db-0 are evaluated together by kube-scheduler.",
+    points: [
+      {label: "Scheduler choice", value: "Selects Worker Node in us-east-1a"},
+      {label: "Volume provisioning", value: "EBS CSI creates gp3 volume in us-east-1a with matching nodeAffinity"},
+      {label: "Normal operation", value: "EBS attaches cleanly and booking-db-0 runs Ready"},
+    ],
+    verdict: "WaitForFirstConsumer aligns Pod AZ and EBS AZ cleanly on day one.",
+  }}
+  right={{
+    title: "AZ Failure (us-east-1a Unavailable)",
+    badge: "Stuck Pending!",
+    tone: "danger",
+    summary: "Replacement booking-db-0 cannot move to healthy us-east-1b because its PVC enforces nodeAffinity: us-east-1a.",
+    points: [
+      {label: "Healthy Node in us-east-1b", value: "Rejected immediately by VolumeNodeAffinity predicate"},
+      {label: "Pod state", value: "booking-db-0 remains Pending until us-east-1a returns or DB HA restores in another AZ"},
+      {label: "Mitigation", value: "Use multi-AZ replication (primary + standby or managed RDS) + tested off-AZ backups"},
+    ],
+    verdict: "Single-AZ block volumes provide local persistence — NOT cross-AZ high availability.",
+  }}
+/>
 
 :::warning[`WaitForFirstConsumer` does not make EBS multi-zone]
 Once the EBS volume is created in `us-east-1a`, its `PersistentVolume.spec.nodeAffinity` permanently pins `booking-db-0` to `us-east-1a`. Surviving an entire AZ outage for a database requires **application-level replication** across AZs (for example, CloudNativePG primary in `1a` + streaming replica in `1b`, or Amazon RDS Multi-AZ) or a **snapshot restore** into `1b`—not just `WaitForFirstConsumer`.
@@ -66,24 +80,60 @@ Pod autoscaling and node autoscaling are two separate controllers watching diffe
 | **HPA** (Stage 7) | CPU/memory utilization or custom metrics | Adjusts `Deployment.spec.replicas` | Exhausted cluster node capacity; downstream DB bottleneck |
 | **Cluster Autoscaler** (Stage 9) | Pods in `Pending` state with condition `PodScheduled=False` (`Reason: Unschedulable`) | Calls AWS Auto Scaling Group (ASG) `SetDesiredCapacity` to add EC2 nodes | Missing `metrics-server`; impossible `nodeAffinity`; `ResourceQuota` limits; EBS zone mismatch if ASG has no subnet in that AZ |
 
-```mermaid
-sequenceDiagram
-  participant K6 as k6 Load / Passengers
-  participant HPA as HorizontalPodAutoscaler (search-hpa)
-  participant DEP as search Deployment
-  participant SCH as kube-scheduler
-  participant CA as Cluster Autoscaler
-  participant ASG as AWS Auto Scaling Group
-
-  K6->>DEP: Sustained CPU > target (e.g. 70%)
-  HPA->>DEP: Scale replicas 2 -> 6
-  DEP->>SCH: Schedule 4 new Pods
-  SCH-->>CA: 2 Pods fit; 2 Pods Unschedulable (Insufficient cpu)
-  CA->>ASG: Increase desired capacity (2 -> 3 nodes)
-  ASG-->>SCH: New EC2 node joins cluster & becomes Ready
-  SCH->>DEP: Bind remaining 2 Pods to new node
-  Note over DEP,K6: Pods pass /healthz/ready -> added to EndpointSlice -> serve traffic
-```
+<FlowStepper
+  title="Two-Tier Cloud Autoscaling: HPA + Cluster Autoscaler"
+  subtitle="HPA scales Pods inside existing node capacity; when Pods go unschedulable, Cluster Autoscaler grows the EC2 Auto Scaling Group so kube-scheduler can finish placement."
+  viewBox="0 0 780 230"
+  nodes={[
+    {id: "hpa", label: "HPA (search-hpa)", sublabel: "CPU > 70% -> 2 -> 6 Pods", x: 95, y: 115, width: 165, height: 64, tone: "workload"},
+    {id: "sched", label: "kube-scheduler", sublabel: "2 fit · 2 Pending (Unschedulable)", x: 315, y: 115, width: 185, height: 68, tone: "control"},
+    {id: "ca", label: "Cluster Autoscaler", sublabel: "Watches FailedScheduling Pods", x: 540, y: 55, width: 170, height: 60, tone: "warn"},
+    {id: "asg", label: "AWS Auto Scaling Group", sublabel: "Nodes 2 -> 3 · Ready in EKS", x: 540, y: 175, width: 175, height: 60, tone: "data"},
+  ]}
+  edges={[
+    {id: "e1", from: "hpa", to: "sched", label: "Scale 2 -> 6 Pods", tone: "workload"},
+    {id: "e2", from: "sched", to: "ca", label: "2 Pending (Insufficient cpu)", dashed: true, tone: "warn"},
+    {id: "e3", from: "ca", to: "asg", label: "Increase ASG 2 -> 3", tone: "data"},
+    {id: "e4", from: "asg", to: "sched", label: "New Node Ready -> Bind 2", tone: "control"},
+  ]}
+  steps={[
+    {
+      title: "1. k6 / passenger surge pushes CPU > 70% -> HPA scales 2 -> 6 Pods",
+      badge: "Pod tier",
+      description: "search-hpa detects sustained CPU > 70% target and raises search Deployment replicas from 2 to 6.",
+      activeNodes: ["hpa", "sched"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. kube-scheduler binds 2 new Pods; remaining 2 stay Pending",
+      badge: "Insufficient cpu",
+      description: "Existing nodes only have room for 2 of the 4 added Pods. The final 2 Pods stay Pending with FailedScheduling.",
+      activeNodes: ["sched"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Cluster Autoscaler detects unschedulable Pods and expands ASG 2 -> 3",
+      badge: "Node tier",
+      description: "Cluster Autoscaler matches a compatible Node Group and increases desired EC2 ASG capacity from 2 to 3 nodes.",
+      activeNodes: ["ca", "asg"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "4. New EC2 node joins EKS & turns Ready",
+      badge: "Node Ready",
+      description: "EC2 boots, kubelet registers with EKS, VPC CNI / DaemonSets initialize, and node condition flips to Ready.",
+      activeNodes: ["asg", "sched"],
+      activeEdges: ["e4"],
+    },
+    {
+      title: "5. Remaining 2 Pods bind, pass /healthz/ready, and serve traffic",
+      badge: "6/6 Ready",
+      description: "Scheduler binds the remaining 2 Pods onto the fresh EC2 worker; EndpointSlice adds them once /healthz/ready passes.",
+      activeNodes: ["sched", "hpa"],
+      activeEdges: [],
+    },
+  ]}
+/>
 
 Notice why **scale-up latency compounds**: HPA evaluation interval + Pod creation + Cluster Autoscaler scan + EC2 instance boot + containerd image pull from ECR + `/healthz/ready` probe success. In a cloud cluster, a cold node scale-out takes **2–4 minutes**, not seconds.
 

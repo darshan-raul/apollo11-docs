@@ -32,39 +32,34 @@ When Apollo Airlines moves from `kind` to EKS, the Deployment, Service, Stateful
 
 Kubernetes separates **declarative intent** (API objects persisted in etcd) from **infrastructure realization** (controllers watching those objects and calling external APIs). The Kubernetes API schema remains identical across clusters, but the controller watching that schema is swapped out at the cloud boundary.
 
-```mermaid
-flowchart LR
-  subgraph K8s["Kubernetes API Server (Same Schema)"]
-    SVC["Service<br/>type: LoadBalancer"]
-    PVC["PersistentVolumeClaim<br/>1Gi"]
-    POD["Pod<br/>booking / identity-db-0"]
-  end
-
-  subgraph Local["Local Fulfillment (kind)"]
-    MLB["MetalLB Controller"]
-    LP["local-path-provisioner"]
-    KN["kindnet CNI"]
-    MLB --> L_IP["Docker Bridge IP<br/>(L2 ARP, $0)"]
-    LP --> L_DIR["Host Directory<br/>(/var/local-path-provisioner)"]
-    KN --> L_NET["Overlay Pod CIDR<br/>(10.244.0.0/16)"]
-  end
-
-  subgraph Cloud["Cloud Fulfillment (Amazon EKS Prototype)"]
-    LBC["AWS Load Balancer Controller"]
-    CSI["aws-ebs-csi-driver"]
-    VCNI["AWS VPC CNI"]
-    LBC --> C_NLB["AWS NLB + Target Group<br/>(ENIs + Public IPv4, billable)"]
-    CSI --> C_EBS["EBS gp3 Volume<br/>(Single-AZ, EC2 AttachVolume)"]
-    VCNI --> C_NET["VPC Subnet IPs<br/>(Routable ENI Secondary IPs)"]
-  end
-
-  SVC -. "watched by" .-> MLB
-  SVC -. "watched by" .-> LBC
-  PVC -. "watched by" .-> LP
-  PVC -. "watched by" .-> CSI
-  POD -. "scheduled with" .-> KN
-  POD -. "scheduled with" .-> VCNI
-```
+<ComparisonView
+  title="Same Kubernetes API Objects, Different Underlying Infrastructure Drivers"
+  subtitle="Your Helm manifests declare identical LoadBalancer Services, 1Gi PVCs, and Pods — kind vs. Amazon EKS swap only the infrastructure controllers fulfilling them."
+  left={{
+    title: "Local Fulfillment (kind)",
+    badge: "Zero cloud spend",
+    tone: "workload",
+    summary: "Local Docker-backed controllers emulate load balancers, host volumes, and overlay Pod networking on your laptop.",
+    points: [
+      {label: "Service type: LoadBalancer", value: "MetalLB Controller assigns Docker Bridge IP (L2 ARP, zero cost)"},
+      {label: "PersistentVolumeClaim 1Gi", value: "local-path-provisioner binds /var/local-path-provisioner host directory"},
+      {label: "Pod Network (booking / identity-db-0)", value: "kindnet CNI routes overlay Pod CIDR 10.244.0.0/16"},
+    ],
+    verdict: "Zero-dollar local fidelity using exact upstream Kubernetes resource schemas.",
+  }}
+  right={{
+    title: "Cloud Fulfillment (Amazon EKS Prototype)",
+    badge: "Managed AWS primitives",
+    tone: "control",
+    summary: "Cloud-native AWS controllers translate the exact same Kubernetes objects into billable VPC, NLB, and EBS resources.",
+    points: [
+      {label: "Service type: LoadBalancer", value: "AWS Load Balancer Controller provisions AWS NLB + Target Group (ENIs + Public IPv4)"},
+      {label: "PersistentVolumeClaim 1Gi", value: "aws-ebs-csi-driver allocates single-AZ EBS gp3 volume + EC2 AttachVolume"},
+      {label: "Pod Network (booking / identity-db-0)", value: "AWS VPC CNI assigns directly routable VPC ENI secondary IPs"},
+    ],
+    verdict: "Application manifests stay portable; infrastructure drivers absorb cloud-specific wiring.",
+  }}
+/>
 
 ### Fulfillment comparison: `kind` vs. Amazon EKS
 
@@ -91,16 +86,52 @@ flowchart LR
 
 In `kind` (Stage 2 Substage 5), a booking request crosses `curl/browser → MetalLB IP → Envoy Gateway Pod → booking Service → booking Pod → booking-db Pod`. In EKS, external cloud boundaries sit in front of the cluster and beneath the storage layer:
 
-```mermaid
-flowchart LR
-  U["Passenger Browser"] --> DNS["Public DNS<br/>(Route 53 / A or ALIAS)"]
-  DNS --> NLB["AWS NLB<br/>(Layer-4, Public Subnets)"]
-  NLB --> EG["Envoy Gateway Proxy Pod<br/>(VPC Pod IP, target-type: ip)"]
-  EG --> SVC["booking ClusterIP Service<br/>(kube-proxy rules)"]
-  SVC --> BP["booking Pod<br/>(Private Subnet Worker)"]
-  BP --> DB["booking-db-0 Pod<br/>(StatefulSet)"]
-  DB --> EBS["EBS gp3 Volume<br/>(AZ-bound Block Device)"]
-```
+<FlowStepper
+  title="Production EKS Request Path: Browser -> Route 53 -> NLB -> Envoy -> Pod -> EBS"
+  subtitle="Trace one booking request across public ingress, VPC target-type: ip routing, private worker execution, and AZ-pinned EBS storage."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "edge", label: "Browser -> Route 53", sublabel: "Public DNS A / ALIAS", x: 90, y: 110, width: 155, height: 64, tone: "edge"},
+    {id: "nlb", label: "AWS NLB + Envoy Proxy", sublabel: "L4 public -> target-type: ip", x: 295, y: 110, width: 175, height: 64, tone: "control"},
+    {id: "app", label: "booking Service -> Pod", sublabel: "kube-proxy -> Private Worker", x: 505, y: 110, width: 170, height: 64, tone: "workload"},
+    {id: "db", label: "booking-db-0 -> EBS gp3", sublabel: "StatefulSet + AZ Block Disk", x: 695, y: 110, width: 145, height: 64, tone: "data"},
+  ]}
+  edges={[
+    {id: "e1", from: "edge", to: "nlb", label: "Public TLS", tone: "edge"},
+    {id: "e2", from: "nlb", to: "app", label: "ClusterIP routing", tone: "control"},
+    {id: "e3", from: "app", to: "db", label: "SQL -> EBS block", tone: "data"},
+  ]}
+  steps={[
+    {
+      title: "1. Passenger Browser resolves Route 53 A / ALIAS record",
+      badge: "Public DNS",
+      description: "Route 53 resolves booking hostname directly to the AWS Network Load Balancer endpoints in public subnets.",
+      activeNodes: ["edge"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. AWS NLB forwards L4 TCP directly to Envoy Gateway Pod IPs",
+      badge: "target-type: ip",
+      description: "AWS Load Balancer Controller registers Envoy Gateway VPC Pod IPs directly as NLB targets, skipping unnecessary NodePort hops.",
+      activeNodes: ["nlb"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Envoy routes HTTP via booking ClusterIP Service to Private Worker Pod",
+      badge: "Private subnet",
+      description: "Envoy matches HTTPRoute rules and sends traffic over ClusterIP / EndpointSlice to Ready booking Pods on private EC2 workers.",
+      activeNodes: ["app"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "4. booking commits transaction to booking-db-0 backed by EBS gp3",
+      badge: "AZ-bound disk",
+      description: "StatefulSet Pod writes Postgres WAL and data pages to its attached single-AZ EBS gp3 volume.",
+      activeNodes: ["db"],
+      activeEdges: [],
+    },
+  ]}
+/>
 
 Every hop introduces an independent control plane and diagnostic surface:
 - A `Ready` `booking` Pod does not prove the NLB target group considers Envoy healthy.

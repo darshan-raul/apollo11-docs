@@ -107,14 +107,34 @@ Apollo Airlines defines a request-based availability objective for booking creat
 | **Error budget** | Maximum permitted failure fraction | `1 - 0.995 = 0.005` (**0.5%**). Remaining budget = `1 - error_ratio / 0.005`. Can go **negative** if overspent (never clamped to 0). |
 | **Burn rate** | Speed of budget consumption relative to the sustainable 28-day rate | `1×` consumes 100% of the budget in 28 days. **`14.4×`** consumes 2% of the 28-day budget in 1 hour (100% in ~46.7 hours). |
 
-```mermaid
-flowchart LR
-  SLI["SLI: 5xx / (2xx + 5xx)<br/>on POST /api/bookings"] --> SLO["SLO: 99.5% over 28d"]
-  SLO --> Budget["Error Budget: 0.5%<br/>Remaining = 1 - ratio/0.005"]
-  Budget --> Gate{"Remaining budget > 0?"}
-  Gate -- "Yes" --> Ship["Ship features &<br/>normal rollout velocity"]
-  Gate -- "No (<= 0)" --> Freeze["Prioritize reliability,<br/>root-cause fixes, load tests"]
-```
+<ComparisonView
+  title="SLI -> SLO -> Error Budget Engineering Decision Gate"
+  subtitle="With SLI = 5xx / (2xx + 5xx) on POST /api/bookings and SLO = 99.5% over 28d, Remaining Error Budget = 1 - (ratio / 0.005) settles release vs. reliability trade-offs objectively."
+  left={{
+    title: "Remaining Error Budget > 0%",
+    badge: "Healthy SLO margin",
+    tone: "workload",
+    summary: "Real user error ratio over the 28-day window is comfortably below the 0.5% failure allowance.",
+    points: [
+      {label: "Release gate", value: "Ship planned features at normal rollout velocity"},
+      {label: "Experimentation", value: "Safe to run canary tests, upgrades, or non-urgent changes"},
+      {label: "Monitoring focus", value: "Watch fast-burn alerts so sudden spikes never exhaust budget silently"},
+    ],
+    verdict: "Earned headroom fuels rapid feature delivery backed by real user telemetry.",
+  }}
+  right={{
+    title: "Remaining Error Budget <= 0%",
+    badge: "Freeze features",
+    tone: "danger",
+    summary: "Exceeded 0.5% 5xx allowance over the rolling 28-day SLO window.",
+    points: [
+      {label: "Release gate", value: "Pause non-emergency feature launches immediately"},
+      {label: "Engineering focus", value: "Prioritize root-cause bug fixes, DB/lock tuning, and k6 load tests"},
+      {label: "Unfreeze criterion", value: "Only once rolling budget recovers positive or post-mortem mitigations land"},
+    ],
+    verdict: "Turns reliability debates between product and SRE into an agreed numerical rule.",
+  }}
+/>
 
 #### Why multi-window burn-rate alerting (`5m` AND `1h` at `14.4×`)
 

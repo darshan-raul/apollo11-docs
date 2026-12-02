@@ -36,16 +36,49 @@ Every HTTP request hitting `kube-apiserver` passes through a fixed pipeline befo
 - **Control path (state in etcd):** `Role`, `ClusterRole`, `RoleBinding`, and `ClusterRoleBinding` objects live in etcd as declarative rules; `TokenRequest` calls ask `kube-apiserver` to mint short-lived, audience-bound JWTs signed by the cluster's service account issuer key.
 - **Data path (credential delivery & request verification):** On the node, `kubelet` requests a projected token on behalf of the Pod and mounts it into a `tmpfs` volume at `/var/run/secrets/kubernetes.io/serviceaccount/token` (unless disabled). When a client calls `kube-apiserver`, it sends that bearer JWT (or x509 client certificate) over TLS, and `kube-apiserver` evaluates AuthN → AuthZ → Admission synchronously before reading or writing etcd.
 
-```mermaid
-flowchart LR
-    Req["HTTPS Request<br/>(kubectl / Controller / Pod)"] --> AuthN["1. Authentication<br/>(x509, OIDC, Bound SA JWT)"]
-    AuthN -->|"401 Unauthorized<br/>(unknown identity)"| Reject1["Rejected"]
-    AuthN -->|"UserInfo:<br/>username + groups"| AuthZ["2. Authorization<br/>(RBAC / Node / Webhook)"]
-    AuthZ -->|"403 Forbidden<br/>(no matching allow rule)"| Reject2["Rejected"]
-    AuthZ -->|"Allowed"| Adm["3. Admission Control<br/>(Mutating -> Schema -> Validating)"]
-    Adm -->|"403 Forbidden / 422<br/>(policy violation)"| Reject3["Rejected"]
-    Adm -->|"Admitted"| Etcd[("etcd persistence")]
-```
+<LayerStack
+  title="Kubernetes API Server Request Gate: AuthN -> AuthZ -> Admission -> etcd"
+  subtitle="Every HTTPS API request from kubectl, a controller, or an in-cluster Pod must survive all three sequential gates before etcd writes anything."
+  direction="top-down"
+  layers={[
+    {
+      id: "api-authn",
+      name: "1. Authentication (Who are you?)",
+      badge: "Fail -> 401 Unauthorized",
+      sublabel: "x509 client certs · OIDC · Bound ServiceAccount JWT",
+      tone: "edge",
+      detail: "Verifies caller cryptographic identity. Anonymous/invalid credentials return 401 Unauthorized; valid callers pass UserInfo (username + groups).",
+      items: ["x509 / OIDC / SA JWT", "Rejected -> 401"],
+    },
+    {
+      id: "api-authz",
+      name: "2. Authorization (Can you do this verb on this resource?)",
+      badge: "Fail -> 403 Forbidden",
+      sublabel: "RBAC Roles/ClusterRoles · Node authorizer · Webhook",
+      tone: "warn",
+      detail: "Deny-by-default evaluator. If no RBAC RoleBinding/ClusterRoleBinding explicitly grants the verb + resource, rejects immediately with 403 Forbidden.",
+      items: ["Additive RBAC rules only", "Rejected -> 403"],
+    },
+    {
+      id: "api-adm",
+      name: "3. Admission Control (Does the object satisfy cluster policy?)",
+      badge: "Fail -> 403 / 422",
+      sublabel: "Mutating -> OpenAPI Schema -> Validating",
+      tone: "danger",
+      detail: "Runs mutating webhooks, schema checks, and validating controllers (PSA, Kyverno). Policy violations fail with 403 Forbidden or 422 Unprocessable Entity.",
+      items: ["Mutating -> Schema -> Validating", "Policy fail -> 403 / 422"],
+    },
+    {
+      id: "api-etcd",
+      name: "4. etcd Persistence",
+      badge: "Admitted",
+      sublabel: "Stored as desired state",
+      tone: "workload",
+      detail: "Only requests clearing AuthN, AuthZ, and Admission reach etcd and wake watching Kubernetes controllers.",
+      items: ["Committed to etcd"],
+    },
+  ]}
+/>
 
 | Gate | Core Question | Mechanisms in Kubernetes | Failure HTTP Code | Scope of Control |
 |---|---|---|---|---|

@@ -36,30 +36,40 @@ During an outage, technical diagnosis is often faster than organizational routin
 
 "Managed Kubernetes" (EKS, GKE, AKS) does **not** transfer end-to-end availability to the cloud provider. It moves a specific horizontal line—primarily the control-plane processes (`kube-apiserver`, `etcd`, `kube-controller-manager`, `kube-scheduler`) and underlying physical hardware—onto the provider. Everything above and around that line remains owned by your platform and application teams.
 
-```mermaid
-flowchart TB
-  subgraph Prov["Cloud Provider (AWS)"]
-    CP["EKS Control Plane<br/>(API server, etcd, scheduler HA)"]
-    HW["Physical Compute, Network Fabric,<br/>EBS Block Storage Service, ELB Service"]
-  end
-
-  subgraph Plat["Platform Engineering Team"]
-    VPC["VPC, Subnets, NAT GW, Security Groups"]
-    IAM["IAM Roles, Pod Identity, EKS Access Entries"]
-    NG["Managed Node Groups, AMI Updates, Add-ons"]
-    GW["Envoy Gateway Controller, StorageClasses, FinOps"]
-  end
-
-  subgraph App["Apollo Airlines Application Team"]
-    IMG["OCI Images, App Code, DB Schemas"]
-    MAN["Helm Charts, Probes, Resources, PDBs, HPAs"]
-    RT["HTTPRoutes, Service Contracts, App SLOs"]
-    DATA["Logical Backups, Restore Verification"]
-  end
-
-  Prov --> Plat
-  Plat --> App
-```
+<LayerStack
+  title="Shared Ownership Stack in Production Kubernetes (AWS EKS)"
+  subtitle="Managed Kubernetes removes etcd/control-plane ops, while Platform and Application teams still own distinct layers above it."
+  direction="bottom-up"
+  layers={[
+    {
+      id: "own-aws",
+      name: "Cloud Provider (AWS)",
+      badge: "Managed Foundation",
+      sublabel: "EKS Control Plane · Physical Compute · Network Fabric · EBS · ELB",
+      tone: "data",
+      detail: "Operates HA API server, etcd backups, hypervisors, network fabric, EBS block storage backend, and ELB infrastructure.",
+      items: ["EKS API + etcd HA", "EC2/EBS/ELB fabric"],
+    },
+    {
+      id: "own-plat",
+      name: "Platform Engineering Team",
+      badge: "Cluster & Guardrails",
+      sublabel: "VPC/NAT/SGs · IAM/Pod Identity · Managed Node Groups · Envoy Gateway · FinOps",
+      tone: "control",
+      detail: "Owns Terraform VPC/subnets/NAT, IAM roles & EKS Access Entries, AMI/K8s upgrades, add-ons, StorageClasses, Envoy Gateway controller, and cost controls.",
+      items: ["VPC + IAM + Node Groups", "Gateway + StorageClasses"],
+    },
+    {
+      id: "own-app",
+      name: "Apollo Airlines Application Team",
+      badge: "Workloads & Data Safety",
+      sublabel: "OCI Images & Code · Helm/Probes/PDBs/HPAs · HTTPRoutes · DB Restore Drills",
+      tone: "workload",
+      detail: "Owns app code, DB schema evolution, probes, resource requests/limits, PDBs, HPAs, HTTPRoutes, app SLOs, and logical backup restore testing.",
+      items: ["Helm + Probes + PDB + HPA", "Logical Backups + SLOs"],
+    },
+  ]}
+/>
 
 ### The five ownership questions
 

@@ -138,14 +138,56 @@ Traffic rarely falls in a clean step function. If the HPA scaled down on the ver
 
 Apollo11 configures asymmetric `behavior` in `search-hpa.yaml`: **scale up fast, scale down slowly**.
 
-```mermaid
-flowchart LR
-  T0["t = 0s: rec = 6"] --> W["Trailing 300s window<br/>recommendations: [6, 4, 2, 2, 2]"]
-  T1["t = 60s: rec = 4"] --> W
-  T2["t = 120s..285s: rec = 2"] --> W
-  W -->|"scaleDown picks MAX<br/>in trailing 300s"| D1["Until t = 300s:<br/>stabilized desired = 6 (no scale-in)"]
-  W -->|"at t = 315s, rec=6 expires;<br/>window is [4, 2, 2, 2]"| D2["stabilized desired = 4<br/>(rate-limited: <=50% per 60s)"]
-```
+<TimelineViz
+  title="HPA scaleDown Stabilization Window (300s Max-Recommendation Memory)"
+  subtitle="To prevent replica flapping between spikes, HPA tracks raw recommendations over a trailing 300s window and takes the MAX — only scaling down once older peaks expire, subject to <=50% per 60s rate limits."
+  stages={[
+    {
+      id: "hpa-t0",
+      time: "t = 0s",
+      title: "Peak recommendation rec = 6",
+      badge: "Desired = 6",
+      tone: "warn",
+      description: "Trailing 300s window starts at [6]. Desired replicas holds at 6.",
+      metrics: [
+        {label: "Stabilized Desired", value: "6 replicas", percent: 100, tone: "warn"},
+      ],
+    },
+    {
+      id: "hpa-t60",
+      time: "t = 60s",
+      title: "Traffic eases slightly -> raw rec = 4",
+      badge: "Desired stays 6",
+      tone: "control",
+      description: "Window is [6, 4]. scaleDown picks MAX in trailing 300s -> holds 6 replicas safely.",
+      metrics: [
+        {label: "Raw vs Stabilized", value: "raw 4 -> held 6", percent: 100, tone: "control"},
+      ],
+    },
+    {
+      id: "hpa-t120",
+      time: "t = 120s..285s",
+      title: "Traffic idle -> raw rec drops to 2",
+      badge: "No scale-in yet",
+      tone: "control",
+      description: "Window is [6, 4, 2, 2, 2]. Because t=0s (rec=6) is still inside 300s, desired remains 6 until t=300s.",
+      metrics: [
+        {label: "Stabilized Desired", value: "6 (waiting for 300s expiry)", percent: 100, tone: "control"},
+      ],
+    },
+    {
+      id: "hpa-t315",
+      time: "t = 315s",
+      title: "rec = 6 expires -> window is [4, 2, 2, 2]",
+      badge: "Drops 6 -> 4",
+      tone: "workload",
+      description: "Max in trailing 300s drops to 4, so HPA safely scales down from 6 to 4 (within <=50% per 60s rate cap).",
+      metrics: [
+        {label: "Stabilized Desired", value: "4 replicas", percent: 67, tone: "workload"},
+      ],
+    },
+  ]}
+/>
 
 :::warning[Stabilization is a sliding window, not a sleep timer]
 `scaleDown.stabilizationWindowSeconds: 300` does **not** mean "sleep 300 seconds and then jump straight to `minReplicas`." On every 15-second tick, the HPA records its raw recommendation and chooses the **highest** recommendation observed within the trailing 300 seconds. As older peaks expire out of the window, the stabilized target steps down smoothly—and is then further capped by the rate-limit policy (`at most 50% of current replicas per 60s`).

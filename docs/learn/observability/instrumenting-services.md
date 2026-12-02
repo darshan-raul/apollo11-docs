@@ -26,19 +26,62 @@ Observability begins inside application code, and once emitted, the three signal
 
 ## Three egress paths out of an Apollo Pod
 
-```mermaid
-flowchart LR
-  subgraph Pod["booking Pod (apollo-airlines-apps)"]
-    App["Go/Gin process<br/>prometheus/client_golang<br/>OTel SDK + logContext()"]
-  end
-
-  App -- "1. HTTP GET :8082/metrics<br/>(Pull every 30s)" --> Prom["Prometheus<br/>(apollo-observability)"]
-  App -- "2. OTLP gRPC :4317<br/>(Async BatchSpanProcessor push)" --> OTel["OTel Collector DaemonSet<br/>(memory_limiter + batch)"]
-  OTel -- "OTLP gRPC :4317" --> Tempo["Tempo<br/>(trace storage)"]
-  App -- "3. JSON lines to stdout" --> CRI["containerd log file<br/>(/var/log/pods/...)"]
-  CRI -- "kubelet / apiserver<br/>pods/log stream" --> Alloy["Grafana Alloy DaemonSet<br/>(loki.source.kubernetes)"]
-  Alloy -- "HTTP POST /loki/api/v1/push" --> Loki["Loki<br/>(log storage)"]
-```
+<ArchitectureCanvas
+  title="Three Telemetry Signals Leaving Every Instrumented Apollo Pod"
+  subtitle="One Go/Gin process emits Prometheus metrics (pulled), OpenTelemetry spans (pushed OTLP), and structured stdout JSON logs (tailed by Alloy)."
+  flow={["Go/Gin App (Metrics · Traces · Logs)", "Prometheus / OTel / containerd", "TSDB · Tempo · Loki"]}
+  zones={[
+    {
+      id: "inst-pod",
+      title: "booking Pod (apollo-airlines-apps)",
+      subtitle: "Single instrumented runtime",
+      tone: "worker",
+      items: [
+        {
+          id: "inst-app",
+          name: "Go/Gin Process",
+          badge: "prometheus/client_golang + OTel + logContext()",
+          sublabel: ":8082/metrics · OTLP gRPC · stdout JSON",
+          tone: "workload",
+          detail: "Instrument once in code: expose /metrics HTTP handler, emit OTel spans with traceparent, and log JSON with trace_id to stdout.",
+          connectsTo: ["inst-prom", "inst-otel", "inst-cri"],
+        },
+      ],
+    },
+    {
+      id: "inst-pipes",
+      title: "Three Collection Pipelines",
+      subtitle: "Independent pull, push, and daemon-tail collectors",
+      tone: "control",
+      items: [
+        {
+          id: "inst-prom",
+          name: "1. Prometheus (apollo-observability)",
+          badge: "Pull every 30s",
+          sublabel: "HTTP GET :8082/metrics",
+          tone: "control",
+          detail: "Pull-based metrics scraping stores time-series counters and latency histograms.",
+        },
+        {
+          id: "inst-otel",
+          name: "2. OTel Collector -> Tempo",
+          badge: "OTLP gRPC :4317",
+          sublabel: "Async BatchSpanProcessor -> memory_limiter",
+          tone: "data",
+          detail: "DaemonSet collector buffers spans safely with memory_limiter and forwards batches to Tempo.",
+        },
+        {
+          id: "inst-cri",
+          name: "3. containerd -> Alloy -> Loki",
+          badge: "stdout JSON stream",
+          sublabel: "/var/log/pods/... -> pods/log -> Loki push",
+          tone: "edge",
+          detail: "App only writes JSON to stdout; containerd rotates node files and Grafana Alloy DaemonSet ships logs to Loki.",
+        },
+      ],
+    },
+  ]}
+/>
 
 | Signal | In-process library (Go / Python) | Egress direction | Intermediary | Storage backend | Primary health check |
 |---|---|---|---|---|---|

@@ -29,32 +29,99 @@ Treating a blank panel as "Prometheus is broken" wastes incident time. Crucially
 
 In Stage 6, Prometheus runs via the **Prometheus Operator** (`v0.93.0`) in the `apollo-observability` namespace. Understanding the separation between control plane (configuration reconciliation) and data plane (HTTP scraping) makes every discovery bug obvious:
 
-```mermaid
-flowchart TB
-  subgraph ControlPlane["Control Plane (Configuration Reconciliation)"]
-    PromCR["Prometheus CR<br/>apollo (apollo-observability)<br/>serviceMonitorSelector:<br/>part-of: apollo-airlines"]
-    SM["ServiceMonitor CR<br/>booking (apollo-observability)<br/>selector: app=booking<br/>port: http, path: /metrics"]
-    Op["Prometheus Operator"]
-    Secret["Secret: prometheus-apollo<br/>(generated prometheus.yaml.gz)"]
-    PromCR --> Op
-    SM --> Op
-    Op -- "reconciles & reloads" --> Secret
-  end
-
-  subgraph DataPlane["Data Plane (Target Discovery & HTTP Scrape)"]
-    K8sAPI["kube-apiserver<br/>(Endpoints / EndpointSlices)"]
-    PromPod["Prometheus Pod<br/>(v3.13.1)"]
-    AppPod["booking Pods<br/>10.244.x.y:8082/metrics"]
-    TSDB["Local TSDB<br/>(1Gi PVC, 30d retention)"]
-    Grafana["Grafana<br/>(PromQL query)"]
-
-    Secret -- "mounted config" --> PromPod
-    K8sAPI -- "kubernetes_sd_configs<br/>watch" --> PromPod
-    PromPod -- "HTTP GET /metrics<br/>every 30s" --> AppPod
-    PromPod --> TSDB
-    TSDB --> Grafana
-  end
-```
+<ArchitectureCanvas
+  title="Prometheus Operator Control Plane vs. Target Scrape Data Plane"
+  subtitle="CRDs (Prometheus + ServiceMonitor) compile into prometheus.yaml.gz; Prometheus then discovers EndpointSlices live from kube-apiserver and scrapes Pods."
+  flow={["ServiceMonitor CR", "Prometheus Operator", "Secret prometheus-apollo", "kube-apiserver SD", "GET /metrics"]}
+  zones={[
+    {
+      id: "obs-cp",
+      title: "Control Plane (Configuration Reconciliation)",
+      subtitle: "Renders scrape config Secret",
+      tone: "control",
+      items: [
+        {
+          id: "obs-prom-cr",
+          name: "Prometheus CR: apollo",
+          badge: "apollo-observability",
+          sublabel: "serviceMonitorSelector: part-of=apollo-airlines",
+          tone: "control",
+          detail: "Declares which ServiceMonitors belong to the Prometheus instance and sets TSDB retention/storage.",
+          connectsTo: ["obs-op"],
+        },
+        {
+          id: "obs-sm",
+          name: "ServiceMonitor CR: booking",
+          badge: "selector: app=booking",
+          sublabel: "port: http · path: /metrics",
+          tone: "control",
+          detail: "Selects Service booking without hardcoding Pod IPs.",
+          connectsTo: ["obs-op"],
+        },
+        {
+          id: "obs-op",
+          name: "Prometheus Operator",
+          badge: "Reconciler",
+          sublabel: "Generates & reloads config",
+          tone: "control",
+          detail: "Translates Prometheus + ServiceMonitor CRs into prometheus.yaml.gz.",
+          connectsTo: ["obs-sec"],
+        },
+        {
+          id: "obs-sec",
+          name: "Secret: prometheus-apollo",
+          badge: "prometheus.yaml.gz",
+          sublabel: "Mounted into Prometheus Pod",
+          tone: "data",
+          detail: "Mounted read-only so config reloads take effect cleanly without editing YAML inside the Pod.",
+          connectsTo: ["obs-prom-pod"],
+        },
+      ],
+    },
+    {
+      id: "obs-dp",
+      title: "Data Plane (Discovery & HTTP Scrape)",
+      subtitle: "Watches EndpointSlices -> pulls /metrics every 30s",
+      tone: "worker",
+      items: [
+        {
+          id: "obs-k8s",
+          name: "kube-apiserver",
+          badge: "EndpointSlices",
+          sublabel: "kubernetes_sd_configs watch",
+          tone: "control",
+          detail: "Streams live Ready Pod IP changes immediately as Deployments scale or roll.",
+          connectsTo: ["obs-prom-pod"],
+        },
+        {
+          id: "obs-prom-pod",
+          name: "Prometheus Pod (v3.13.1)",
+          badge: "Scrape 30s -> TSDB",
+          sublabel: "Local TSDB 1Gi PVC (30d)",
+          tone: "workload",
+          detail: "Scrapes HTTP GET 10.244.x.y:8082/metrics on every Ready booking Pod and writes samples to local TSDB.",
+          connectsTo: ["obs-app", "obs-graf"],
+        },
+        {
+          id: "obs-app",
+          name: "booking Pods",
+          badge: "10.244.x.y:8082",
+          sublabel: "/metrics HTTP endpoint",
+          tone: "edge",
+          detail: "Exposes Prometheus counters & histograms directly on Pod IP.",
+        },
+        {
+          id: "obs-graf",
+          name: "Grafana",
+          badge: "PromQL queries",
+          sublabel: "Dashboards & alerts",
+          tone: "data",
+          detail: "Queries TSDB over PromQL for RED dashboards and alerting.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ### The two-hop selector chain
 

@@ -28,30 +28,115 @@ Before tracing the request, lock in one rule: **packets never traverse Kubernete
 - `Service` and `EndpointSlice` are etcd records watched by `kube-proxy` on each node, which programs Linux kernel rules (`iptables` / `IPVS`)—or watched directly by Envoy when routing to Pod IPs.
 - `ServiceMonitor` is an etcd record watched by the Prometheus Operator to generate scrape config; Prometheus itself performs the HTTP `GET /metrics` scrape.
 
-```mermaid
-flowchart LR
-  subgraph CP["Control Plane (Configuration Data in etcd)"]
-    GW["Gateway + HTTPRoute<br/>(booking.apollo.local)"]
-    EPS["Service + EndpointSlice<br/>(Ready Pod IPs)"]
-    SM["ServiceMonitor<br/>(Scrape Config)"]
-  end
-
-  subgraph DP["Data Plane (Live Packets & Processes)"]
-    B["Passenger Browser<br/>(frontend UI)"] --> E["Envoy Gateway Proxy Pod<br/>(MetalLB IP :443 TLS / :80)"]
-    E --> K["booking Service Rules<br/>(port 8082)"]
-    K --> P["Ready booking Pod<br/>(Go/Gin :8082)"]
-    P -- "1. GET /api/users/:id<br/>(Passenger JWT)" --> I["identity :8080"]
-    P -- "2. GET /api/flights/:id<br/>3. PATCH /seats (SERVICE JWT)" --> F["flight :8081"]
-    P -- "4. INSERT INTO bookings" --> D[("booking-db-0<br/>PostgreSQL 15 + 1Gi PVC")]
-    P -. "5. async POST /api/notify" .-> N["notification :8084"]
-    N -. "LPUSH notifications:queue" .-> R[("redis-0 :6379")]
-  end
-
-  GW -. "xDS push" .-> E
-  EPS -. "programs rules" .-> K
-  SM -. "configures scrape" .-> PROM["Prometheus"]
-  PROM -. "GET /metrics" .-> P
-```
+<ArchitectureCanvas
+  title="One Apollo Booking Through Kubernetes: Control Plane Config -> Live Request Graph"
+  subtitle="Gateway + HTTPRoute, Service + EndpointSlice, and ServiceMonitor live asynchronously in etcd; live booking requests flow directly through Envoy, booking, identity, flight, booking-db-0, and async Redis notification."
+  flow={["Passenger Browser", "Envoy Gateway (:443)", "booking (:8082)", "identity + flight + booking-db-0", "notification -> redis-0"]}
+  zones={[
+    {
+      id: "cap-cp",
+      title: "Control Plane (etcd Config & Scrape Watchers)",
+      subtitle: "Programs xDS, kernel NAT, and Prometheus scrape config",
+      tone: "control",
+      items: [
+        {
+          id: "cap-gw",
+          name: "Gateway + HTTPRoute",
+          badge: "booking.apollo.local",
+          sublabel: "xDS push -> Envoy Gateway",
+          tone: "control",
+          detail: "Defines TLS termination, host/path matchers, and Service weights pushed dynamically via xDS to Envoy.",
+          connectsTo: ["cap-envoy"],
+        },
+        {
+          id: "cap-eps",
+          name: "Service + EndpointSlice",
+          badge: "Ready Pod IPs",
+          sublabel: "Programs booking :8082 routing",
+          tone: "control",
+          detail: "Publishes Ready booking Pod IPs so Envoy and kube-proxy route only to passing /readyz endpoints.",
+          connectsTo: ["cap-svc"],
+        },
+        {
+          id: "cap-sm",
+          name: "ServiceMonitor -> Prometheus",
+          badge: "GET /metrics",
+          sublabel: "Scrapes Ready booking Pod",
+          tone: "data",
+          detail: "Prometheus Operator renders scrape rules from ServiceMonitor; Prometheus pulls booking /metrics every 30s.",
+          connectsTo: ["cap-booking"],
+        },
+      ],
+    },
+    {
+      id: "cap-dp",
+      title: "Data Plane (Live Request Execution Graph)",
+      subtitle: "Sync verification & DB commit -> async queue notification",
+      tone: "worker",
+      items: [
+        {
+          id: "cap-envoy",
+          name: "Passenger Browser -> Envoy Proxy",
+          badge: "MetalLB IP :443 TLS / :80",
+          sublabel: "frontend UI -> TLS edge",
+          tone: "edge",
+          detail: "Passenger UI sends POST /api/bookings over TLS; Envoy terminates TLS and routes per HTTPRoute.",
+          connectsTo: ["cap-svc"],
+        },
+        {
+          id: "cap-svc",
+          name: "booking Service (:8082)",
+          badge: "ClusterIP / EndpointSlice",
+          sublabel: "Selects Ready booking Pod",
+          tone: "control",
+          detail: "Directs booking API call to a healthy Go/Gin replica.",
+          connectsTo: ["cap-booking"],
+        },
+        {
+          id: "cap-booking",
+          name: "Ready booking Pod (Go/Gin :8082)",
+          badge: "Core orchestrator",
+          sublabel: "Propagates traceparent & SERVICE JWT",
+          tone: "workload",
+          detail: "Executes: 1) GET /api/users/:id -> identity, 2) GET /api/flights/:id + 3) PATCH /seats -> flight, 4) INSERT INTO bookings -> booking-db-0, 5) async POST /api/notify.",
+          connectsTo: ["cap-id", "cap-fl", "cap-db", "cap-notif"],
+        },
+        {
+          id: "cap-id",
+          name: "identity (:8080)",
+          badge: "1. Passenger JWT",
+          sublabel: "GET /api/users/:id",
+          tone: "workload",
+          detail: "Verifies caller passenger identity synchronously.",
+        },
+        {
+          id: "cap-fl",
+          name: "flight (:8081)",
+          badge: "2–3. SERVICE JWT",
+          sublabel: "GET flight · PATCH /seats",
+          tone: "workload",
+          detail: "Reads flight metadata and atomically decrements available seats.",
+        },
+        {
+          id: "cap-db",
+          name: "booking-db-0",
+          badge: "4. INSERT bookings",
+          sublabel: "PostgreSQL 15 + 1Gi PVC",
+          tone: "data",
+          detail: "Persists booking row durably to StatefulSet EBS/local-path PVC before HTTP 201 returns.",
+        },
+        {
+          id: "cap-notif",
+          name: "notification (:8084) -> redis-0",
+          badge: "5. Async notify",
+          sublabel: "LPUSH notifications:queue (:6379)",
+          tone: "warn",
+          detail: "Triggered asynchronously with context.WithoutCancel; queues confirmation work onto Redis without stalling HTTP 201.",
+        },
+      ],
+    },
+  ]}
+/>
 
 ## Tracing POST /api/bookings hop by hop
 

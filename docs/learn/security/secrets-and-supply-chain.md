@@ -29,12 +29,45 @@ Two structural risks sit at opposite ends of Apollo11's Stage 7 deployment pipel
 
 Instead of committing secret values to Git, Stage 8 stores the source of truth in **HashiCorp Vault** (which provides access policies, audit logs, and versioned rotation) and runs the **External Secrets Operator (ESO)** inside the cluster to synchronize Vault paths into standard Kubernetes `Secret` objects.
 
-```mermaid
-flowchart LR
-    Vault["HashiCorp Vault<br/>(source of truth, audit log, rotation)"] -->|"Authenticates via K8s SA<br/>polls on refreshInterval"| ESO["External Secrets Operator<br/>(SecretStore + ExternalSecret)"]
-    ESO -->|"Creates / updates"| K8sSec["Kubernetes Secret<br/>(apollo-airlines-secrets)"]
-    K8sSec -->|"Read at container start<br/>(env / secretKeyRef)"| Pod["booking / identity / flight Pods"]
-```
+<FlowStepper
+  title="External Secrets Synchronization: Vault -> ESO -> Kubernetes Secret -> Pods"
+  subtitle="Pods stay native (reading standard Kubernetes Secrets), while HashiCorp Vault holds the external source of truth and External Secrets Operator syncs updates."
+  viewBox="0 0 780 215"
+  nodes={[
+    {id: "vault", label: "HashiCorp Vault", sublabel: "Source of truth · Audit · Rotation", x: 95, y: 108, width: 170, height: 64, tone: "data"},
+    {id: "eso", label: "External Secrets Operator", sublabel: "SecretStore + ExternalSecret", x: 325, y: 108, width: 185, height: 64, tone: "control"},
+    {id: "ksec", label: "Kubernetes Secret", sublabel: "apollo-airlines-secrets", x: 540, y: 108, width: 155, height: 64, tone: "warn"},
+    {id: "pods", label: "Apollo Pods", sublabel: "booking / identity / flight", x: 705, y: 108, width: 125, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e1", from: "vault", to: "eso", label: "K8s SA Auth (refreshInterval)", tone: "data"},
+    {id: "e2", from: "eso", to: "ksec", label: "Create / update", tone: "control"},
+    {id: "e3", from: "ksec", to: "pods", label: "env / secretKeyRef", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. ESO authenticates to HashiCorp Vault using Kubernetes ServiceAccount JWT",
+      badge: "refreshInterval",
+      description: "SecretStore points ESO to Vault; ExternalSecret polls Vault on refreshInterval without baking static Vault root tokens into app workloads.",
+      activeNodes: ["vault", "eso"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. ESO reconciles Kubernetes Secret apollo-airlines-secrets",
+      badge: "Cluster Secret",
+      description: "ESO creates or updates native Kubernetes Secret apollo-airlines-secrets with fetched values.",
+      activeNodes: ["eso", "ksec"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Workloads read secretKeyRef / env cleanly with zero Vault coupling",
+      badge: "App start",
+      description: "booking, identity, and flight Pods consume apollo-airlines-secrets via standard Kubernetes env / secretKeyRef mounts.",
+      activeNodes: ["ksec", "pods"],
+      activeEdges: ["e3"],
+    },
+  ]}
+/>
 
 | Concern | Stage 7 (Current) | Stage 8 (Planned) |
 |---|---|---|
@@ -58,14 +91,52 @@ A Deployment triggers a rolling update only when `spec.template` changes. Stage 
 | **Inside Git** (Helm values, chart ConfigMaps) | **`checksum/<name>`** Pod-template annotation | The Git commit *is* the event; Helm or Argo CD re-renders the SHA-256 hash into the Pod template and rolls the Deployment with no extra controller. Stage 7's Tempo Deployment already uses this (`checksum/config`). |
 | **Outside Git** (ESO sync from Vault, cert-manager TLS renewal, operators) | **Stakater Reloader** | No Git commit or Helm render occurs, so an in-cluster controller must watch the Secret and patch the Deployment's Pod template. |
 
-```mermaid
-flowchart LR
-    V["1. Rotate JWT_SECRET<br/>in Vault"] --> ESO["2. ESO syncs<br/>(new resourceVersion)"]
-    ESO --> S["3. apollo-airlines-secrets<br/>updated in etcd"]
-    S --> R["4. Stakater Reloader<br/>watches opted-in Secret"]
-    R --> D["5. Patches Pod template<br/>annotation on Deployment"]
-    D --> RO["6. Deployment controller<br/>creates new ReplicaSet"]
-```
+<FlowStepper
+  title="Automated Secret Rotation Rollout: Vault -> ESO -> Reloader -> Deployment"
+  subtitle="Updating a Kubernetes Secret in etcd does not automatically restart Pods reading env secretKeyRef — Stakater Reloader bridges the gap safely."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "v", label: "1. Vault Rotate", sublabel: "New JWT_SECRET", x: 80, y: 110, width: 130, height: 60, tone: "data"},
+    {id: "eso", label: "2-3. ESO -> etcd", sublabel: "apollo-airlines-secrets v+", x: 255, y: 110, width: 165, height: 64, tone: "control"},
+    {id: "rel", label: "4-5. Stakater Reloader", sublabel: "Patches template annotation", x: 475, y: 110, width: 185, height: 64, tone: "warn"},
+    {id: "dep", label: "6. Deployment Rollout", sublabel: "New ReplicaSet picks secret", x: 690, y: 110, width: 155, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e1", from: "v", to: "eso", label: "ESO sync", tone: "data"},
+    {id: "e2", from: "eso", to: "rel", label: "Watch Secret digest", tone: "control"},
+    {id: "e3", from: "rel", to: "dep", label: "New pod-template-hash", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Operator / system rotates JWT_SECRET in HashiCorp Vault",
+      badge: "New secret version",
+      description: "Vault generates and stores a new credential version with full audit logging.",
+      activeNodes: ["v"],
+      activeEdges: [],
+    },
+    {
+      title: "2. ESO syncs update into apollo-airlines-secrets (new resourceVersion)",
+      badge: "etcd updated",
+      description: "External Secrets Operator writes the updated secret payload into etcd, incrementing resourceVersion.",
+      activeNodes: ["v", "eso"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "3. Stakater Reloader detects change and patches Deployment template",
+      badge: "Opt-in annotation",
+      description: "Watching Secret hashes for opted-in workloads, Reloader updates a template annotation on the Deployment.",
+      activeNodes: ["eso", "rel"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "4. Deployment controller creates new ReplicaSet for zero-downtime rollover",
+      badge: "Pods refreshed",
+      description: "Changed Pod template triggers a normal readiness-gated RollingUpdate so new Pods start with the rotated JWT_SECRET.",
+      activeNodes: ["rel", "dep"],
+      activeEdges: ["e3"],
+    },
+  ]}
+/>
 
 Stage 8 (`ROADMAP.md`) pins **Stakater Reloader v1.4.22** (offline GA bundle; Reloader v2 is still beta and preserves the same workload annotations) with **four operational constraints**:
 
@@ -86,18 +157,54 @@ Tags like `ghcr.io/darshan-raul/apollo11/stage7/booking:latest` or `:v1.0.0` are
 
 Notice an important integrity detail already implemented in `.github/workflows/main.yml`: the `build` job loads each built image into Docker, scans it with commit-pinned `aquasecurity/trivy-action` (`Trivy v0.75.0`, `CRITICAL,HIGH`), saves that exact image via `docker save` into an artifact tarball, and the `publish` job runs `docker load` before tagging and pushing to `ghcr.io/darshan-raul/apollo11/stage{5,6,7}/<service>`. That guarantees the **exact bytes scanned by Trivy** are the bytes published to GHCR—never a fresh second build.
 
-```mermaid
-flowchart LR
-    Src["Reviewed Git Commit"] --> CI["GitHub Actions CI"]
-    CI --> Trivy["1. Trivy v0.75.0 Scan<br/>(CRITICAL,HIGH -> docker save)"]
-    Trivy -->|"Pass"| Push["2. docker load & Push to GHCR<br/>(immutable @sha256:...)"]
-    Push --> Sign["3. Cosign Sign (Stage 8)<br/>(attach OCI signature)"]
-    Sign --> Reg[("GHCR Registry<br/>ghcr.io/darshan-raul/apollo11/...")]
-    Dep["Deployment<br/>(image@sha256:...)"] --> Kyv["4. Kyverno Admission (Stage 8)<br/>(verifyImages)"]
-    Reg -->|"Verify signature<br/>against public key / OIDC"| Kyv
-    Kyv -->|"Valid signature"| Admitted["Pod Scheduled"]
-    Kyv -->|"Missing / tampered"| Rejected["403 Forbidden"]
-```
+<FlowStepper
+  title="Supply Chain Verification Gate: Trivy -> Cosign -> GHCR -> Kyverno verifyImages"
+  subtitle="Scanning at CI build time plus signature verification at cluster admission blocks untrusted or tampered container images from ever scheduling."
+  viewBox="0 0 780 225"
+  nodes={[
+    {id: "ci", label: "CI + Trivy v0.75.0", sublabel: "CRITICAL/HIGH gate -> build", x: 90, y: 115, width: 155, height: 64, tone: "control"},
+    {id: "sign", label: "GHCR + Cosign Sign", sublabel: "image@sha256 + OCI sig", x: 295, y: 115, width: 175, height: 64, tone: "data"},
+    {id: "kyv", label: "Kyverno verifyImages", sublabel: "Checks public key / OIDC", x: 505, y: 115, width: 170, height: 64, tone: "warn"},
+    {id: "ok", label: "Pod Scheduled", sublabel: "Valid signature", x: 695, y: 55, width: 135, height: 54, tone: "workload"},
+    {id: "rej", label: "403 Forbidden", sublabel: "Missing / tampered sig", x: 695, y: 175, width: 135, height: 54, tone: "danger"},
+  ]}
+  edges={[
+    {id: "e1", from: "ci", to: "sign", label: "Pass -> push digest", tone: "control"},
+    {id: "e2", from: "sign", to: "kyv", label: "Deployment @sha256:...", tone: "data"},
+    {id: "e3", from: "kyv", to: "ok", label: "Signature valid", tone: "workload"},
+    {id: "e4", from: "kyv", to: "rej", label: "Signature invalid", dashed: true, tone: "danger"},
+  ]}
+  steps={[
+    {
+      title: "1. GitHub Actions scans built archive with Trivy v0.75.0",
+      badge: "CVE Gate",
+      description: "Reviewed Git commit builds an OCI image scanned by Trivy v0.75.0 against CRITICAL/HIGH vulnerability thresholds.",
+      activeNodes: ["ci"],
+      activeEdges: [],
+    },
+    {
+      title: "2. Push immutable digest to GHCR and sign with Cosign (Stage 8)",
+      badge: "@sha256 + OCI sig",
+      description: "Verified image is loaded to GHCR under an immutable @sha256 digest and signed with Cosign, attaching an OCI signature artifact.",
+      activeNodes: ["ci", "sign"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "3. Kyverno verifyImages intercepts Deployment Pod creation",
+      badge: "Admission Check",
+      description: "At admission time, Kyverno inspects GHCR signatures against the trusted public key / OIDC issuer before admitting any Pod.",
+      activeNodes: ["sign", "kyv"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "4. Valid signatures schedule cleanly; tampered/unsigned return 403",
+      badge: "Scheduled vs 403",
+      description: "Signed digest images admit and schedule normally; missing, altered, or untrusted images are rejected immediately with 403 Forbidden.",
+      activeNodes: ["kyv", "ok", "rej"],
+      activeEdges: ["e3", "e4"],
+    },
+  ]}
+/>
 
 ### What each secret and supply-chain control does NOT do
 

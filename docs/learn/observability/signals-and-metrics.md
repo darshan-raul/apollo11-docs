@@ -36,12 +36,50 @@ To answer those three questions without guessing, services must emit three disti
 
 In an incident investigation these signals form a narrowing funnel rather than redundant copies of the same data:
 
-```mermaid
-flowchart LR
-  Symptom["Passenger report or alert:<br/>POST /api/bookings degraded"] --> Metric["Metric (Prometheus)<br/>p99 latency spike at 14:30 UTC<br/>5xx ratio = 12%"]
-  Metric --> Trace["Trace (Tempo)<br/>trace_id=4bf92f...<br/>flight PATCH /seats = 4820 ms"]
-  Trace --> Log["Log (Loki)<br/>level=ERROR, service=flight<br/>pq: canceling statement due to lock timeout"]
-```
+<TimelineViz
+  title="Alert-to-Root-Cause Workflow: Metric -> Trace -> Log Correlation"
+  subtitle="Use Prometheus metrics to detect and scope when/where failure occurred, Tempo traces to isolate the failing hop, and Loki logs to read the exact SQL/runtime error."
+  stages={[
+    {
+      id: "sig-1",
+      time: "1. Alert",
+      title: "Symptom: POST /api/bookings degraded",
+      badge: "User / Burn Alert",
+      tone: "warn",
+      description: "Passenger report or Prometheus SLO burn-rate alert fires against POST /api/bookings.",
+    },
+    {
+      id: "sig-2",
+      time: "2. Metric",
+      title: "Prometheus: p99 spike & 5xx = 12% at 14:30 UTC",
+      badge: "When & How Much",
+      tone: "control",
+      description: "Quantifies blast radius cleanly in time-series form without scanning raw text logs.",
+      metrics: [
+        {label: "5xx Error Ratio", value: "12% (SLO limit 0.5%)", percent: 85, tone: "danger"},
+      ],
+    },
+    {
+      id: "sig-3",
+      time: "3. Trace",
+      title: "Tempo: trace_id=4bf92f... -> flight PATCH /seats = 4820 ms",
+      badge: "Which Hop Failed",
+      tone: "edge",
+      description: "Exemplar or Tempo search jumps directly to the slow trace waterfall and isolates flight PATCH /seats as the 4,820 ms bottleneck.",
+      metrics: [
+        {label: "Span Latency Share", value: "4,820 ms", percent: 94, tone: "warn"},
+      ],
+    },
+    {
+      id: "sig-4",
+      time: "4. Log",
+      title: "Loki: pq: canceling statement due to lock timeout",
+      badge: "Why It Failed",
+      tone: "danger",
+      description: "Filtering Loki by trace_id=4bf92f... prints level=ERROR from service=flight showing PostgreSQL lock timeout immediately.",
+    },
+  ]}
+/>
 
 ### Why averages hide tail latency
 

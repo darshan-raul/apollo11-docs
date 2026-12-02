@@ -38,15 +38,49 @@ These two layers operate at different points in a Pod's lifecycle and along dist
 - **Control path (admission before etcd):** `kube-apiserver` executes mutating admission webhooks, validates the OpenAPI schema, and runs validating admission (built-in `PodSecurity` + webhooks like Kyverno) *before* storing the Pod object in etcd.
 - **Data path (node runtime sandboxing):** Once the Pod is persisted and scheduled, `kubelet` calls `containerd` over CRI (`RunPodSandbox` / `CreateContainer`), translating `securityContext` into OCI runtime settings enforced by the Linux kernel on every process and syscall.
 
-```mermaid
-flowchart LR
-    Sub["Deployment / Pod YAML"] --> Mut["1. Mutating Admission<br/>(Kyverno / Defaults)"]
-    Mut --> Val["2. Validating Admission<br/>(Pod Security Admission + Kyverno)"]
-    Val -->|"Non-compliant<br/>(enforce mode)"| Rej["403 Forbidden<br/>(never stored in etcd)"]
-    Val -->|"Compliant"| Etcd[("etcd")]
-    Etcd --> Kubelet["3. Kubelet + containerd<br/>(CRI RunPodSandbox / CreateContainer)"]
-    Kubelet --> Kernel["4. Linux Kernel Sandbox<br/>(UID/GID, RO mount, NoNewPrivs,<br/>Cap drop, Seccomp BPF)"]
-```
+<LayerStack
+  title="Pod Security Enforcement Pipeline: Admission Gates -> Kernel Sandbox"
+  subtitle="Security policy is enforced twice: rejected upfront before etcd persistence during Admission, then jailed in Linux kernel primitives at container startup."
+  direction="top-down"
+  layers={[
+    {
+      id: "sec-mut",
+      name: "1. Mutating Admission (Kyverno / Defaults)",
+      badge: "Modifies incoming YAML",
+      sublabel: "Applies secure defaults or injects labels",
+      tone: "edge",
+      detail: "Runs before Validating Admission so mutated fields are validated by downstream policies.",
+      items: ["Mutates Pod/Deployment", "Runs before Validating"],
+    },
+    {
+      id: "sec-val",
+      name: "2. Validating Admission (Pod Security Admission + Kyverno)",
+      badge: "enforce -> 403 Forbidden",
+      sublabel: "Evaluates Restricted profile & custom rules",
+      tone: "danger",
+      detail: "Non-compliant manifests in enforce mode are rejected with 403 Forbidden and never stored in etcd. Compliant manifests persist to etcd.",
+      items: ["403 Forbidden if non-compliant", "Compliant -> stored in etcd"],
+    },
+    {
+      id: "sec-cri",
+      name: "3. Kubelet + containerd (CRI Runtime)",
+      badge: "RunPodSandbox / CreateContainer",
+      sublabel: "Translates securityContext to OCI spec",
+      tone: "control",
+      detail: "Watches etcd Pod bindings and constructs the low-level Linux container config.",
+      items: ["CRI gRPC", "Passes UID/cap/seccomp config"],
+    },
+    {
+      id: "sec-kern",
+      name: "4. Linux Kernel Sandbox",
+      badge: "Runtime enforcement",
+      sublabel: "Non-root UID/GID · RO rootfs · NoNewPrivs · Cap drop · Seccomp",
+      tone: "workload",
+      detail: "Linux kernel isolates process UID/GID, MS_RDONLY root filesystem, PR_SET_NO_NEW_PRIVS, dropped capabilities, and seccomp BPF syscall filters.",
+      items: ["UID/GID != 0", "readOnlyRootFilesystem", "Seccomp RuntimeDefault"],
+    },
+  ]}
+/>
 
 | Dimension | Admission Control (PSA / Kyverno) | Runtime Sandboxing (`containerd` + Linux Kernel) |
 |---|---|---|

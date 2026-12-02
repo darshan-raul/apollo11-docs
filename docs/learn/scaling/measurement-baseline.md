@@ -39,15 +39,52 @@ Apollo11's `stages/stage7/k6/search.js` uses k6's **open-loop** `constant-arriva
 - k6 maintains a pool of Virtual Users (`preAllocatedVUs: 20`, scaling up to `maxVUs: 100`) to absorb in-flight concurrency when latency rises.
 - If all `100` VUs are still blocked waiting for responses when the next scheduled arrival fires, k6 cannot start the iteration and increments `dropped_iterations`. A non-zero `dropped_iterations` counter is a **saturation signal**: either the service stalled beyond the client's concurrency budget or the load generator itself ran out of CPU/VUs.
 
-```mermaid
-flowchart LR
-  S["setup(): warm 6 seeded routes<br/>(excluded from latency thresholds)"] --> E["constant-arrival-rate<br/>50 req/s for 2m (20..100 VUs)"]
-  E --> R["GET /api/search<br/>(port-forward svc/search:8083)"]
-  R --> C{"check(): HTTP 200,<br/>results.length > 0,<br/>X-Cache matches EXPECT_CACHE"}
-  C -->|pass/fail| M["Metrics: http_req_duration,<br/>cache_hit_rate, dropped_iterations"]
-  M --> T{"Thresholds gate<br/>(exit code 0 or 99)"}
-  T --> J["--summary-export JSON<br/>compared with jq"]
-```
+<FlowStepper
+  title="k6 Load Baseline & Automated Threshold Gate"
+  subtitle="Every baseline test warms routes cleanly in setup(), drives a fixed arrival rate to catch queueing latency, validates payloads, and writes machine-readable JSON for jq diffs."
+  viewBox="0 0 780 220"
+  nodes={[
+    {id: "setup", label: "setup()", sublabel: "Warm 6 seeded routes", x: 90, y: 110, width: 145, height: 60, tone: "edge"},
+    {id: "load", label: "50 req/s (2m)", sublabel: "constant-arrival-rate 20..100 VUs", x: 270, y: 110, width: 175, height: 64, tone: "control"},
+    {id: "check", label: "GET /api/search", sublabel: "check() status, body & X-Cache", x: 480, y: 110, width: 170, height: 64, tone: "workload"},
+    {id: "gate", label: "Thresholds & Export", sublabel: "Exit 0 / 99 + JSON jq diff", x: 675, y: 110, width: 155, height: 64, tone: "data"},
+  ]}
+  edges={[
+    {id: "e1", from: "setup", to: "load", label: "Excluded from SLO", tone: "edge"},
+    {id: "e2", from: "load", to: "check", label: "svc/search:8083", tone: "control"},
+    {id: "e3", from: "check", to: "gate", label: "Evaluate p95/cache", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. setup() warms 6 seeded routes outside latency metrics",
+      badge: "Cold-cache excluded",
+      description: "Populates Redis/query caches on 6 routes before measurement starts so cold-start outliers don't skew p95 baseline latency.",
+      activeNodes: ["setup"],
+      activeEdges: ["e1"],
+    },
+    {
+      title: "2. constant-arrival-rate pushes 50 req/s for 2m across 20..100 VUs",
+      badge: "Open-model load",
+      description: "Spawns extra VUs up to 100 whenever backend slows down, preventing coordinated omission during queueing spikes.",
+      activeNodes: ["load"],
+      activeEdges: ["e2"],
+    },
+    {
+      title: "3. Assert HTTP 200, non-empty results, and X-Cache vs EXPECT_CACHE",
+      badge: "Per-request checks",
+      description: "Verifies functional correctness alongside raw HTTP timing: http_req_duration, cache_hit_rate, and dropped_iterations.",
+      activeNodes: ["check"],
+      activeEdges: ["e3"],
+    },
+    {
+      title: "4. Threshold gate exits 0 or 99 -> export JSON for jq comparison",
+      badge: "--summary-export",
+      description: "CI / operator fails fast on exit 99 if p95 or error thresholds breach, and diffs --summary-export JSON before vs. after scaling changes.",
+      activeNodes: ["gate"],
+      activeEdges: [],
+    },
+  ]}
+/>
 
 ### The five parts of a valid baseline
 
