@@ -27,31 +27,69 @@ Zero-drop shutdown requires coordinating Kubernetes lifecycle hooks with applica
 
 When a Pod is deleted (by a Deployment rollout, node drain, or `kubectl delete pod`), the API server does not immediately destroy the object. It writes `metadata.deletionTimestamp` and transitions the Pod phase to `Terminating`. From that exact instant, **two independent control loops run in parallel**:
 
-```mermaid
-sequenceDiagram
-  participant API as "API Server"
-  participant EP as "EndpointSlice Controller"
-  participant DP as "kube-proxy / Envoy Gateway"
-  participant KL as "Kubelet (Node)"
-  participant App as "booking Container (PID 1)"
-
-  API->>API: "Set deletionTimestamp (Terminating)"
-  par "Data-plane deregistration (async)"
-    API->>EP: "Watch event: Pod Terminating"
-    EP->>API: "Update EndpointSlice (ready=false, terminating=true)"
-    API->>DP: "Watch / EDS push"
-    DP->>DP: "Remove Pod IP from iptables / Envoy cluster"
-  and "Container shutdown (inside terminationGracePeriodSeconds)"
-    API->>KL: "Watch event: Pod Terminating"
-    KL->>App: "1. Run preStop hook (sleep 5)"
-    Note over App: "Still listening & serving late-arriving traffic"
-    App-->>KL: "preStop exits (5s elapsed)"
-    KL->>App: "2. Send SIGTERM to PID 1"
-    App->>App: "srv.Shutdown(): stop accept(), drain in-flight, close DB"
-    App-->>KL: "3. Process exits 0"
-  end
-  Note over KL,App: "If still alive at t = terminationGracePeriodSeconds -> SIGKILL (exit 137)"
-```
+<FlowStepper
+  title="Parallel Graceful Termination: Network Deregistration vs. Pod Shutdown"
+  subtitle="Deletion triggers two independent paths simultaneously—preStop gives kube-proxy and Envoy time to drain before SIGTERM hits PID 1."
+  viewBox="0 0 900 350"
+  zones={[
+    {id: "net", label: "Track A · Async Network Deregistration", x: 210, y: 16, width: 672, height: 148, tone: "edge"},
+    {id: "pod", label: "Track B · Node Shutdown (30s terminationGracePeriodSeconds)", x: 210, y: 180, width: 672, height: 152, tone: "worker"}
+  ]}
+  nodes={[
+    {id: "api", label: "kube-apiserver", sublabel: "sets deletionTimestamp", x: 18, y: 144, width: 166, height: 58, tone: "control"},
+    {id: "ep", label: "EndpointSlice Ctrl", sublabel: "ready=false, terminating", x: 238, y: 64, width: 188, height: 56, tone: "control"},
+    {id: "dp", label: "kube-proxy / Envoy", sublabel: "updates iptables / EDS", x: 472, y: 64, width: 188, height: 56, tone: "warn"},
+    {id: "drained", label: "Zero New Traffic", sublabel: "Pod IP removed", x: 702, y: 64, width: 162, height: 56, tone: "data"},
+    {id: "kl", label: "kubelet", sublabel: "runs preStop: sleep 5", x: 238, y: 230, width: 188, height: 56, tone: "workload"},
+    {id: "app", label: "booking PID 1", sublabel: "SIGTERM -> srv.Shutdown()", x: 472, y: 230, width: 188, height: 56, tone: "workload"},
+    {id: "exit", label: "Clean Exit 0", sublabel: "(or SIGKILL 137 at 30s)", x: 702, y: 230, width: 162, height: 56, tone: "data"}
+  ]}
+  edges={[
+    {id: "a1", from: "api", to: "ep", label: "Pod Terminating"},
+    {id: "a2", from: "ep", to: "dp", label: "Watch / EDS"},
+    {id: "a3", from: "dp", to: "drained", label: "Drop IP"},
+    {id: "b1", from: "api", to: "kl", label: "Pod Terminating"},
+    {id: "b2", from: "kl", to: "app", label: "5s later: SIGTERM"},
+    {id: "b3", from: "app", to: "exit", label: "In-flight drained"}
+  ]}
+  steps={[
+    {
+      badge: "t = 0s · Trigger",
+      title: "API server marks Pod Terminating (deletionTimestamp set)",
+      description: "Both the EndpointSlice controller and the node's kubelet receive the Watch event in parallel—neither waits for the other.",
+      activeNodes: ["api", "ep", "kl"],
+      activeEdges: ["a1", "b1"]
+    },
+    {
+      badge: "t = 0–5s · Race Window",
+      title: "preStop sleeps 5s while Track A removes Pod IP",
+      description: "kubelet runs preStop: sleep 5 inside the 30s grace timer. Meanwhile, EndpointSlice marks the Pod unready and kube-proxy/Envoy begin removing its IP.",
+      activeNodes: ["ep", "dp", "kl"],
+      activeEdges: ["a2", "a3"]
+    },
+    {
+      badge: "t = ~2s · Network Clear",
+      title: "kube-proxy and Envoy stop sending new requests",
+      description: "Because preStop kept booking listening on :8082 during propagation, late-arriving requests still succeeded with zero 502/503 resets.",
+      activeNodes: ["dp", "drained", "kl"],
+      activeEdges: ["a3"]
+    },
+    {
+      badge: "t = 5s · SIGTERM",
+      title: "kubelet sends SIGTERM to PID 1",
+      description: "After preStop exits, kubelet delivers SIGTERM. booking stops accepting new sockets and lets active HTTP handlers and DB calls finish.",
+      activeNodes: ["kl", "app"],
+      activeEdges: ["b2"]
+    },
+    {
+      badge: "t < 30s · Clean Exit",
+      title: "Process exits 0 within remaining 25s budget",
+      description: "srv.Shutdown() closes cleanly and exits 0. If an app ignores SIGTERM (e.g., shell-form CMD), kubelet waits until t = 30s and sends SIGKILL (exit 137).",
+      activeNodes: ["app", "exit"],
+      activeEdges: ["b3"]
+    }
+  ]}
+/>
 
 ### The three mechanisms and their exact boundaries
 

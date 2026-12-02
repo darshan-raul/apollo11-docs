@@ -33,21 +33,66 @@ search:<origin>:<destination>:<date>
 
 With 6 seeded airports and 31 seeded dates, the keyspace is naturally bounded, preventing unbounded memory growth in Redis (`128Mi` limit in `values.yaml`).
 
-```mermaid
-flowchart TD
-  R["GET /api/search?origin=BOM&destination=SIN&date=..."] --> E{"CACHE_ENABLED<br/>and Redis client?"}
-  E -->|disabled or cooldown| M1["Increment cache_misses_total<br/>(bypass Redis)"]
-  E -->|client ready| G["Redis GET key (1s timeout)<br/>OTel span: cache.get"]
-  G -->|HIT| H["Increment cache_hits_total<br/>X-Cache: HIT -> HTTP 200"]
-  G -->|redis.Nil| M2["Increment cache_misses_total"]
-  G -->|Redis error| M3["Record span error + WARN log<br/>Degrade to MISS"]
-  M1 --> F["HTTP GET http://flight:8081/api/flights<br/>(10s timeout, traceparent injected)"]
-  M2 --> F
-  M3 --> F
-  F -->|"HTTP != 200 or<br/>decode error"| B["HTTP 502 Bad Gateway<br/>(NEVER cached)"]
-  F -->|HTTP 200 valid JSON| S["Best-effort Redis SET key EX 300<br/>(1s timeout, OTel span: cache.set)"]
-  S --> O["X-Cache: MISS -> HTTP 200"]
-```
+<FlowStepper
+  title="Search Cache-Aside Request Path & Fail-Open Degradation"
+  subtitle="Step through Cache HIT, Cache MISS, negative-caching protection (never cache 502), and graceful fallback when Redis is down."
+  viewBox="0 0 900 340"
+  nodes={[
+    {id: "req", label: "GET /api/search", sublabel: "search:BOM:SIN:2026-11-26", x: 20, y: 136, width: 174, height: 58, tone: "edge"},
+    {id: "redis", label: "Redis GET", sublabel: "1s timeout · span cache.get", x: 256, y: 66, width: 186, height: 58, tone: "control"},
+    {id: "hit", label: "X-Cache: HIT (200)", sublabel: "cache_hits_total++", x: 526, y: 36, width: 174, height: 54, tone: "data"},
+    {id: "flight", label: "GET flight:8081", sublabel: "10s timeout · traceparent", x: 256, y: 212, width: 186, height: 58, tone: "workload"},
+    {id: "set", label: "Redis SET EX 300", sublabel: "X-Cache: MISS (200)", x: 526, y: 176, width: 174, height: 54, tone: "data"},
+    {id: "err", label: "HTTP 502 (Uncached)", sublabel: "Skip SET if flight fails", x: 526, y: 256, width: 174, height: 54, tone: "danger"},
+    {id: "degrade", label: "Fail-Open Fallback", sublabel: "Redis down -> bypass 5s", x: 726, y: 136, width: 154, height: 58, tone: "warn"}
+  ]}
+  edges={[
+    {id: "e1", from: "req", to: "redis", label: "Check key"},
+    {id: "e2", from: "redis", to: "hit", label: "Found"},
+    {id: "e3", from: "redis", to: "flight", label: "redis.Nil (MISS)"},
+    {id: "e4", from: "flight", to: "set", label: "HTTP 200 JSON"},
+    {id: "e5", from: "flight", to: "err", label: "Non-200 / timeout", dashed: true},
+    {id: "e6", from: "redis", to: "degrade", label: "Redis error", dashed: true},
+    {id: "e7", from: "degrade", to: "flight", label: "Serve direct", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Fast Path · Cache HIT",
+      title: "Redis returns cached JSON with X-Cache: HIT",
+      description: "search checks Redis with a 1s timeout. On a hit, it increments cache_hits_total, returns HTTP 200 immediately, and never touches flight or flight-db.",
+      activeNodes: ["req", "redis", "hit"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Cold Path · Cache MISS",
+      title: "On redis.Nil, search queries flight upstream",
+      description: "When the key is absent, search increments cache_misses_total and calls http://flight:8081/api/flights with W3C traceparent injected.",
+      activeNodes: ["req", "redis", "flight"],
+      activeEdges: ["e1", "e3"]
+    },
+    {
+      badge: "Populate · TTL 300s",
+      title: "Valid HTTP 200 JSON populates Redis for 5 minutes",
+      description: "search runs a best-effort Redis SET EX 300 (span cache.set) and returns HTTP 200 with X-Cache: MISS so the next passenger hits Redis.",
+      activeNodes: ["flight", "set"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Safety · No Negative Cache",
+      title: "Upstream 5xx errors return 502 and NEVER populate Redis",
+      description: "If flight fails or returns invalid JSON, search skips Redis SET so the route recovers immediately when flight heals instead of serving poisoned errors for 5m.",
+      activeNodes: ["flight", "err"],
+      activeEdges: ["e5"]
+    },
+    {
+      badge: "Resilience · Fail Open",
+      title: "If redis-0 goes down, search degrades gracefully",
+      description: "Redis errors log a WARN, trigger a 5s reconnect cooldown, and fall back to flight directly—keeping /healthz/ready at 200 so search stays in Service endpoints.",
+      activeNodes: ["redis", "degrade", "flight"],
+      activeEdges: ["e6", "e7"]
+    }
+  ]}
+/>
 
 ### Branch-by-branch mechanics and risks
 

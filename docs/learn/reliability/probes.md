@@ -33,19 +33,66 @@ No control-plane controller executes probes. When the kubelet starts a container
 - `tcpSocket` — attempts a TCP 3-way handshake; an accepted connection succeeds.
 - `grpc` — calls the standard gRPC Health Checking Protocol (`grpc.health.v1.Health/Check`).
 
-```mermaid
-stateDiagram-v2
-  [*] --> Starting: "Container started"
-  Starting --> Probing: "startupProbe succeeds (enables live + ready)"
-  Starting --> Restarting: "startupProbe hits failureThreshold"
-  state Probing {
-    [*] --> NotReady: "Initial state before first ready pass"
-    NotReady --> Ready: "readinessProbe hits successThreshold"
-    Ready --> NotReady: "readinessProbe hits failureThreshold (EndpointSlice updated)"
-  }
-  Probing --> Restarting: "livenessProbe hits failureThreshold"
-  Restarting --> Starting: "kubelet kills container (restartPolicy applies)"
-```
+<FlowStepper
+  title="Kubernetes Container Probe State Machine"
+  subtitle="Follow how startupProbe gates liveness and readiness—and why failing readiness never restarts a healthy process."
+  viewBox="0 0 900 320"
+  zones={[
+    {id: "boot", label: "Startup Phase", x: 18, y: 20, width: 224, height: 280, tone: "control"},
+    {id: "live", label: "Active Probing Loop", x: 268, y: 20, width: 390, height: 280, tone: "worker"},
+    {id: "fail", label: "Container Restart", x: 684, y: 20, width: 198, height: 280, tone: "edge"}
+  ]}
+  nodes={[
+    {id: "start", label: "Container Starting", sublabel: "startupProbe active", x: 38, y: 132, width: 184, height: 58, tone: "control"},
+    {id: "notready", label: "NotReady (0/1)", sublabel: "Excluded from EndpointSlice", x: 300, y: 66, width: 326, height: 56, tone: "warn"},
+    {id: "ready", label: "Ready (1/1)", sublabel: "Receives Service traffic", x: 300, y: 202, width: 326, height: 56, tone: "data"},
+    {id: "restart", label: "kubelet Restarts", sublabel: "SIGKILL + RESTARTS++", x: 702, y: 132, width: 162, height: 58, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "start", to: "notready", label: "startupProbe OK"},
+    {id: "e2", from: "notready", to: "ready", label: "readinessProbe OK"},
+    {id: "e3", from: "ready", to: "notready", label: "readiness fails", dashed: true},
+    {id: "e4", from: "ready", to: "restart", label: "liveness fails"},
+    {id: "e5", from: "start", to: "restart", label: "startup exhausted", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Startup Gate",
+      title: "startupProbe runs first and suppresses liveness + readiness",
+      description: "On boot, kubelet runs only /healthz/startup. Slow cold starts won't be killed prematurely unless initialDelay + (period × failureThreshold) expires.",
+      activeNodes: ["start"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Handover",
+      title: "startupProbe passes once → enters NotReady probing state",
+      description: "As soon as startupProbe succeeds once, it disables itself and hands off to periodic readinessProbe and livenessProbe loops.",
+      activeNodes: ["start", "notready"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 3 · Traffic Gate",
+      title: "readinessProbe passes → Pod enters EndpointSlice (1/1 Ready)",
+      description: "Once /healthz/ready returns 200 (booking-db reachable), the Pod becomes Ready=True and kube-proxy/Envoy start routing traffic.",
+      activeNodes: ["notready", "ready"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 4 · Soft Drain",
+      title: "readinessProbe fails → Pod returns to NotReady (0 restarts)",
+      description: "If booking-db drops briefly, /healthz/ready returns 503. kubelet removes traffic without restarting the healthy Go process.",
+      activeNodes: ["ready", "notready"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 5 · Hard Recovery",
+      title: "livenessProbe (or startupProbe) failure triggers container restart",
+      description: "Only if /healthz/live fails failureThreshold consecutive times does kubelet terminate and restart the container (incrementing RESTARTS).",
+      activeNodes: ["ready", "restart"],
+      activeEdges: ["e4", "e5"]
+    }
+  ]}
+/>
 
 ### Action matrix
 

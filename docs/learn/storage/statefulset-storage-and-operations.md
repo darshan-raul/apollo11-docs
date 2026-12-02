@@ -49,23 +49,67 @@ Apollo uses the default StatefulSet policies: `podManagementPolicy: OrderedReady
 
 Engineers frequently conflate what happens when a **StatefulSet** changes with what happens when a **PVC** is deleted. They are governed by two separate controllers at two different layers:
 
-```mermaid
-flowchart LR
-    Op["Operator Action<br/>(Scale down or Delete StatefulSet)"]
-    Ret{"StatefulSet:<br/>persistentVolumeClaimRetentionPolicy<br/>(whenScaled / whenDeleted)"}
-    KeepPVC["PVC Retained (Bound)<br/>Data untouched on disk"]
-    DelPVC["PVC Deleted<br/>(waits for pvc-protection finalizer)"]
-    Rec{"PV:<br/>persistentVolumeReclaimPolicy"}
-    DelPV["Delete:<br/>Provisioner wipes backing disk/dir<br/>and deletes PV"]
-    RetPV["Retain:<br/>PV enters Released state;<br/>backing disk/dir kept for admin"]
-
-    Op --> Ret
-    Ret -->|"Retain (Kubernetes default)"| KeepPVC
-    Ret -->|"Delete"| DelPVC
-    DelPVC --> Rec
-    Rec -->|"Delete (kind standard default)"| DelPV
-    Rec -->|"Retain"| RetPV
-```
+<FlowStepper
+  title="Claim Retention vs. PV Reclamation Across Two Layers"
+  subtitle="Deleting a StatefulSet or scaling down is governed separately from what happens when a PVC itself is deleted."
+  viewBox="0 0 900 330"
+  zones={[
+    {id: "sts", label: "Layer 1 · StatefulSet Controller", x: 18, y: 18, width: 424, height: 294, tone: "control"},
+    {id: "pv", label: "Layer 2 · PersistentVolume Controller", x: 468, y: 18, width: 414, height: 294, tone: "data"}
+  ]}
+  nodes={[
+    {id: "op", label: "Scale down / Delete STS", sublabel: "or delete booking-db-0", x: 38, y: 132, width: 174, height: 56, tone: "workload"},
+    {id: "keep", label: "PVC Retained (Bound)", sublabel: "Default: Retain · data safe", x: 244, y: 66, width: 176, height: 56, tone: "data"},
+    {id: "delpvc", label: "PVC Deleted", sublabel: "whenScaled/Deleted: Delete", x: 244, y: 204, width: 176, height: 56, tone: "warn"},
+    {id: "delpv", label: "PV & Disk Deleted", sublabel: "Reclaim: Delete (kind default)", x: 676, y: 66, width: 186, height: 56, tone: "danger"},
+    {id: "retpv", label: "PV Released (Kept)", sublabel: "Reclaim: Retain (admin recovery)", x: 676, y: 204, width: 186, height: 56, tone: "data"},
+    {id: "rec", label: "PV Reclaim Policy", sublabel: "Delete vs. Retain", x: 484, y: 132, width: 156, height: 56, tone: "control"}
+  ]}
+  edges={[
+    {id: "e1", from: "op", to: "keep", label: "Retain (Apollo)"},
+    {id: "e2", from: "op", to: "delpvc", label: "Policy=Delete", dashed: true},
+    {id: "e3", from: "delpvc", to: "rec", label: "Pod unmounted"},
+    {id: "e4", from: "rec", to: "delpv", label: "Delete"},
+    {id: "e5", from: "rec", to: "retpv", label: "Retain", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Default · Safe",
+      title: "Apollo retains PVCs across Pod deletion and scale-down",
+      description: "StatefulSet persistentVolumeClaimRetentionPolicy defaults to Retain for both whenScaled and whenDeleted. Deleting booking-db-0 leaves pg-data-booking-db-0 Bound and untouched.",
+      activeNodes: ["op", "keep"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Opt-In · Layer 1",
+      title: "Setting retention policy to Delete triggers PVC deletion",
+      description: "Only if you explicitly configure whenScaled/whenDeleted: Delete (or manually run kubectl delete pvc) does the PVC enter Terminating after the Pod unmounts.",
+      activeNodes: ["op", "delpvc"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Layer 2 · Handoff",
+      title: "PV controller reads persistentVolumeReclaimPolicy",
+      description: "Once the pvc-protection finalizer clears and the PVC is gone, the PersistentVolume controller decides what to do with the underlying storage.",
+      activeNodes: ["delpvc", "rec"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Data Loss · kind Default",
+      title: "Reclaim Policy Delete wipes the directory/volume",
+      description: "kind's standard StorageClass sets Delete: the provisioner removes the worker host directory and deletes the PV object permanently.",
+      activeNodes: ["rec", "delpv"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Recoverable",
+      title: "Reclaim Policy Retain keeps bytes in Released state",
+      description: "With Retain, the disk directory remains intact and the PV enters Released until an operator inspects data and manually clears spec.claimRef.",
+      activeNodes: ["rec", "retpv"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 1. **StatefulSet `spec.persistentVolumeClaimRetentionPolicy`** (controls whether the StatefulSet controller deletes PVCs):
    - `whenScaled`: `Retain` (default) or `Delete` — applies when `spec.replicas` is reduced.

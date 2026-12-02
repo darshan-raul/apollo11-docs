@@ -24,15 +24,67 @@ Manually running `kubectl scale deployment/search --replicas=6` fails in both di
 
 The HPA controller runs inside `kube-controller-manager` and executes a reconciliation loop every **15 seconds** by default (`--horizontal-pod-autoscaler-sync-period`).
 
-```mermaid
-flowchart LR
-  C["kubelet / cAdvisor<br/>(per-container CPU usage)"] -->|"scrapes /metrics/resource"| MS["metrics-server<br/>(kube-system)"]
-  MS -->|"serves metrics.k8s.io/v1beta1"| API["kube-apiserver<br/>(aggregated API)"]
-  API -->|"polls every 15s"| HPA["HPA Controller<br/>(kube-controller-manager)"]
-  HPA -->|"patches spec.replicas"| D["Deployment/search<br/>(apollo-airlines-apps)"]
-  D --> RS["ReplicaSet"]
-  RS --> P["Pods scheduled onto nodes<br/>(requires allocatable CPU + spread)"]
-```
+<FlowStepper
+  title="HPA Autoscaling Control Loop (15-Second Tick)"
+  subtitle="Trace how cAdvisor CPU samples move through metrics-server and the HPA controller to scale search replicas."
+  viewBox="0 0 900 320"
+  zones={[
+    {id: "met", label: "Metrics Pipeline (Every 15s)", x: 16, y: 20, width: 420, height: 280, tone: "edge"},
+    {id: "ctl", label: "Control & Workload Reconciliation", x: 462, y: 20, width: 420, height: 280, tone: "control"}
+  ]}
+  nodes={[
+    {id: "cad", label: "kubelet / cAdvisor", sublabel: "Per-container CPU", x: 34, y: 66, width: 176, height: 56, tone: "workload"},
+    {id: "ms", label: "metrics-server", sublabel: "kube-system (:443)", x: 34, y: 204, width: 176, height: 56, tone: "edge"},
+    {id: "api", label: "kube-apiserver", sublabel: "metrics.k8s.io/v1beta1", x: 248, y: 135, width: 170, height: 58, tone: "control"},
+    {id: "hpa", label: "HPA Controller", sublabel: "ceil(cur * metric/70%)", x: 484, y: 66, width: 184, height: 56, tone: "control"},
+    {id: "dep", label: "Deployment/search", sublabel: "PATCH /scale replicas", x: 484, y: 204, width: 184, height: 56, tone: "workload"},
+    {id: "pods", label: "ReplicaSet + Pods", sublabel: "Ready + Spread across nodes", x: 702, y: 135, width: 162, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "cad", to: "ms", label: "Scrape 15s"},
+    {id: "e2", from: "ms", to: "api", label: "Aggregated API"},
+    {id: "e3", from: "api", to: "hpa", label: "Poll every 15s"},
+    {id: "e4", from: "hpa", to: "dep", label: "Scale / stabilize"},
+    {id: "e5", from: "dep", to: "pods", label: "Create / remove"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Collect",
+      title: "metrics-server scrapes cAdvisor CPU every 15 seconds",
+      description: "Each worker kubelet exposes cAdvisor container CPU usage; metrics-server aggregates those samples in memory.",
+      activeNodes: ["cad", "ms"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Aggregate",
+      title: "metrics.k8s.io/v1beta1 APIService exposes live metrics",
+      description: "metrics-server registers an aggregated APIService on kube-apiserver (never stored in etcd) that serves kubectl top and HPA queries.",
+      activeNodes: ["ms", "api"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Compute Ratio",
+      title: "HPA compares actual CPU against Pod requests.cpu (70%)",
+      description: "HPA polls metrics.k8s.io, checks the ±10% tolerance deadband, computes ceil(current * ratio), and clamps within [minReplicas, maxReplicas].",
+      activeNodes: ["api", "hpa"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Patch & Stabilize",
+      title: "HPA patches Deployment/search (guarded by scaleDown window)",
+      description: "Scale-up reacts quickly via selectPolicy: Max, while scale-down evaluates the trailing 300s stabilizationWindowSeconds to prevent thrashing.",
+      activeNodes: ["hpa", "dep"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 5 · Capacity Live",
+      title: "New search Pods schedule across workers and pass /readyz",
+      description: "ReplicaSet creates Pods honoring allocatable CPU and topologySpreadConstraints; Envoy sends traffic once readiness succeeds.",
+      activeNodes: ["dep", "pods"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 Notice the separation between **control path** and **data path**:
 1. **Control path (metrics & replica reconciliation):**

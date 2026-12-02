@@ -35,15 +35,61 @@ A `NetworkPolicy` (`networking.k8s.io/v1`) separates **control-plane configurati
 - **Control path:** `kube-apiserver` validates the `NetworkPolicy` schema and persists it in etcd regardless of which CNI plugin is installed.
 - **Data path:** **Enforcement happens entirely inside the CNI daemon running on each node.** If the CNI ignores `NetworkPolicy` objects, packets cross virtual ethernet (`veth`) pairs unhindered.
 
-```mermaid
-flowchart LR
-    API["kube-apiserver<br/>(persists NetworkPolicy in etcd)"] --> Watch["Calico Felix / CNI Agent<br/>(watches Pods, Namespaces, NetworkPolicies)"]
-    Watch --> Rules["Node Data Plane<br/>(iptables / nftables / eBPF programs)"]
-    PodA["frontend Pod<br/>(apollo-airlines-ui)"] -->|"TCP :5432"| Rules
-    Rules -->|"No matching allow rule<br/>(DROP)"| Drop["Packet Dropped"]
-    PodB["booking Pod<br/>(apollo-airlines-apps)"] -->|"TCP :5432"| Rules
-    Rules -->|"Matches allow-booking-to-db<br/>(ACCEPT)"| DB["booking-db:5432"]
-```
+<DefenseMatrix
+  title="Planned Stage 8 Calico NetworkPolicy Enforcement Matrix"
+  subtitle="Once Stage 8 replaces kindnet with Calico, default-deny policies isolate East-West Pod traffic—but still leave control-plane and legitimate app paths in scope."
+  source={{
+    label: "Pod-to-Pod / Egress Traffic Flow",
+    detail: "Evaluated on node cali* veth interfaces by Calico Felix (iptables/eBPF)"
+  }}
+  rows={[
+    {
+      id: "ui-to-db",
+      attempt: "frontend Pod -> booking-db:5432",
+      attemptDetail: "Lateral DB access from compromised UI Pod",
+      control: "Calico Default-Deny Ingress",
+      mechanism: "DROP (no allow rule)",
+      status: "blocked",
+      explanation: "Only Pods matching app=booking in apollo-airlines-apps are permitted on port 5432. Calico drops packets from frontend at the veth interface."
+    },
+    {
+      id: "egress-c2",
+      attempt: "Compromised Pod -> external internet C2 IP",
+      attemptDetail: "Outbound reverse shell or exfiltration",
+      control: "Default-Deny Egress Policy",
+      mechanism: "DROP egress (unless allowed)",
+      status: "blocked",
+      explanation: "Once a Pod is selected by an Egress policy, outbound connections not matching explicit allow rules (such as CoreDNS :53 or approved peers) are dropped."
+    },
+    {
+      id: "egress-dns",
+      attempt: "booking -> flight:8081 (when DNS egress omitted)",
+      attemptDetail: "Policy allows :8081 but forgets UDP/TCP :53",
+      control: "Default-Deny blocks CoreDNS",
+      mechanism: "Allow kube-system :53 required",
+      status: "blocked",
+      explanation: "A classic outage trap: default-deny egress blocks DNS resolution to kube-dns unless UDP/TCP port 53 to kube-system is explicitly permitted."
+    },
+    {
+      id: "kindnet-gap",
+      attempt: "Any lateral traffic under Stages 1–7 kindnet",
+      attemptDetail: "NetworkPolicy applied without policy-capable CNI",
+      control: "NOT enforced by kindnet",
+      mechanism: "Requires Calico / Cilium (Stage 8)",
+      status: "exposed",
+      explanation: "kube-apiserver stores NetworkPolicy YAML in etcd regardless of CNI, but kindnet ignores it completely—packets cross unhindered until Stage 8."
+    },
+    {
+      id: "booking-sql",
+      attempt: "Exploited booking -> booking-db:5432 (or leaked kubeconfig)",
+      attemptDetail: "Uses an allowed network path or API credentials",
+      control: "NOT blocked by NetworkPolicy",
+      mechanism: "Needs app auth, RBAC & DB roles",
+      status: "exposed",
+      explanation: "NetworkPolicy operates at L3/L4 (IPs and ports). It cannot stop SQL injection over an allowed port or unauthorized kube-apiserver calls via a leaked kubeconfig."
+    }
+  ]}
+/>
 
 - **On `kindnet` (Stages 1–7):** No controller watches `NetworkPolicy` objects. `kubectl apply -f netpol.yaml` succeeds and `kubectl get netpol` lists it, giving a false sense of security while zero packets are dropped.
 - **On Calico (Stage 8 target):** Kind is created with `networking.disableDefaultCNI: true`, and Calico's per-node agent (`calico-node` / Felix) watches Pods, Endpoints, Namespaces, and `NetworkPolicy` objects, compiling them into `iptables`/`nftables` or eBPF rules on every node's `cali*` veth interfaces.

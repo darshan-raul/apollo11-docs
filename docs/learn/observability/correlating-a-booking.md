@@ -22,17 +22,60 @@ Operators who jump straight into `kubectl logs` across 10 Pods or scroll blindly
 
 ## The four-step triage funnel and bidirectional Grafana links
 
-```mermaid
-flowchart TD
-  S1["1. Scope & Window (Prometheus)<br/>apollo:booking_error_ratio:5m spikes at 14:30 UTC<br/>or p95 > 500 ms"]
-  S2["2. Critical Path (Tempo)<br/>Search traces in [14:29, 14:32] for service=booking<br/>Find slow/failing span: HTTP PATCH flight/seats"]
-  S3["3. Process Detail (Loki)<br/>Pivot by trace_id (JSON field, +/-2m window)<br/>Read exact error in booking & flight logs"]
-  S4["4. Root Cause Confirmation (Prometheus + kubectl)<br/>Check up{job='flight'}, db_connections_active,<br/>Pod events, CPU throttling, or edge probe_success"]
-
-  S1 -- "Join key: UTC time window + service" --> S2
-  S2 -- "Join key: trace_id (32-hex)" --> S3
-  S3 -- "Join key: pod / namespace / dependency" --> S4
-```
+<FlowStepper
+  title="Four-Step Observability Triage Funnel (Metrics → Traces → Logs → State)"
+  subtitle="Use each telemetry signal to narrow the search space for the next using shared join keys—never grep blind."
+  viewBox="0 0 900 300"
+  nodes={[
+    {id: "s1", label: "1. Prometheus", sublabel: "p95 > 500ms / 5xx spike", x: 24, y: 112, width: 186, height: 64, tone: "warn"},
+    {id: "s2", label: "2. Grafana Tempo", sublabel: "Slow span: PATCH flight", x: 248, y: 112, width: 186, height: 64, tone: "control"},
+    {id: "s3", label: "3. Grafana Loki", sublabel: "JSON logs by trace_id", x: 472, y: 112, width: 186, height: 64, tone: "edge"},
+    {id: "s4", label: "4. Cluster State", sublabel: "up, db_conns, describe", x: 696, y: 112, width: 182, height: 64, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "s1", to: "s2", label: "UTC window + service"},
+    {id: "e2", from: "s2", to: "s3", label: "trace_id (32-hex)"},
+    {id: "e3", from: "s3", to: "s4", label: "pod / error"},
+    {id: "e4", from: "s3", to: "s2", label: "derivedFields", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Scope (Metrics)",
+      title: "Quantify blast radius and exact UTC window in Prometheus",
+      description: "Alertmanager or PromQL (apollo:booking_error_ratio:5m / p95 histogram) tells you when the regression started and which service/route is affected.",
+      activeNodes: ["s1"],
+      activeEdges: []
+    },
+    {
+      badge: "Step 2 · Critical Path (Traces)",
+      title: "Pivot by UTC window + service into Grafana Tempo",
+      description: "Filter Tempo traces in [start, end] for service=booking. Inspect the span waterfall to isolate which downstream hop (identity, flight, notification) stalled.",
+      activeNodes: ["s1", "s2"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 3 · Process Detail (Logs)",
+      title: "Click Logs for this span (tracesToLogsV2) using trace_id",
+      description: "Grafana queries Loki for {service=~\".+\"} | json | trace_id=\"...\" across ±2m, revealing the exact SQL error or upstream HTTP failure.",
+      activeNodes: ["s2", "s3"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 4 · Confirm (Metrics + kubectl)",
+      title: "Verify underlying cause on the failing Pod or dependency",
+      description: "Check up{job=\"flight\"}, db_connections_active, Blackbox probe_success, or kubectl describe pod before applying a targeted fix and re-measuring.",
+      activeNodes: ["s3", "s4"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Bidirectional Pivot",
+      title: "Loki logs also link straight back to Tempo via derivedFields",
+      description: "If you start from a failing log line in Loki, Grafana's regex extracts the 32-hex trace_id and opens the full Tempo waterfall in one click.",
+      activeNodes: ["s3", "s2"],
+      activeEdges: ["e4"]
+    }
+  ]}
+/>
 
 | Step | Question answered | Primary tool | Join key into next step |
 |---|---|---|---|

@@ -30,24 +30,57 @@ Baking those values into a `Dockerfile` `ENV` instruction forces separate image 
 
 When a Pod lands on a worker node, the `kubelet` resolves every `ConfigMap` and `Secret` reference against `kube-apiserver` **before** calling `containerd` to start the container:
 
-```mermaid
-flowchart LR
-  subgraph API["kube-apiserver / etcd"]
-    CM["ConfigMap: apollo-airlines-config<br/>(18 keys)"]
-    SEC["Secret: apollo-airlines-secrets<br/>(POSTGRES_PASSWORD, JWT_SECRET)"]
-  end
-
-  subgraph Node["Worker Node (kubelet)"]
-    KL["kubelet<br/>1. Fetch ConfigMap & Secret<br/>2. Expand $(VAR) top-to-bottom<br/>3. Fail with CreateContainerConfigError if missing"]
-    CM --> KL
-    SEC --> KL
-  end
-
-  subgraph Runtime["containerd -> booking process"]
-    ENV["POSIX environ at execve()<br/>POSTGRES_PASSWORD -> DATABASE_URL<br/>FLIGHT_SERVICE_URL, PORT, JWT_SECRET"]
-    KL --> ENV
-  end
-```
+<FlowStepper
+  title="Inside kubelet: Resolving ConfigMaps, Secrets & $(VAR) Order"
+  subtitle="Follow how runtime settings move from etcd into a container's frozen POSIX environ at execve()."
+  viewBox="0 0 900 310"
+  zones={[
+    {id: "api", label: "kube-apiserver / etcd", x: 18, y: 18, width: 250, height: 274, tone: "control"},
+    {id: "node", label: "Worker Node (kubelet)", x: 296, y: 18, width: 294, height: 274, tone: "worker"},
+    {id: "rt", label: "containerd -> booking Process", x: 618, y: 18, width: 264, height: 274, tone: "data"}
+  ]}
+  nodes={[
+    {id: "cm", label: "ConfigMap", sublabel: "apollo-airlines-config (18 keys)", x: 36, y: 66, width: 214, height: 56, tone: "edge"},
+    {id: "sec", label: "Secret", sublabel: "POSTGRES_PASSWORD, JWT_SECRET", x: 36, y: 182, width: 214, height: 56, tone: "warn"},
+    {id: "kl", label: "kubelet Env Resolver", sublabel: "Fetch refs + top-to-bottom $(VAR)", x: 322, y: 124, width: 242, height: 60, tone: "control"},
+    {id: "env", label: "POSIX environ", sublabel: "Frozen at execve() startup", x: 644, y: 124, width: 212, height: 60, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "cm", to: "kl", label: "configMapKeyRef"},
+    {id: "e2", from: "sec", to: "kl", label: "secretKeyRef"},
+    {id: "e3", from: "kl", to: "env", label: "Start container"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Fetch",
+      title: "kubelet fetches ConfigMap and Secret from API server",
+      description: "Before calling containerd, kubelet retrieves apollo-airlines-config and apollo-airlines-secrets. Any missing key blocks startup with CreateContainerConfigError.",
+      activeNodes: ["cm", "sec", "kl"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Step 2 · Expand $(VAR)",
+      title: "kubelet substitutes dependent vars top-to-bottom",
+      description: "POSTGRES_PASSWORD is resolved first so DATABASE_URL can expand $(POSTGRES_PASSWORD). Reversing their YAML order passes the literal string.",
+      activeNodes: ["sec", "kl"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · execve()",
+      title: "containerd launches booking with frozen POSIX environ",
+      description: "Resolved variables are copied into the process environment at execve(). Later ConfigMap/Secret edits never reach this running process.",
+      activeNodes: ["kl", "env"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Rotation",
+      title: "Updating env vars requires new Pods (rollout restart)",
+      description: "Run kubectl rollout restart deploy/booking so new Pods start and kubelet fetches the updated ConfigMap or Secret values.",
+      activeNodes: ["cm", "sec", "kl", "env"],
+      activeEdges: ["e1", "e2", "e3"]
+    }
+  ]}
+/>
 
 Three rules govern how `kubelet` builds a container's environment:
 

@@ -47,18 +47,67 @@ GitOps moves the reconciliation loop from a developer's laptop into an in-cluste
 | `argocd-server` | Serves the web UI, gRPC/HTTP API, and `argocd` CLI authentication endpoint | Delegates sync requests |
 | `argocd-redis` | Ephemeral in-memory cache of rendered manifests and live cluster state to avoid re-rendering on every check | **No** |
 
-```mermaid
-flowchart LR
-  Dev["Engineer PR merge"] --> Git[("Git repo<br/>Apollo11")]
-  CI["GitHub Actions"] -->|push images| Reg[("GHCR<br/>stage5/6/7")]
-  subgraph Cluster["kind cluster"]
-    Repo["argocd-repo-server<br/>git clone + helm template"] -->|rendered YAML| Ctrl["argocd-application-controller<br/>diff + sync + health"]
-    Ctrl <-->|"watch / ServerSideApply"| API["kube-apiserver"]
-    UI["argocd-server<br/>UI + argocd CLI"] --> Ctrl
-  end
-  Git -->|"poll ~3m or hard refresh"| Repo
-  Reg -->|"kubelet/containerd pull"| Cluster
-```
+<FlowStepper
+  title="Pull-Based GitOps Delivery with Argo CD & GHCR"
+  subtitle="Follow how code and chart changes converge from Git and GHCR into kind—without CI holding cluster kubeconfigs."
+  viewBox="0 0 900 340"
+  zones={[
+    {id: "src", label: "Source & Artifacts (Outside Cluster)", x: 16, y: 18, width: 256, height: 304, tone: "edge"},
+    {id: "argo", label: "Argo CD (argocd namespace)", x: 300, y: 18, width: 344, height: 304, tone: "control"},
+    {id: "app", label: "Cluster State", x: 672, y: 18, width: 210, height: 304, tone: "data"}
+  ]}
+  nodes={[
+    {id: "git", label: "Git Repo (Apollo11)", sublabel: "stages/stage5/helm", x: 38, y: 66, width: 212, height: 58, tone: "control"},
+    {id: "reg", label: "GHCR Registry", sublabel: "stage5/6/7 sha-<commit>", x: 38, y: 204, width: 212, height: 58, tone: "data"},
+    {id: "repo", label: "argocd-repo-server", sublabel: "git clone + helm template", x: 334, y: 66, width: 276, height: 56, tone: "workload"},
+    {id: "ctrl", label: "application-controller", sublabel: "3-way diff + sync + health", x: 334, y: 204, width: 276, height: 58, tone: "control"},
+    {id: "api", label: "kube-apiserver", sublabel: "ServerSideApply + Pods", x: 690, y: 136, width: 174, height: 60, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "git", to: "repo", label: "Poll ~3m / Refresh"},
+    {id: "e2", from: "repo", to: "ctrl", label: "Rendered YAML"},
+    {id: "e3", from: "ctrl", to: "api", label: "Diff & Apply"},
+    {id: "e4", from: "reg", to: "api", label: "kubelet image pull"},
+    {id: "e5", from: "api", to: "ctrl", label: "Watch drift", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Source & Build",
+      title: "PR merges to Git; GitHub Actions pushes scanned images to GHCR",
+      description: "CI builds and Trivy-scans images into GHCR without ever holding cluster credentials. Desired manifests live declaratively in Git.",
+      activeNodes: ["git", "reg"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Render",
+      title: "argocd-repo-server clones Git and runs helm template",
+      description: "Inside the cluster, repo-server pulls Apollo11's chart + values-dev.yaml and renders desired Kubernetes YAML in an isolated render pod.",
+      activeNodes: ["git", "repo"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Step 3 · Diff",
+      title: "application-controller diffs rendered Git state vs. live API state",
+      description: "Comparing desired manifests against kube-apiserver objects reveals Sync status (Synced vs. OutOfSync) and Health status.",
+      activeNodes: ["repo", "ctrl", "api"],
+      activeEdges: ["e2", "e3"]
+    },
+    {
+      badge: "Step 4 · Sync & Pull",
+      title: "Controller applies changes; kubelet pulls GHCR images",
+      description: "Argo CD reconciles diffs via ServerSideApply and worker nodes pull the matching stage5 images from GHCR.",
+      activeNodes: ["ctrl", "api", "reg"],
+      activeEdges: ["e3", "e4"]
+    },
+    {
+      badge: "Step 5 · Self-Heal",
+      title: "Manual kubectl edits trigger OutOfSync and auto-revert",
+      description: "If an operator scales or patches a Deployment imperatively, controller Watch detects drift against Git and reverts it back to Git truth.",
+      activeNodes: ["api", "ctrl"],
+      activeEdges: ["e5", "e3"]
+    }
+  ]}
+/>
 
 ### `Application` and shared `platform.yaml`
 

@@ -50,20 +50,65 @@ Because `maxUnavailable` rounds down to `0`, the Deployment controller **never**
 
 Suppose you push a bad image tag or a broken startup change to `booking`:
 
-```mermaid
-sequenceDiagram
-  participant DC as Deployment Controller
-  participant Old as Old ReplicaSet (2 Ready)
-  participant New as New ReplicaSet (bad image)
-  participant SVC as Service: booking
-
-  DC->>New: Scale new RS to 1 (surge)
-  Note over New: Pod enters ImagePullBackOff<br/>or CrashLoopBackOff or 0/1 Ready
-  Note over SVC: EndpointSlice still lists only<br/>the 2 old Ready Pods
-  DC->>DC: Cannot scale down Old RS<br/>(maxUnavailable = 0)
-  Note over Old: Continues serving 100% of<br/>passenger traffic with HTTP 200
-  Note over DC: After progressDeadlineSeconds (600s):<br/>Condition Progressing=False (ProgressDeadlineExceeded)
-```
+<FlowStepper
+  title="Why a Bad Release Stalls Instead of Causing an Outage"
+  subtitle="Follow how Deployment maxSurge / maxUnavailable and EndpointSlice readiness protect live booking traffic."
+  viewBox="0 0 900 320"
+  zones={[
+    {id: "ctrl", label: "Deployment Control Plane", x: 18, y: 18, width: 244, height: 280, tone: "control"},
+    {id: "rs", label: "ReplicaSets & Pods", x: 288, y: 18, width: 350, height: 280, tone: "worker"},
+    {id: "traffic", label: "Service Routing", x: 664, y: 18, width: 218, height: 280, tone: "data"}
+  ]}
+  nodes={[
+    {id: "dc", label: "Deployment Ctrl", sublabel: "maxUnavailable: 0", x: 42, y: 126, width: 196, height: 60, tone: "control"},
+    {id: "newrs", label: "New ReplicaSet", sublabel: "bad image -> 0/1 Ready", x: 320, y: 58, width: 286, height: 58, tone: "danger"},
+    {id: "oldrs", label: "Old ReplicaSet", sublabel: "2/2 Ready Pods (v1)", x: 320, y: 198, width: 286, height: 58, tone: "data"},
+    {id: "svc", label: "Service: booking", sublabel: "EndpointSlice = Old IPs", x: 688, y: 126, width: 170, height: 60, tone: "edge"}
+  ]}
+  edges={[
+    {id: "e1", from: "dc", to: "newrs", label: "Surge +1 Pod"},
+    {id: "e2", from: "newrs", to: "svc", label: "NotReady (excluded)", dashed: true},
+    {id: "e3", from: "oldrs", to: "svc", label: "100% healthy traffic"},
+    {id: "e4", from: "dc", to: "oldrs", label: "Holds at 2 Ready", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Surge",
+      title: "Deployment Controller surges 1 Pod in the new ReplicaSet",
+      description: "After spec.template changes to a bad image tag, the controller keeps both old Pods running and creates 1 Pod in the new ReplicaSet.",
+      activeNodes: ["dc", "newrs"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Failure",
+      title: "New Pod stalls in ImagePullBackOff or 0/1 Ready",
+      description: "Because the bad image cannot start or fails /readyz, its Pod never flips Ready=True.",
+      activeNodes: ["newrs"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Traffic Protected",
+      title: "EndpointSlice continues routing 100% to old Pods",
+      description: "Service booking ignores unready endpoints, so all passenger traffic continues hitting the 2 healthy old Pods with HTTP 200.",
+      activeNodes: ["oldrs", "svc"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Rollout Halts",
+      title: "Deployment refuses to scale down old ReplicaSet",
+      description: "With maxUnavailable=0 (or 25% of 2), the controller waits for the new Pod to become Ready before retiring old Pods.",
+      activeNodes: ["dc", "oldrs", "newrs"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 5 · Deadline & Undo",
+      title: "ProgressDeadlineExceeded triggers -> safe rollout undo",
+      description: "After progressDeadlineSeconds (600s), Progressing flips False. Run kubectl rollout undo deployment/booking to scale the bad ReplicaSet back to 0.",
+      activeNodes: ["dc", "oldrs", "svc"],
+      activeEdges: ["e3", "e4"]
+    }
+  ]}
+/>
 
 :::warning[The safety net is only as honest as `/readyz`]
 If `booking`'s `/readyz` blindly returned HTTP `200` without verifying connectivity to `booking-db`, a broken release with a misconfigured `DATABASE_URL` would immediately pass readiness. The Deployment controller would retire both healthy old Pods and roll the outage across 100% of traffic. Stage 4's [Probes](../reliability/probes) chapter deepens how readiness checks should be engineered.

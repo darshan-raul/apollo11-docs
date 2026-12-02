@@ -20,15 +20,67 @@ A bare Pod like `apollo-shell` disappears permanently if deleted because no obje
 
 Every Kubernetes controller runs an endless control loop against `kube-apiserver`:
 
-```mermaid
-flowchart LR
-  spec["Desired state (spec)<br/>stored in etcd"] --> cmp{"Diff:<br/>desired == observed?"}
-  obs["Observed state<br/>(live objects & Pod status)"] --> cmp
-  cmp -->|"gap exists"| act["Act via kube-apiserver<br/>(create/delete Pod, patch status)"]
-  cmp -->|"converged"| idle["Update status, requeue on next Watch/resync"]
-  act --> world["Scheduler + kubelet<br/>converge runtime state"]
-  world --> obs
-```
+<FlowStepper
+  title="The Kubernetes Reconciliation Control Loop"
+  subtitle="Controllers never push directly to nodes—they watch kube-apiserver, diff desired vs. observed state, and act back through the API."
+  viewBox="0 0 900 320"
+  zones={[
+    {id: "api", label: "API State & Store", x: 18, y: 18, width: 250, height: 280, tone: "control"},
+    {id: "ctrl", label: "Controller Loop (e.g. ReplicaSet)", x: 300, y: 18, width: 320, height: 280, tone: "worker"},
+    {id: "nodes", label: "Cluster Runtime", x: 650, y: 18, width: 232, height: 280, tone: "data"}
+  ]}
+  nodes={[
+    {id: "spec", label: "Desired spec", sublabel: "replicas: 2 in etcd", x: 42, y: 66, width: 202, height: 56, tone: "control"},
+    {id: "obs", label: "Observed status", sublabel: "1 Ready Pod in cluster", x: 42, y: 204, width: 202, height: 56, tone: "workload"},
+    {id: "cmp", label: "Diff: spec vs. status", sublabel: "Delta = +1 Pod needed", x: 344, y: 66, width: 232, height: 56, tone: "warn"},
+    {id: "act", label: "Act via kube-apiserver", sublabel: "POST new Pod (or patch)", x: 344, y: 204, width: 232, height: 56, tone: "control"},
+    {id: "world", label: "Scheduler + kubelet", sublabel: "Place & start Pod", x: 676, y: 135, width: 180, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "spec", to: "cmp", label: "Informer Watch"},
+    {id: "e2", from: "obs", to: "cmp", label: "Observed state"},
+    {id: "e3", from: "cmp", to: "act", label: "Drift detected"},
+    {id: "e4", from: "act", to: "world", label: "New Pod bound"},
+    {id: "e5", from: "world", to: "obs", label: "Status patched", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Watch",
+      title: "Controller reads desired spec and live observed state",
+      description: "Informers stream Watch events from kube-apiserver so the controller holds both desired spec (e.g., replicas: 2) and current observed Pods.",
+      activeNodes: ["spec", "obs", "cmp"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Step 2 · Diff",
+      title: "Level-triggered diff detects a gap (1 < 2)",
+      description: "Instead of relying on what event just fired, the controller compares total desired vs. actual state and finds one Pod missing.",
+      activeNodes: ["cmp"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 3 · Act",
+      title: "Controller creates one Pod via kube-apiserver",
+      description: "Controllers never SSH into worker nodes or call containerd. It writes one new Pod object back to kube-apiserver.",
+      activeNodes: ["cmp", "act"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Converge",
+      title: "Scheduler and kubelet bring up the replacement Pod",
+      description: "kube-scheduler assigns a node and kubelet starts the container, then patches Pod.status back to kube-apiserver.",
+      activeNodes: ["act", "world", "obs"],
+      activeEdges: ["e4", "e5"]
+    },
+    {
+      badge: "Step 5 · Steady State",
+      title: "Observed matches desired—loop keeps watching",
+      description: "Next pass computes zero delta and requeues for future Watch/resync events so any future Pod loss is corrected automatically.",
+      activeNodes: ["spec", "obs", "cmp"],
+      activeEdges: ["e1", "e2"]
+    }
+  ]}
+/>
 
 Three properties define this loop:
 

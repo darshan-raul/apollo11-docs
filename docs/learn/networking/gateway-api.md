@@ -35,22 +35,69 @@ Gateway API defines **API schemas**, not a built-in proxy. A controller and data
 
 ## Separating reconciliation, request flow, and status
 
-```mermaid
-flowchart TB
-  subgraph Reconcile["1. Control Plane Reconciliation"]
-    GC["GatewayClass: eg"] --> Ctl["Envoy Gateway Controller<br/>(envoy-gateway-system)"]
-    G["Gateway: apollo-gateway<br/>+ EnvoyProxy"] --> Ctl
-    R["8 HTTPRoutes + ReferenceGrant"] --> Ctl
-    Ctl -->|"xDS (LDS/RDS/CDS/EDS)"| Proxy["Envoy Proxy Deployment<br/>(envoy-gateway-system)"]
-  end
-  subgraph Request["2. Data Plane Request Path"]
-    Client["Client (SNI + Host)"] -->|"HTTP :80 / HTTPS :443<br/>(MetalLB 172.18.0.50)"| Proxy -->|"EndpointSlice Pod IP"| Pod["Backend Pod"]
-  end
-  subgraph Status["3. Status Feedback Loop"]
-    Ctl -->|"updates conditions"| GS["Gateway & Listener status<br/>(Accepted, Programmed, attachedRoutes)"]
-    Ctl -->|"updates conditions"| RS["HTTPRoute parent status<br/>(Accepted, ResolvedRefs)"]
-  end
-```
+<FlowStepper
+  title="Gateway API: Reconciliation, xDS Push & Request Flow"
+  subtitle="See how Envoy Gateway turns role-oriented CRDs into live TLS/HTTP routing—and reports status conditions back."
+  viewBox="0 0 900 350"
+  zones={[
+    {id: "cp", label: "1. Control Plane Reconciliation & Status", x: 16, y: 16, width: 868, height: 158, tone: "control"},
+    {id: "dp", label: "2. Data Plane Request Path (MetalLB 172.18.0.50)", x: 16, y: 190, width: 868, height: 142, tone: "edge"}
+  ]}
+  nodes={[
+    {id: "gw", label: "GatewayClass + Gateway", sublabel: "eg · apollo-gateway (:80/:443)", x: 34, y: 44, width: 204, height: 52, tone: "control"},
+    {id: "routes", label: "8 HTTPRoutes + RefGrant", sublabel: "Host rules + cross-ns grant", x: 34, y: 108, width: 204, height: 50, tone: "workload"},
+    {id: "ctl", label: "Envoy Gateway Ctrl", sublabel: "Watches CRDs + writes status", x: 344, y: 74, width: 206, height: 56, tone: "control"},
+    {id: "status", label: "API Status Conditions", sublabel: "Programmed · ResolvedRefs", x: 644, y: 74, width: 218, height: 56, tone: "data"},
+    {id: "client", label: "Browser / curl", sublabel: "HTTPS *.apollo.local", x: 38, y: 238, width: 180, height: 56, tone: "edge"},
+    {id: "proxy", label: "Envoy Proxy Pod", sublabel: "TLS termination + xDS routes", x: 344, y: 238, width: 206, height: 56, tone: "warn"},
+    {id: "pod", label: "Backend App Pod", sublabel: "Ready EndpointSlice IP", x: 644, y: 238, width: 218, height: 56, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "gw", to: "ctl", label: "Gateway specs"},
+    {id: "e2", from: "routes", to: "ctl", label: "Routes + Grants"},
+    {id: "e3", from: "ctl", to: "proxy", label: "xDS (LDS/RDS/EDS)"},
+    {id: "e4", from: "ctl", to: "status", label: "Accepted / Programmed", dashed: true},
+    {id: "e5", from: "client", to: "proxy", label: "MetalLB :443"},
+    {id: "e6", from: "proxy", to: "pod", label: "Pod IP direct"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Declare",
+      title: "Platform team owns Gateway; app routes declare HTTPRoutes",
+      description: "GatewayClass (eg) and Gateway (apollo-gateway) define ports and TLS Secrets, while 8 HTTPRoutes map *.apollo.local hostnames and ReferenceGrant authorizes cross-namespace backends.",
+      activeNodes: ["gw", "routes", "ctl"],
+      activeEdges: ["e1", "e2"]
+    },
+    {
+      badge: "Step 2 · xDS Push",
+      title: "Envoy Gateway streams config dynamically over xDS",
+      description: "The controller compiles CRDs + EndpointSlices into an xDS snapshot (LDS/RDS/CDS/EDS) and pushes listeners and routes to Envoy without Pod restarts.",
+      activeNodes: ["ctl", "proxy"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 3 · Status",
+      title: "Controller updates Gateway & HTTPRoute status conditions",
+      description: "Gateway reports Accepted=True and Programmed=True with its MetalLB IP; each HTTPRoute confirms Accepted and ResolvedRefs.",
+      activeNodes: ["ctl", "status"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 4 · Edge TLS",
+      title: "Client connects to MetalLB IP 172.18.0.50:443",
+      description: "Traffic hits Envoy Proxy directly. Envoy inspects SNI and Host headers, terminates TLS using the mounted Secret, and matches the HTTPRoute rule.",
+      activeNodes: ["client", "proxy"],
+      activeEdges: ["e5"]
+    },
+    {
+      badge: "Step 5 · Backend Delivery",
+      title: "Envoy forwards directly to a ready EndpointSlice Pod IP",
+      description: "Using EDS endpoints synced from Kubernetes EndpointSlices, Envoy routes the HTTP request straight to a healthy backend Pod.",
+      activeNodes: ["client", "proxy", "pod"],
+      activeEdges: ["e5", "e6"]
+    }
+  ]}
+/>
 
 1. **Reconciliation path:** The Envoy Gateway controller watches `GatewayClass`, `Gateway`, `EnvoyProxy`, `HTTPRoute`, `ReferenceGrant`, `Service`, `EndpointSlice`, and `Secret` objects via Kubernetes Informers, builds an internal xDS snapshot, and streams configuration to Envoy.
 2. **Request path:** Client packets arrive on MetalLB's `LoadBalancer` IP (`172.18.0.50:80` or `:443`), terminate TLS at the Envoy Pod, match an `HTTPRoute` rule, and route directly to a ready Pod IP from the target `Service`'s `EndpointSlice`.
