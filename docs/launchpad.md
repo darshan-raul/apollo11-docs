@@ -7,7 +7,7 @@ sidebar_label: "Launchpad (Docker Compose)"
 # Launchpad: Apollo on Docker Compose
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/launchpad`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/launchpad) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from `stages/launchpad` unless stated.
+- Repo folder: [`stages/launchpad`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/launchpad) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from `stages/launchpad` unless stated.
 - Builds on: nothing. This is the start. You need Docker with Compose, `curl` and `jq`.
 - Concepts behind this stage: [Process, image, container](./learn/containers/process-image-container) · [Images and configuration](./learn/containers/images-and-configuration) · [Networks and clients](./learn/containers/networks-and-clients) · [State and dependencies](./learn/containers/state-and-dependencies) · [Least privilege for containers](./learn/containers/least-privilege)
 :::
@@ -52,7 +52,7 @@ The ten workloads: six application services (`frontend`, `identity`, `flight`, `
 
 ## Application behavior carried through Stages 1–7
 
-The October API fixes change what successful and failed requests mean:
+Validation and error-handling contract carried through Stages 1–7:
 
 | Request | Current behavior |
 |---|---|
@@ -88,7 +88,7 @@ Browser :3000
           └── notification :8084 ─────► redis :6379
 ```
 
-Booking has the most dependencies, so follow it. First its image, [`code/booking/Dockerfile`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/launchpad/code/booking/Dockerfile):
+Booking has the most dependencies, so follow it. First its image, [`code/booking/Dockerfile`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/launchpad/code/booking/Dockerfile):
 
 ```dockerfile
 FROM golang:1.22-alpine AS builder      # stage 1: has the Go compiler
@@ -109,7 +109,7 @@ USER apollo                             # the process does not run as root
 CMD ["/app/booking-service"]
 ```
 
-Then how it runs, in [`docker-compose.yml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/launchpad/docker-compose.yml):
+Then how it runs, in [`docker-compose.yml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/launchpad/docker-compose.yml):
 
 ```yaml
 # docker-compose.yml → booking (trimmed)
@@ -137,7 +137,7 @@ booking:
   networks: [apollo-airlines]
 ```
 
-- **What it is:** a recipe for the image (Dockerfile) and a description of one running copy of it (the Compose service).
+- **What it is:** the build definition for the image (Dockerfile) and a description of one running copy of it (the Compose service).
 - **Image vs container:** the image is the built file system and start command. A container is one running copy of it. Rebuilding the image does not touch a running container; `docker compose up -d booking` recreates it from the new image.
 - **Why two build stages:** the compiler is needed to build, not to run. The final image holds only the binary and a small Alpine base.
 - **Why `go.mod` is copied first:** Docker caches each step. If only source code changes, `go mod download` is reused and the build is fast.
@@ -341,7 +341,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | A removed container stays removed | Recovery needs a person | [Stage 1](./stage-1): Deployments and ReplicaSets |
 | `unhealthy` changes nothing | Traffic still goes to a container that can't serve | [Stage 1](./stage-1) readiness, [Stage 4](./stage-4) probes |
 | Updates are stop old, start new | A short outage on every release | [Stage 1](./stage-1): rolling updates |
-| One published port per service; browser uses `localhost:808x` | No single front door, no hostnames, no TLS | [Stage 2](./stage-2): Ingress, Gateway API |
+| One published port per service; browser uses `localhost:808x` | No single front door, no hostnames, no TLS | [Stage 1](./stage-1) keeps `ClusterIP` + `port-forward`; [Stage 2](./stage-2) adds NodePort, Ingress, and Gateway API |
 | Volumes live on this host's disk | Data can't follow a workload to another machine | [Stage 3](./stage-3): PVCs and StatefulSets |
 | Secrets in a plain `.env` file | Anyone with the file has the password | [Stage 1](./stage-1) Secrets, Stage 8 (planned): Vault |
 | `/metrics` is collected by nobody | You find problems from logs, by hand | [Stage 6](./stage-6): observability |
@@ -361,7 +361,7 @@ The [troubleshooting page](./troubleshooting) has more.
 ## Clean up
 
 ```bash
-./scripts/verify.sh          # optional: the full automated check
+./scripts/verify.sh          # optional: runs all 74 automated checks
 docker compose down          # keeps the named volumes
 ```
 

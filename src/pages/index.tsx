@@ -17,7 +17,7 @@ const stages = [
   {number: '05', title: 'Payload Integration', description: 'Ship the next version of Apollo Airlines and understand what a rollback can recover.', href: '/docs/missions/payload-integration'},
   {number: '06', title: 'Mission Operations', description: 'A booking is slow. Follow the metrics, logs, and traces to discover where the time went.', href: '/docs/missions/mission-operations'},
   {number: '07', title: 'Orbital Maneuvering', description: 'More passengers arrive. Explore which work to cache, when to scale, and what to measure.', href: '/docs/missions/orbital-maneuvering'},
-  {number: 'NEXT', title: 'Beyond the Local Mission', description: 'Explore Command Module security, Lunar Orbit cloud operations, and the missions still ahead.', href: '/docs/status'}
+  {number: 'NEXT', title: 'Beyond the Local Mission', description: 'Explore the planned Command Module security rebuild, Lunar Orbit AWS/EKS capstone, and optional Stage 10–11 missions.', href: '/docs/status'}
 ];
 
 const features = [
@@ -44,7 +44,7 @@ const satellites = [
   {logo: 'argo.svg', radius: 150, duration: 26, start: 200, trail: 9, reverse: false},
   {logo: 'helm.svg', radius: 215, duration: 44, start: 325, trail: 6, reverse: true},
   {logo: 'opentelemetry.svg', radius: 280, duration: 70, start: 35, trail: 8, reverse: false},
-  {logo: 'linkerd.svg', radius: 280, duration: 70, start: 215, trail: 8, reverse: false}
+  {logo: 'prometheus.svg', radius: 280, duration: 70, start: 215, trail: 8, reverse: false}
 ];
 
 // Seeded so the server render and the client hydration agree on every star.
@@ -300,7 +300,7 @@ function ToolsSection() {
         <div className={styles.sectionHeader}>
           <p className={styles.sectionLabel}>02 / Toolkit</p>
           <h2 className={styles.sectionTitle}>The mission toolkit</h2>
-          <p className={styles.sectionSubtitle}>The cloud-native tools you meet along the way, from fundamentals to platform engineering.</p>
+          <p className={styles.sectionSubtitle}>The cloud-native tools Apollo11 teaches: runnable fundamentals through Stage 7, plus planned and optional Stage 8–11 platform tools.</p>
         </div>
         <div className={styles.toolsContainer}>
           <ToolMap />

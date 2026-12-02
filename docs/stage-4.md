@@ -7,7 +7,7 @@ sidebar_label: "Stage 4: Flight Control (Reliability)"
 # Stage 4: Flight Control
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage4`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage4) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage4`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: [Stage 3](./stage-3) (StatefulSets, PVCs, Envoy Gateway on MetalLB). Namespaces: `apollo-airlines-apps` and `apollo-airlines-ui`.
 - Concepts behind this stage: [Probes](./learn/reliability/probes) · [Termination and draining](./learn/reliability/termination-and-draining) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling) · [Priority and spreading](./learn/reliability/priority-and-spreading) · [Disruption budgets](./learn/reliability/disruption-budgets)
 :::
@@ -15,13 +15,13 @@ sidebar_label: "Stage 4: Flight Control (Reliability)"
 ## Where we left off
 
 - **Stage 3** gave the databases stable names and volumes that survive Pod restarts. Apollo now keeps its data.
-- But the cluster still knows very little about how each workload behaves. Four gaps remain:
+- But the cluster still knows very little about how each workload behaves, places, or shares namespace capacity. Four gaps remain:
   - **Probes are basic.** Liveness hits `/healthz`, which always answers 200. Readiness hits `/readyz`. For booking, `/readyz` checks its database **and** identity, flight and notification. If notification has a blip, every booking Pod is marked unready, even though bookings would still work.
-  - **No requests or limits.** No container says how much CPU or memory it needs. The scheduler places Pods as if they cost nothing, and every Pod is `BestEffort`: first in line to be evicted when a node runs short.
+  - **No requests, limits, or namespace governance.** No container says how much CPU or memory it needs, and nothing caps namespace usage (`LimitRange` / `ResourceQuota`). The scheduler places Pods as if they cost nothing, and every Pod is `BestEffort`: first in line to be evicted when a node runs short.
   - **Shutdown is abrupt.** The Go services call `r.Run()` and never handle SIGTERM. A Pod being replaced stops at once, and requests still in flight fail. Routing may also still send new requests to it for a moment.
-  - **Nothing protects planned maintenance.** A `kubectl drain` can evict both booking Pods at the same time. All replicas could also land on one node.
+  - **Nothing protects planned maintenance or workload placement.** A `kubectl drain` can evict both booking Pods at the same time, and nothing separates `search` scheduling preferences from regular apps.
 
-Stage 4 changes no features. It changes how every workload is described to Kubernetes, so the kubelet and scheduler stop guessing.
+Stage 4 changes no features. It changes how every workload is described to Kubernetes, so the kubelet, scheduler, and admission controller stop guessing.
 
 ## What changes in this stage
 
@@ -30,26 +30,40 @@ Stage 4 changes no features. It changes how every workload is described to Kuber
 | "Is it still starting?" | Nothing; liveness waits a fixed `initialDelaySeconds: 10` | **`startupProbe`** `/healthz/startup`, 6 × 5 s = 30 s budget | Liveness and readiness wait until start-up is done, however long it takes within the budget |
 | "Is the process stuck?" | Liveness `/healthz` | **`livenessProbe`** `/healthz/live`, 3 failures | Restarts only a container that has stopped answering |
 | "Can it serve traffic?" | Readiness `/readyz` (booking: DB + 3 services) | **`readinessProbe`** `/healthz/ready` (own DB or Redis only) | A neighbour's outage no longer removes healthy Pods from the Service |
-| Shutdown | SIGTERM kills the process | **`preStop: sleep 5`**, then the app drains (`srv.Shutdown`, 30 s); `terminationGracePeriodSeconds` 30 (apps) / 60 (data) | Routing has time to forget the Pod before it stops accepting requests |
+| Shutdown | SIGTERM kills the process | **`preStop: sleep 5`**, then the app drains (`srv.Shutdown` / `LoggingServer`, 30 s); `terminationGracePeriodSeconds` 30 (apps) / 60 (data) | Routing has time to forget the Pod before it stops accepting requests |
 | CPU and memory | Not set; `BestEffort` | **`requests == limits`** on all 10 workloads; `Guaranteed` | The scheduler places Pods on real numbers; Apollo Pods are last to be evicted |
+| Namespace governance | No defaults or caps | **`LimitRange` & `ResourceQuota`** (`apollo-airlines-limits`/`quota`, `apollo-ui-limits`/`quota`) | Admission rejects oversized Pods, defaults unrequested containers (like seed Jobs), and caps namespace totals |
 | Importance | All equal | **PriorityClasses**: booking and search critical, notification low | When room is short, the scheduler knows what to keep |
-| Placement | Wherever the scheduler likes | **`topologySpreadConstraints`** `maxSkew: 1` per node | Replicas prefer different nodes, so one node loss doesn't take a service down |
+| Placement | Wherever the scheduler likes | **`topologySpreadConstraints`** (`booking` `ScheduleAnyway`; `search` adds toleration, soft `nodeAffinity`, and `DoNotSchedule` with `nodeTaintsPolicy: Honor`) | Replicas spread across worker nodes without untolerated control-plane taints blocking scheduling |
 | Planned maintenance | Unprotected | **PodDisruptionBudgets** `booking-pdb`, `frontend-pdb` (`minAvailable: 1`) | A drain can never evict the last ready booking or frontend Pod |
 
 ## What's in the folder
 
 | Path | What it is | New or replaces |
 |---|---|---|
-| `k8s/apps/<service>/<service>-dep.yaml` | Six Deployments with three probes, `preStop`, grace period, resources, spread, priority | Replaces Stage 3's versions of the same files |
+| `k8s/apps/<service>/<service>-dep.yaml` | Six Deployments with three probes, `preStop`, grace period, resources, spread, priority (`search` also adds toleration + `nodeAffinity`) | Replaces Stage 3's versions of the same files |
 | `k8s/apps/<db>/<db>-sts.yaml` | Four StatefulSets, now with resources and a 60 s grace period | Replaces Stage 3's versions |
 | `k8s/config/priorityclass.yaml` | `apollo-airlines-app-critical` (1000000) and `apollo-airlines-app-low` (-100000) | New, cluster-scoped |
+| `k8s/config/limitrange.yaml`, `resourcequota.yaml` | Per-namespace container min/max/default bounds and total Pod/CPU/memory quotas | New, namespace-scoped |
 | `k8s/pdb/booking-pdb.yaml`, `frontend-pdb.yaml` | `minAvailable: 1` for booking and frontend | New |
 | `code/<service>/` | Same apps, plus `/healthz/{startup,live,ready}` and SIGTERM handling | Replaces Stage 3 code; old `/healthz` and `/readyz` still answer |
-| `k8s/gateway/`, `k8s/metallb/`, `k8s/jobs/`, `k8s/config/` (rest) | Envoy Gateway, MetalLB, seed Jobs, namespaces, ConfigMap, Secret, 13 ServiceAccounts | Carried over from Stage 3 |
-| `scripts/apply.sh` | 8 phases: build, config + PriorityClasses, workloads + PDBs, waits, Jobs, MetalLB, Gateway | Replaces Stage 3's script |
-| `scripts/verify.sh`, `teardown.sh` | Full check (including an eviction test), and clean removal (also deletes the PriorityClasses) | — |
+| `k8s/gateway/`, `k8s/metallb/`, `k8s/jobs/`, `k8s/config/` (rest) | Envoy Gateway, MetalLB, seed Jobs, namespaces, ConfigMap, Secret, 13 ServiceAccounts (55 YAML files total under `k8s/`) | Carried over from Stage 3 |
+| `scripts/apply.sh` | 8 phases: build, config + PriorityClasses + governance, workloads + PDBs, waits, Jobs, MetalLB, Gateway | Replaces Stage 3's script |
+| `scripts/verify.sh`, `fault-drill.sh`, `teardown.sh` | Full verification (probes, QoS, OOM/CPU-throttle, zero-drop rollout, eviction, placement); 5 blind drills; clean removal | — |
+| `../../learner-work/stage4/` | Author-Before-Bootstrap `booking` reliability & `booking-pdb` lab | Offline authoring practice before bootstrapping |
 
 ## Walkthrough
+
+### Practice before bootstrapping (`learner-work/stage4/`)
+
+Before bootstrapping all 55 manifests, practice upgrading `booking`'s Deployment with three probes, `Guaranteed` QoS, `preStop` drain, and `booking-pdb.yaml` in [`learner-work/stage4/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage4/README.md):
+
+```bash
+cp -r learner-work/stage4/starter learner-work/stage4/work
+# Update work/booking-dep.yaml and create work/booking-pdb.yaml
+bash learner-work/stage4/check.sh
+bash learner-work/stage4/check.sh --solution   # compare against the reference solution
+```
 
 ### Step 1: Apply
 
@@ -58,13 +72,13 @@ kubectl config current-context        # must be kind-apollo11
 bash stages/stage4/scripts/apply.sh   # add --skip-build to reuse loaded images
 ```
 
-- **What happens:** the script rebuilds the six images (the code changed), applies config and the two PriorityClasses, then workloads and PDBs, waits for the StatefulSets and Deployments, runs the seed Jobs, and finally sets up MetalLB and Envoy Gateway. It prints the Gateway IP at the end.
+- **What happens:** the script rebuilds the six images (the code changed), applies config, PriorityClasses, `LimitRange`, and `ResourceQuota`, then workloads and PDBs, waits for the StatefulSets and Deployments, runs the seed Jobs, and finally sets up MetalLB and Envoy Gateway. It prints the Gateway IP at the end.
 - **Object names are the same as Stage 3.** On a running Stage 3 the apply becomes a rolling update. For a clean start, run `bash stages/stage3/scripts/teardown.sh` first.
 - **Why PriorityClasses go first:** a Pod that names a PriorityClass that doesn't exist is rejected. Config always comes before the things that refer to it, as in Stage 1.
 
 ### Step 2: Read the three probes on booking
 
-Open [`k8s/apps/booking/booking-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage4/k8s/apps/booking/booking-dep.yaml):
+Open [`k8s/apps/booking/booking-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/k8s/apps/booking/booking-dep.yaml):
 
 ```yaml
 # booking-dep.yaml (container, trimmed)
@@ -83,7 +97,7 @@ readinessProbe:
   failureThreshold: 3          # 3 misses → removed from the Service, not restarted
 ```
 
-And the handler behind readiness, in [`code/booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage4/code/booking/main.go):
+And the handler behind readiness, in [`code/booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/code/booking/main.go):
 
 ```go
 r.GET("/healthz/ready", func(c *gin.Context) {
@@ -161,7 +175,7 @@ sleep 12; kill %1
 - **Why the 5 s sleep:** removing a Pod from the Service has to reach kube-proxy and Envoy on every node. That takes a moment. Without the sleep the app could stop listening while traffic is still being routed to it. The sleep gives routing a head start. It narrows the gap; it can't prove zero failures.
 - **Why the grace period:** if the app ignores SIGTERM, the kubelet waits the whole grace period and then kills it (exit code 137). Apps get 30 s, the same as their own drain timeout. Postgres and Redis get 60 s to checkpoint and flush to disk.
 - **Compared with Stage 3:** SIGTERM ended the process at once, and nothing delayed it. Each rolling update and each drain could drop a few requests.
-- **identity** is Python: uvicorn runs with `timeout_graceful_shutdown=30` and logs the same SIGTERM message.
+- **How `identity` (Python) handles `SIGTERM`:** `stages/stage4/code/identity/Dockerfile` runs `CMD ["python", "main.py"]`, and [`code/identity/main.py`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/code/identity/main.py#L470-L482) subclasses `uvicorn.Server` (`LoggingServer.handle_exit`) to emit the `"Received SIGTERM, shutting down gracefully"` JSON log and then call `super().handle_exit(sig, frame)` with `timeout_graceful_shutdown=30`. Replacing `signal.signal()` directly would swallow uvicorn's own signal handler and prevent a clean exit.
 
 ### Step 5: See requests, limits and QoS
 
@@ -193,7 +207,37 @@ kubectl describe node apollo11-worker | sed -n '/Allocated resources/,/Events/p'
 - **Why booking gets double:** it calls flight, identity and notification on every request, so it is the busiest service.
 - **The trade-off:** `Guaranteed` means a Pod can't borrow idle CPU above its limit. Stage 7 measures real usage before changing these numbers.
 
-### Step 6: See priority and spreading
+### Step 5b: Namespace governance with `LimitRange` and `ResourceQuota`
+
+[`limitrange.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/k8s/config/limitrange.yaml) and [`resourcequota.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/k8s/config/resourcequota.yaml) guard each namespace at `kube-apiserver` admission time:
+
+```yaml
+# limitrange.yaml (trimmed: apollo-airlines-apps)
+kind: LimitRange
+metadata: {name: apollo-airlines-limits, namespace: apollo-airlines-apps}
+spec:
+  limits:
+    - type: Container
+      min:            {cpu: 10m, memory: 16Mi}
+      max:            {cpu: "2", memory: 2Gi}
+      defaultRequest: {cpu: 50m, memory: 64Mi}
+      default:        {cpu: 100m, memory: 128Mi}
+---
+# resourcequota.yaml (trimmed: apollo-airlines-apps; apollo-ui-quota caps pods: "10", cpu: "1", memory: 1Gi)
+kind: ResourceQuota
+metadata: {name: apollo-airlines-quota, namespace: apollo-airlines-apps}
+spec:
+  hard: {pods: "30", requests.cpu: "4", limits.cpu: "4", requests.memory: 4Gi, limits.memory: 4Gi}
+```
+
+```bash
+kubectl explain limitrange.spec.limits
+kubectl describe limitrange,resourcequota -n apollo-airlines-apps
+```
+
+- **Negative boundary:** `LimitRange` and `ResourceQuota` operate strictly at `kube-apiserver` **admission time**—they inject defaults into Pods that omit `resources` (such as seed Jobs) and reject Pods that breach container or namespace totals. They do not throttle or kill already-running containers; runtime cgroup throttling and OOMKills are enforced on the node by `containerd` and the Linux kernel from each container's `resources.limits`.
+
+### Step 6: See priority, placement, and spreading
 
 ```yaml
 # booking-dep.yaml (Pod spec, trimmed)
@@ -205,17 +249,38 @@ topologySpreadConstraints:
     labelSelector: {matchLabels: {app: booking}}
 ```
 
+[`search-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/k8s/apps/search/search-dep.yaml) goes further and introduces Apollo's scheduling policy (`tolerations`, soft `nodeAffinity`, and hard `DoNotSchedule` spread with `nodeTaintsPolicy: Honor`)—which Stage 7 later inherits into its Helm chart for HPA scale-out:
+
+```yaml
+# search-dep.yaml (Pod spec, trimmed)
+tolerations:
+  - {key: workload, operator: Equal, value: search, effect: NoSchedule}
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        preference:
+          matchExpressions:
+            - {key: apollo11.io/search-pool, operator: In, values: [dedicated]}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    nodeTaintsPolicy: Honor             # exclude untolerated tainted nodes (control-plane) from skew math
+    labelSelector: {matchLabels: {app: search}}
+```
+
 ```bash
+kubectl explain pod.spec.topologySpreadConstraints
 kubectl get priorityclass
 kubectl get pods -n apollo-airlines-apps -l app=booking \
   -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority,CLASS:.spec.priorityClassName,NODE:.spec.nodeName
 ```
 
 - **Priority:** booking and search use `apollo-airlines-app-critical`; notification uses `apollo-airlines-app-low` (-100000). The others use the default (0). If a critical Pod can't fit anywhere, the scheduler may evict lower-priority Pods to make room. Losing a notification is better than losing booking.
-- **Spreading:** the two booking Pods normally sit on `apollo11-worker` and `apollo11-worker2`. If one node is lost, the other copy keeps serving.
-- **Why `ScheduleAnyway`:** with `DoNotSchedule`, a full node would leave the Pod `Pending`. Here a lopsided placement is better than a missing replica.
-- **Compared with Stage 3:** both booking Pods could end up on the same node, and nothing ranked one workload above another.
-- More in [Priority and spreading](./learn/reliability/priority-and-spreading).
+- **Spreading (`booking` vs `search`):** `booking` uses `ScheduleAnyway`, so if one worker is full the second replica can co-locate rather than staying `Pending`. `search` uses `DoNotSchedule` with `nodeTaintsPolicy: Honor`: without `Honor`, the untolerated control-plane node (`0` search Pods) would count as an empty topology domain and block a third replica (`maxSkew: 1`) from scheduling on the two workers.
+- **Compared with Stage 3:** both booking Pods could end up on the same node, and nothing ranked one workload above another or tolerated dedicated node taints.
+- More in [Scheduling and placement](./learn/reliability/scheduling) and [Priority and spreading](./learn/reliability/priority-and-spreading).
 
 ### Step 7: See what a PodDisruptionBudget allows
 
@@ -228,6 +293,7 @@ spec:
 ```
 
 ```bash
+kubectl explain poddisruptionbudget.spec
 NS=apollo-airlines-apps
 kubectl get pdb -A                      # booking-pdb and frontend-pdb, ALLOWED DISRUPTIONS 1
 evict() { kubectl create --raw "/api/v1/namespaces/$NS/pods/$1/eviction" -f - <<JSON
@@ -245,6 +311,22 @@ kubectl get pdb booking-pdb -n $NS      # ALLOWED DISRUPTIONS back to 1
 - **What you see:** the first eviction succeeds. The second is refused (HTTP 429) until the replacement is Ready. Traffic through the Gateway keeps flowing, because one booking Pod is always ready.
 - **What a PDB does not stop:** `kubectl delete pod`, scaling down, a node crash, an OOM kill. None of these use the Eviction API. A PDB is a rule for planned maintenance, not a promise of uptime.
 - **Why only booking and frontend:** they are the services passengers notice first. Stage 5 makes PDBs a per-environment choice.
+
+### Step 8: Blind troubleshooting (`fault-drill.sh`)
+
+Once Stage 4 is healthy, practice diagnosing live probe, config, taint, and OOM failures without spoilers using [`fault-drill.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/scripts/fault-drill.sh):
+
+```bash
+bash stages/stage4/scripts/fault-drill.sh --list
+bash stages/stage4/scripts/fault-drill.sh --inject --context kind-apollo11
+# Diagnose via Status -> Events -> Detail -> Logs -> Behavior (record in learner-work/EVIDENCE_TEMPLATE.md)
+# Fix manually and prove recovery, then validate:
+bash stages/stage4/scripts/fault-drill.sh --verify --context kind-apollo11
+# Or reset cleanly:
+bash stages/stage4/scripts/fault-drill.sh --restore --context kind-apollo11
+```
+
+Available drill IDs (`--inject-id <name>`): `bad-readiness-path`, `bad-liveness-path`, `missing-redis-url`, `taint-block`, and `oom-limit`.
 
 ## When something looks wrong
 
@@ -265,7 +347,7 @@ The [troubleshooting page](./troubleshooting) has more.
 
 | Limitation you can see now | Why it hurts | Fixed in |
 |---|---|---|
-| 53 YAML files applied by a script; tiers and probe settings copied into every file | One change means editing many files; no environments; no release history or rollback | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
+| 55 YAML files applied by a script; tiers and probe settings copied into every file | One change means editing many files; no environments; no release history or rollback | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
 | Probes say "up or down", nothing more | No latency, error rate or traces; you only find out when readiness fails | [Stage 6](./stage-6): metrics, logs, traces |
 | Requests and limits are educated guesses; replica counts are fixed | Too low throttles, too high wastes; traffic peaks get the same two Pods | [Stage 7](./stage-7): measurement, HPA, VPA |
 | Secret still base64 in Git; no RBAC, no security context | Anyone with repo access has the password | [Stage 8](./stage-8) (planned): Vault, RBAC, policy |
@@ -279,7 +361,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | Unit of deployment | Compose service | Bare Pod | Deployment | Deployment | Deployment (apps) + StatefulSet (data) | Same |
 | Recovery | `restart:` on one host | None | ReplicaSet replaces Pods | Same | + StatefulSet keeps name and volume | **+ liveness restarts hung containers; PDBs limit planned evictions** |
 | Service discovery | Docker DNS | Pod IP only | Service + cluster DNS | Same, across two namespaces | + headless Services for the databases | Same |
-| Entry point | `ports:` | `kubectl port-forward` | NodePort | Envoy Gateway on a MetalLB IP, hostnames, TLS | Same | Same |
+| Entry point | `ports:` | `kubectl port-forward` | `ClusterIP` + `port-forward` | Envoy Gateway on a MetalLB IP, hostnames, TLS | Same | Same |
 | Config / secrets | `environment:` | Inline in `pod.yaml` | ConfigMap / Secret | Same | Same | Same |
 | Data | Named volume | — | `emptyDir` (ephemeral) | `emptyDir` | PVC per database (local-path) | Same, **+ 60 s for a clean shutdown** |
 | Health checks | Compose `healthcheck:` | None | `/healthz` + `/readyz` | Same | Same | **Startup, liveness, readiness on separate paths** |
@@ -292,7 +374,7 @@ The teardown now also audits and removes owned Gateway API, Envoy Gateway and Me
 ## Clean up
 
 ```bash
-bash stages/stage4/scripts/verify.sh      # optional: the full automated check
+bash stages/stage4/scripts/verify.sh      # optional: checks probes, QoS, LimitRange/Quota, scheduling, eviction, OOM/CPU cgroups & zero-drop rollout (149+ checks)
 bash stages/stage4/scripts/teardown.sh
 kubectl get ns apollo-airlines-apps apollo-airlines-ui   # NotFound
 kubectl get priorityclass | grep apollo || echo "PriorityClasses removed"
@@ -304,9 +386,9 @@ kubectl get priorityclass | grep apollo || echo "PriorityClasses removed"
 
 - What the kubelet does when each of the three probes fails, and why only one of them restarts the container.
 - Why booking's readiness now checks only its own database, and what went wrong when it checked its neighbours too.
-- Why a Pod being replaced needs both a `preStop` delay and SIGTERM handling in the app.
-- How requests drive scheduling, how limits are enforced, and what makes a Pod `Guaranteed`.
-- What priority and topology spreading decide, and why the spread is only a preference here.
+- Why a Pod being replaced needs both a `preStop` delay and SIGTERM handling in the app (including `LoggingServer.handle_exit` in Python `identity`).
+- How requests drive scheduling, how limits are enforced by cgroups (`OOMKilled` vs CPU throttling), what makes a Pod `Guaranteed`, and how admission-time `LimitRange`/`ResourceQuota` differ from runtime limits.
+- How `PriorityClass`, `tolerations`, `nodeAffinity`, and `topologySpreadConstraints` (`nodeTaintsPolicy: Honor`) place `booking` and `search`.
 - Which disruptions a PDB blocks, and which it never sees.
 
-**Next:** [Stage 5: Payload Integration](./stage-5) replaces 53 hand-applied YAML files with a versioned Helm chart, environment overlays and GitOps.
+**Next:** [Stage 5: Payload Integration](./stage-5) replaces 55 hand-applied YAML files with a versioned Helm chart, environment overlays and GitOps.

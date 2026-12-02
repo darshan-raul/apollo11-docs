@@ -13,48 +13,69 @@ on a local Docker or Kubernetes environment.
 
 ## Tools
 
-| Tool | Needed for |
-|---|---|
-| Git, Docker (+ Compose v2), curl | Launchpad onward |
-| kind, kubectl, Helm, jq | Ignition onward |
-| k9s | [Flight deck](../flight-deck/k9s) after Stage 1, then any stage (optional) |
-| Headlamp desktop app | [Flight deck](../flight-deck/headlamp) after Stage 1, then any stage (optional; not installed by `prep.sh`) |
-| Argo CD CLI | Stages 5–7 GitOps demos |
-| k6 | Stage 7 |
-| Bash 4+, Python 3, OpenSSL | Stage 6–7 trace verification and the capstone; install separately if absent |
-| Node 20+ / npm | Running this docs site only |
+| Tool | Needed for | Managed by `mise.toml`? |
+|---|---|---|
+| Git, Docker (+ Compose v2), curl | Launchpad onward | Checked by `prep.sh` (install OS/Docker daemon yourself) |
+| `kubectl`, `kind`, `helm`, `jq`, `kustomize` | Ignition onward | Yes (`latest`) |
+| `k9s` | [Flight deck](../flight-deck/k9s) after Stage 1, then any stage (optional) | Yes (`latest`) |
+| Headlamp desktop app | [Flight deck](../flight-deck/headlamp) after Stage 1, then any stage (optional) | No (not installed by `prep.sh`) |
+| `argocd` | Stages 5–7 GitOps demos | Yes (`latest`) |
+| `k6` | Stage 7 load testing | Yes (`latest`) |
+| `trivy` | Stage 5/8 vulnerability scanning | Yes (`latest`) |
+| `task`, `k3d`, `minikube` | Task runner and alternative local clusters | Yes (`latest`) |
+| `go`, `promtool`, `shellcheck`, `yq` | Local CI (`test/ci.sh`) and Stage 6 rule fixtures | Yes (pinned: Go `1.27.3`, promtool `3.15.0`, shellcheck `0.11.0`, yq `4.54.1`) |
+| Bash 4+, Python 3 / PyYAML, OpenSSL | Stage 2–7 TLS scripts, Stage 6–7 trace checks, `test/ci.sh` | No (OS package manager) |
+| `awscli`, `terraform` | Optional AWS/EKS track (`stages/eks`) | On demand (`mise use -g awscli terraform`) |
+| Node 20+ / npm | Running this docs site only | No |
 
-- Keep ~20 GB free disk and ~8 GB free RAM for Stages 6–7.
 - Windows: use WSL2 consistently.
-- macOS includes Bash 3.2, which cannot run the trace verifier's `mapfile`.
-  Install Bash 4+ with your package manager and check `bash --version` before
-  Stage 6. `prep.sh` does not install Bash, Python or OpenSSL.
+- macOS includes Bash 3.2, which cannot run the trace verifier's `mapfile`. Install Bash 4+ with your package manager and check `bash --version` before Stage 6. `prep.sh` does not install Bash, Python, or OpenSSL.
+
+### Host sizing and cluster topology
+
+Resource requirements scale across the stages (see `Apollo11/README.md`):
+
+| Stage range | Cluster / topology | Min / Rec RAM | Min / Rec CPU | `kind-apollo11-dev` (1-node) notes |
+|---|---|---|---|---|
+| Launchpad – Stage 3 | Compose or `kind-apollo11` / `kind-apollo11-dev` | 2–3 GB / 4 GB | 2 / 4 cores | Full support (Stage 3 multi-worker PV pinning proof uses 3-node `kind-apollo11`) |
+| Stage 4 | 3-node `kind-apollo11` | 4 GB / 6 GB | 4 / 6 cores | **Partial**: `apply.sh` runs on 1 node, but worker-taint, `topologySpreadConstraints`, and drain labs need 3-node `kind-apollo11` |
+| Stage 5 | `kind-apollo11` or `kind-apollo11-dev` | 4 GB / 6 GB (`dev`) | 4 / 6 cores | `dev` runs on 1 node (`1.3` CPU / `1.7 GiB` RAM); optional Argo CD Substage 5B converges on 6 cores / 16 GB |
+| Stage 6 | `kind-apollo11` or `kind-apollo11-dev` | 8 GB / 16 GB | 4 / 6 cores (quiet host) | `dev` supported; pass `--without-observability` to cut from 18+ pods to the 10-pod baseline |
+| Stage 7 | 3-node `kind-apollo11` | 8 GB / 16 GB (`>= 4 GiB` free headroom) | 4 / 6 cores (quiet host) | **Partial**: `--env dev` runs on 1 node (`--with-vpa` adds `Off`-mode VPA), but `scaling-lab.sh` and `DoNotSchedule` spread need `>= 2` workers |
+
+- Keep ~20 GB free disk for container images, kind nodes, and build caches.
+- For Stages 6–7, use a quiet host and avoid concurrent `docker build` jobs during load measurements (host load above 30 caused startup timeouts on a 6-core / 16 GB test host).
 
 ## Prepare the verified workspace
 
 Install Git and Docker with Compose v2 first:
 [Docker Engine](https://docs.docker.com/engine/install/) on Linux, or
 [Docker Desktop](https://docs.docker.com/desktop/) on macOS/Windows with WSL2.
-Start the Docker daemon and require `docker ps` to succeed.
+Start the Docker daemon and verify `docker ps` succeeds.
 From the directory where you keep projects, run:
 
 ```bash
 git clone https://github.com/darshan-raul/Apollo11.git
 cd Apollo11
-git checkout f6211e679f8ed66a5a19033ac49a3bfc3a506eab
+git checkout 18c887e6c2dde6f86cccc521686c636d0e3c3f34
 git status --short       # expect empty
-git rev-parse HEAD       # expect f6211e679f8ed66a5a19033ac49a3bfc3a506eab
+git rev-parse HEAD       # expect 18c887e6c2dde6f86cccc521686c636d0e3c3f34
+```
+
+```text
+HEAD is now at 18c887e ...
+18c887e6c2dde6f86cccc521686c636d0e3c3f34
 ```
 
 - A detached-HEAD message is expected.
-- Different revision? Paths, namespaces and output will differ. Record the hash with your results.
+- Different revision? Paths, namespaces, and output will differ. Record the hash with your results.
 - Run every lab from the repo root.
 
 ## Install the tools with the bootstrap script
 
 Continue from the pinned repository root; it contains
-[`prep.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/prep.sh)
-and [`mise.toml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/mise.toml):
+[`prep.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/prep.sh)
+and [`mise.toml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/mise.toml):
 
 ```bash
 ./prep.sh
@@ -63,56 +84,64 @@ exec "$SHELL"        # reload your shell; continue in the Apollo11 root
 k9s version
 ```
 
-`prep.sh` installs mise, activates it in your shell profile and installs the tools
-from `mise.toml` into your global mise configuration. This includes kubectl,
-kind, Helm, Kustomize, jq, k9s, Argo CD, k6 and Trivy. Docker Engine or Docker
-Desktop, Compose v2 and a running daemon must be installed separately. Devbox
-is no longer the toolchain entry point. Tools currently use `latest`; record
-actual versions with results rather than assuming the course pin pins tools.
-AWS CLI and Terraform are optional, installed on demand for the cloud track.
+`prep.sh` installs `mise`, activates it in your shell profile, and installs the tools from `mise.toml` into your global `mise` configuration:
+- **12 CLI tools follow `"latest"`:** `kubectl`, `kind`, `helm`, `jq`, `kustomize`, `k9s`, `argocd`, `k6`, `trivy`, `task`, `k3d`, and `minikube`. Record actual versions with your results (`k9s version`, `kubectl version --client`).
+- **4 CI and validation tools are pinned in `mise.toml`:** `go = "1.27.3"`, `promtool = "3.15.0"`, `shellcheck = "0.11.0"`, and `yq = "4.54.1"`. *(Hosted GitHub Actions CI in `.github/workflows/main.yml` additionally pins `Helm v4.3.1`, `kubectl v1.37.1`, and `Trivy v0.75.0` per `docs/ci-images.md`.)*
+- **Not managed by `mise.toml`:** Docker Engine / Docker Desktop (must be installed separately), Python 3 / PyYAML, Bash 4+, and OpenSSL. AWS CLI and Terraform are optional and installed on demand (`mise use -g awscli terraform`).
 
-The script can be rerun to install missing tools. Prefer your own package
-manager? Install the tools in the table, then check them directly:
+Prefer your own package manager? Install the tools in the table above, then check them directly:
 
 ```bash
 git --version && docker --version && docker compose version && docker ps
 kind version && kubectl version --client && helm version && jq --version && k6 version
 ```
 
-Each should print a version; `docker ps` must succeed. Before Stage 2, read
-[Local Gateway and browser access](./local-access) for native Linux versus
-Docker Desktop routing and certificate trust.
-
-For Stages 6–7 use a quiet host and avoid concurrent image builds during load
-measurements. The recorded host had six cores and 16 GB RAM; host load above
-30 caused startup timeouts. These observations do not establish a universal
-minimum. `promtool` is installed separately for rule fixtures; local CI also
-needs Python/PyYAML, Go and shellcheck.
+Each should print a version and `docker ps` must succeed. Before Stage 2, read [Local Gateway and browser access](./local-access) for native Linux versus Docker Desktop routing and certificate trust.
 
 ## Know the stage boundary
 
-- Each stage is a snapshot, not a patch on the previous one. Confirm directory, cluster and namespace before each stage.
+- Each stage is a snapshot, not a patch on the previous one. Confirm directory, cluster, and namespace before each stage.
 
 | Part of journey | Primary application namespace | Extra namespaces |
 | --- | --- | --- |
 | Launchpad | Docker Compose; no namespace | None |
 | Ignition | `default` (no namespace flag) | `kube-system` |
 | Stage 1 (Liftoff) | `apollo-airlines` | `kube-system` |
-| Networking onward (Stages 2–5) | `apollo-airlines-apps` | `apollo-airlines-ui`; stage-specific system namespaces |
-| Observability (Stage 6) | `apollo-airlines-apps` | `apollo-observability`, `apollo-airlines-ui` |
-| Scaling (Stage 7) | `apollo-airlines-apps` | `apollo-observability`, `apollo-airlines-ui` |
+| Networking onward (Stages 2–5) | `apollo-airlines-apps` | `apollo-airlines-ui`; `metallb-system`, `envoy-gateway-system` (plus `argocd` in 5B) |
+| Observability (Stage 6) | `apollo-airlines-apps` | `apollo-observability`, `apollo-airlines-ui`, `metallb-system`, `envoy-gateway-system` |
+| Scaling (Stage 7) | `apollo-airlines-apps` | `apollo-observability`, `apollo-airlines-ui`, `metallb-system`, `envoy-gateway-system` |
 
 - The stage page wins if it names a more specific boundary.
-- Before starting another stage, run the current stage's `scripts/teardown.sh` and confirm its namespaces and PVCs are gone (the Stage 6 guide requires this). Do not stack stages unless a walkthrough says its stack carries over.
+- **Clean up between stages:** Before starting another stage, run the current stage's `scripts/teardown.sh` (pass `--purge` in Stages 5–7 to delete StatefulSet PVCs) and confirm its namespaces and PVCs are gone.
+- **Rebuild images when switching stages:** Stages 1–7 all reuse the local tag `apollo11/<service>:latest`. **Never pass `--skip-build` on your first run in a new stage** (`docs/ci-images.md`), or the cluster will keep running stale `VITE_*` URLs or omit Stage 6 OpenTelemetry / Stage 7 Redis cache features.
 
-## The learner-work directory
+## The `learner-work` Author-Before-Bootstrap labs
 
-- Author your own manifests here instead of only applying repo files.
-- `learner-work/` is git-ignored in Apollo11. Checked-in `stages/<stage>/k8s/` files are the reference solutions.
+`Apollo11` ships tracked Author-Before-Bootstrap labs under `learner-work/` so you write and validate core manifests before running each stage's `apply.sh` script. Per `.gitignore`, `learner-work/EVIDENCE_TEMPLATE.md` and `learner-work/stage{1,3,4,5,6,7}/{README.md,starter/,solution/,check.sh}` are committed in Git, while your working directories (`learner-work/stage*/work/` and scratch folders like `learner-work/ignition/`) are git-ignored. *(Stage 2 has no `learner-work/stage2/` directory.)*
+
+| Directory | What you author before running `apply.sh` |
+|---|---|
+| `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml` |
+| `learner-work/stage3/` | Convert `booking-db` from `Deployment` + `emptyDir` to `StatefulSet` + `volumeClaimTemplates` + headless `Service` |
+| `learner-work/stage4/` | Upgrade `booking-dep.yaml` (`/healthz/{startup,live,ready}`, Guaranteed QoS, `preStop`, `terminationGracePeriodSeconds: 30`) + author `booking-pdb.yaml` |
+| `learner-work/stage5/` | Helm `values.yaml`, `_helpers.tpl`, `booking.yaml`, `values.schema.json` + Kustomize `overlays/prod/` patch |
+| `learner-work/stage6/` | `ServiceMonitor`, `PrometheusRule`, and `promtool test rules` (`rules_test.yaml`) for `flight` |
+| `learner-work/stage7/` | `autoscaling/v2` `HorizontalPodAutoscaler` (`search-hpa.yaml`) |
+
+Typical Author-Before-Bootstrap workflow (example for Stage 1):
 
 ```bash
-mkdir -p learner-work/ignition learner-work/stage1
+mkdir -p learner-work/stage1/work
+cp -r learner-work/stage1/starter/* learner-work/stage1/work/
+# Inspect fields from the API schema before editing:
+kubectl explain deployment.spec.template.spec.containers.ports
+# Edit files in learner-work/stage1/work/, then run offline validation:
+bash learner-work/stage1/check.sh
+# Optional: compare against the reference solution:
+bash learner-work/stage1/check.sh --solution
 ```
+
+When recording a Break/Recover experiment or fault drill, copy `learner-work/EVIDENCE_TEMPLATE.md` into `learner-work/stageN/work/<lab>.md` to document the 5-Rung Evidence Ladder (`Status -> Events -> Detail -> Logs -> Behavior`).
 
 ## Run the first preflight
 
@@ -125,7 +154,7 @@ docker ps --format '{{.Ports}}' | grep -E '3000|8080|8081|8082|8083|8084' || tru
 
 - No clusters listed is fine. An old `apollo11` cluster: inspect it or delete it deliberately.
 - Last command prints nothing: Launchpad ports are free. Output means something holds them. Identify it before stopping it.
-- `apply` success = API accepted the objects. It says nothing about scheduling, endpoints, telemetry or bookings.
+- `apply` success = API accepted the objects. It says nothing about scheduling, endpoints, telemetry, or bookings.
 
 ## Order of stages
 
@@ -136,9 +165,9 @@ docker ps --format '{{.Ports}}' | grep -E '3000|8080|8081|8082|8083|8084' || tru
 
 Check in order:
 
-1. `git rev-parse HEAD` is the pinned hash.
+1. `git rev-parse HEAD` is `18c887e6c2dde6f86cccc521686c636d0e3c3f34`.
 2. `pwd` is the repo root.
-3. `kubectl config current-context` is `kind-apollo11`.
+3. `kubectl config current-context` is `kind-apollo11` (or `kind-apollo11-dev` for single-node labs).
 4. `kubectl get namespaces` shows the stage's namespace.
 5. The walkthrough's "When something looks wrong" table.
 
@@ -152,5 +181,5 @@ More: [Troubleshooting](../troubleshooting).
 
 ## Revision and verification boundary
 
-- Documentation source revision: `f6211e679f8ed66a5a19033ac49a3bfc3a506eab`. Includes the application API fixes, mise toolchain, stage-specific CI image gate, alert delivery, edge probes and Stage 7 scheduling fixes. See [mission status](../status) for the exact live evidence and remaining verification gaps. No patches needed.
+- Documentation source revision: `18c887e6c2dde6f86cccc521686c636d0e3c3f34`. Includes Stage 1 `ClusterIP` alignment, Stage 2 `08`/`09` `HTTPRoute`s and `fault-drill.sh`, Stage 3 `pg-backup` CronJob and `wait-for-booking-db`, Stage 4 `LimitRange`/`ResourceQuota` and `fault-drill.sh`, Stage 5 `release-lab.sh`/`compare-lab.sh` and passing GHCR CI publication, Stage 6 `fault-drill.sh` and `SIGNALS.md`, `mise.toml` CI tool pins, `learner-work/` Author-Before-Bootstrap labs, `docs/maintainers/` relocation, and pruned legacy Stage 9–11 scaffolding. See [mission status](../status) for exact live evidence and remaining verification gaps.
 - Before each stage: `git rev-parse HEAD` matches and `git status --short` is clean.

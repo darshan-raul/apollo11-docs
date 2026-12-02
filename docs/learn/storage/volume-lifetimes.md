@@ -7,104 +7,273 @@ description: "Distinguish container restarts from Pod replacement and understand
 
 *Stage 3 · Mission Data*
 
-**You will be able to:** explain why `emptyDir` loses database files on Pod replacement and state the protection provided by kind's persistent storage.
+:::info[What you will learn]
+- Distinguish the three storage failure boundaries in Kubernetes: **process restart**, **container restart**, and **Pod replacement** (new UID).
+- Trace how kubelet mounts container writable layers, `emptyDir`, `hostPath`, and PersistentVolume-backed directories inside a Linux mount namespace.
+- Explain why `emptyDir` silently hides data-loss bugs during container crashes but wipes Apollo Airlines databases on Pod replacement.
+- Inspect why Apollo mounts PostgreSQL PVCs at `/var/lib/postgresql/data` while setting `PGDATA=/var/lib/postgresql/data/pgdata`.
+- Verify what kind's `local-path` persistent volume survives — and what it does **not** survive.
 
-## The problem
+**Prerequisites:** [Stage 2](../../stage-2) networking and the [Pod lifecycle](../cluster/pods).
+:::
 
-In [Stage 2](../../stage-2), the database Service keeps its name when a database Pod is replaced. The replacement still loses the old rows because the database writes into `emptyDir`, a volume tied to one Pod. Service discovery restores a route to the database; it cannot restore database files.
+## Why does Service stability hide database data loss?
 
-A container crash can hide this problem. The kubelet can restart the container inside the existing Pod, keeping that Pod's volumes. Replacing the Pod crosses a different storage boundary.
+In [Stage 2](../../stage-2), `booking-db`, `flight-db`, `identity-db`, and `redis` run as Deployments backed by `emptyDir` volumes. When a passenger books seat `12A` on flight `AA101`, `booking` inserts a row into `booking-db`, which flushes the transaction to `/var/lib/postgresql/data`. If the `booking-db` Pod is later evicted, rolled during an update, or deleted by `kubectl delete pod`, the Deployment's ReplicaSet creates a replacement Pod and the `booking-db` Service immediately routes traffic to the new Pod IP.
 
-## Ask which event the data survives
+Service discovery succeeds, `/readyz` returns `200`, and the `booking` API keeps answering requests — yet every passenger reservation written since deployment is gone. Service stability restores a **network path** to the database; it says nothing about the **filesystem** mounted behind that socket.
 
-A **volume** is storage mounted at a directory path inside a container. The application reads and writes that path using regular filesystem calls without needing to know how Kubernetes supplies the underlying storage. The volume's lifetime determines whether a replacement container or Pod can read the old files.
+Worse, `emptyDir` creates a dangerous false confidence during testing. If the `postgres` process inside the container crashes (for example, OOMKilled or killed by a failing liveness probe), kubelet restarts the container *inside the same Pod sandbox*. The `emptyDir` directory on the node survives, so the database reopens its files and the engineer concludes storage is durable. The data loss only triggers when the **Pod object itself** is replaced.
 
-Keep three events and their physical boundaries separate:
+## Which object owns the directory on the node?
 
-- **Process restart:** a process exits and restarts within the existing container. The container's writable layer and all mounts remain completely untouched.
-- **Container restart:** the process crashes or fails a liveness probe. The kubelet preserves the Pod sandbox (its network namespace, cgroups, and local volume directories), discards the container's ephemeral writable layer, starts a new container instance, and re-attaches the Pod's existing mounts. Files in `emptyDir` survive this restart.
-- **Pod replacement:** the controller (such as a ReplicaSet or StatefulSet) deletes the old Pod object and schedules a new one. The kubelet on the old node dismantles the entire Pod sandbox and deletes all Pod-scoped directories (including `emptyDir`). The replacement Pod receives a brand-new object UID, and the kubelet initializes a brand-new, empty directory for any `emptyDir` volume.
+A Kubernetes **Volume** is a directory — optionally pre-populated with data — bind-mounted into a container's mount namespace at a declared `mountPath`. From PostgreSQL's perspective, `/var/lib/postgresql/data/pgdata` is an ordinary POSIX directory; PostgreSQL issues `open()`, `write()`, and `fsync()` syscalls without knowing whether the backing device is tmpfs, an overlayfs upperdir, a node-local ext4 directory, or a remote iSCSI/NVMe block volume.
 
-The Pod's UID uniquely identifies the API object. Even if a replacement Pod is assigned the exact same member name by a StatefulSet, it is a new object with a new UID. The [Pod lifecycle](../cluster/pods) explains that distinction.
+Whether bytes survive an operational event depends on **which object owns the directory lifecycle** on the worker node:
 
-## How it works
+```mermaid
+flowchart TB
+    subgraph Node["Worker Node (kind container filesystem)"]
+        subgraph Sandbox["Pod Sandbox — owned by Pod UID (e.g. a9f1...)"]
+            subgraph Container["Container Instance (overlayfs)"]
+                RW["Writable Layer (upperdir)<br/>Destroyed on container restart"]
+            end
+            ED["/var/lib/kubelet/pods/&lt;UID&gt;/volumes/empty-dir/pg-data<br/>Destroyed on Pod deletion"]
+        end
+        PV["/var/local-path-provisioner/pvc-&lt;id&gt;_apollo-airlines-apps_pg-data-booking-db-0<br/>Outlives Pod UID; owned by PV/PVC lifecycle"]
+    end
 
-PostgreSQL writes database files to its configured data directory (`PGDATA`). Whether those files survive across operational events depends on what backs that path:
+    RW -. "mount /tmp, /var/log" .- Container
+    ED -. "bind-mount (Stage 1-2)" .- Container
+    PV == "bind-mount (Stage 3)" ==> Container
+```
 
-| Where the files live | Kubelet restarts container | Pod is replaced | Underlying node storage is destroyed |
-|---|---|---|---|
-| Container writable layer | Files are lost | Files are lost | Files are lost |
-| `emptyDir` | Files remain | Files are lost | Files are lost |
-| `hostPath`, a directory on a specified node | Files remain | Remain on the original node; placement must be managed | Files are lost |
-| kind's local-path persistent volume | Files remain | Replacement reuses the directory on its original node | Files are lost |
+Keep the three lifecycle boundaries strictly separate:
 
-A **persistent volume** has a lifetime independent of an individual Pod. That property alone says nothing about copies, backups, or survival of the underlying storage hardware. A remote cloud disk offers different failure protection from a directory on a kind Docker container; the word “persistent” specifies only that the storage outlives the Pod object.
+1. **Process restart (inside the same container):** A supervisor restarts a child process without exiting PID 1. The container's overlayfs writable layer, `/tmp`, and all volume mounts remain untouched.
+2. **Container restart (same Pod UID):** PID 1 exits or fails `livenessProbe`. Kubelet keeps the Pod sandbox (network namespace, Pod IP, cgroup parent, and `/var/lib/kubelet/pods/<pod-uid>/volumes/`), discards the old container's overlayfs writable layer, creates a fresh container, and re-bind-mounts the existing Pod volumes. Anything written to the container's root filesystem is lost; anything written to `emptyDir` survives.
+3. **Pod replacement (new Pod UID):** A controller (`ReplicaSet` or `StatefulSet`) deletes the Pod object and creates a replacement. Even if a StatefulSet gives the new Pod the exact same name (`booking-db-0`), the API server assigns a **brand-new `metadata.uid`**. On the old node, kubelet tears down the sandbox and recursively removes `/var/lib/kubelet/pods/<old-uid>/`, wiping every `emptyDir`. On the target node, kubelet creates `/var/lib/kubelet/pods/<new-uid>/` with a brand-new empty directory — unless the volume is backed by an external lifecycle such as a `PersistentVolumeClaim`.
 
-In Stages 1 and 2, every database was a Deployment with an `emptyDir` volume:
+### Lifetime comparison across volume types
+
+| Backing storage | Kubelet restarts container (same UID) | Pod replaced (new UID, same node) | Pod rescheduled to another node | Node filesystem / disk destroyed |
+|---|---|---|---|---|
+| Container writable layer (overlayfs) | Lost | Lost | Lost | Lost |
+| `emptyDir` (disk or `medium: Memory`) | Survives | Lost | Lost | Lost |
+| `hostPath` (fixed node directory) | Survives | Survives (if scheduled on same node) | Unavailable (different host path) | Lost |
+| kind `local-path` PV (`standard` StorageClass) | Survives | Survives (PV `nodeAffinity` pins to same node) | Blocked (`Pending` until original node returns) | Lost |
+| Network block PV (e.g., AWS EBS / GCE PD) | Survives | Survives | Survives (detached & reattached within same AZ) | Survives host loss (volume is remote) |
+
+## What persistent volumes do NOT guarantee
+
+| Mechanism | What it does | What it does **NOT** do |
+|---|---|---|
+| **Volume bind-mount (`volumeMounts`)** | Exposes a node directory or block filesystem inside the container's mount namespace | Does **not** verify that the application flushes writes to disk or converts `emptyDir` into durable storage |
+| **`PersistentVolume` (PV)** | Decouples a storage unit's lifetime from any single Pod UID | Does **not** replicate data across nodes, take snapshots, or survive permanent loss of a `local-path` node |
+| **`local-path` PV (`standard` StorageClass)** | Provisions a node-local directory under `/var/local-path-provisioner/` | Does **not** enforce hard `1Gi` disk quotas or protect against accidental `DELETE`/`DROP TABLE` SQL statements |
+| **Database `Service` (`ClusterIP`)** | Routes TCP traffic to Ready backend Pods by label selector | Does **not** bind storage, preserve files, or verify that a restarted Pod holds prior rows |
+
+## How Stage 3 swaps emptyDir for a PGDATA subdirectory
+
+Before reading or writing storage manifests, inspect the cluster's API schema directly with `kubectl api-resources` and `kubectl explain` so you know which fields belong on `Pod.spec.volumes` versus `StatefulSet.spec.volumeClaimTemplates`:
+
+```bash
+kubectl api-resources | grep -E 'persistentvolume|statefulset'
+kubectl explain pod.spec.volumes.persistentVolumeClaim
+kubectl explain statefulset.spec.volumeClaimTemplates.spec
+kubectl apply --dry-run=client -f stages/stage3/k8s/apps/booking-db/booking-db-sts.yaml -o yaml | head -n 20
+```
+
+In Stages 1 and 2, Apollo's databases declared ephemeral Pod-scoped storage:
 
 ```yaml
-# Stage 1 and 2 (ephemeral database volume)
+# Stages 1 & 2 (ephemeral — loses all rows on Pod replacement)
 volumes:
   - name: pg-data
     emptyDir: {}
 ```
 
-An `emptyDir` volume is appropriate for scratch files, build caches, or sharing intermediate files between containers in the same Pod. It fails Apollo's database requirement: passengers expect flight bookings to outlive the ephemeral Pod that accepted them.
+In Stage 3 (`stages/stage3/k8s/apps/booking-db/booking-db-sts.yaml`), the database container mounts a PVC-backed volume and explicitly places `PGDATA` inside a subdirectory:
 
-## Apollo example
-
-Stage 3 mounts persistent storage for each data workload. A **PersistentVolumeClaim (PVC)** is the Kubernetes request through which the Pod obtains that storage.
-
-| Workload | Persistent mount | Claim |
-|---|---|---|
-| `identity-db` | `/var/lib/postgresql/data` | `pg-data-identity-db-0` |
-| `flight-db` | `/var/lib/postgresql/data` | `pg-data-flight-db-0` |
-| `booking-db` | `/var/lib/postgresql/data` | `pg-data-booking-db-0` |
-| `redis` | `/data` | `redis-data-redis-0` |
-
-In [the identity database manifest](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml), `PGDATA` is configured as `/var/lib/postgresql/data/pgdata`, a subdirectory of the persistent mount. Using a subdirectory keeps the database files isolated and avoids initializing PostgreSQL in a volume root that may contain lost+found or filesystem metadata entries.
-
-
-On kind, the local-path provisioner creates a directory inside a node container. Replacing `identity-db-0` leaves that directory intact. Losing contact with the node makes the data unavailable; permanently deleting its storage loses the files. Those are different outcomes, and neither is repaired by giving the Pod a new name.
-
-## Try it
-
-After installing Stage 3, inspect the mount without changing the database:
-
-```bash
-kubectl get pod identity-db-0 -n apollo-airlines-apps \
-  -o jsonpath='{.spec.volumes[?(@.name=="pg-data")].persistentVolumeClaim.claimName}{"\n"}'
+```yaml
+# Excerpt from stages/stage3/k8s/apps/booking-db/booking-db-sts.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: booking-db
+  namespace: apollo-airlines-apps
+spec:
+  serviceName: booking-db-headless
+  replicas: 1
+  template:
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:15-alpine
+          env:
+            - name: POSTGRES_DB
+              value: "booking"
+            # Subdirectory inside the mount prevents initdb failure when a
+            # filesystem root contains lost+found or provisioner metadata.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            # Mounts the PVC generated from volumeClaimTemplates[name=pg-data]
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pg-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
 ```
 
-Expected: `pg-data-identity-db-0`. This proves that the Pod uses a claim for `pg-data`. It does not prove which records are stored there. The [walkthrough](../../stage-3#step-5-see-the-data-survive-a-pod-replacement) shows a distinct row surviving replacement; seed rows alone are weak evidence because setup can recreate them.
+### Why `PGDATA` uses a subdirectory
 
-## Common misconceptions
+Block-storage filesystems (ext4/xfs on AWS EBS, GCE PD, or local loopback mounts) automatically create a `lost+found/` directory at the mount root. When PostgreSQL runs `initdb` on first start, it refuses to initialize a non-empty `PGDATA` directory (`initdb: error: directory "/var/lib/postgresql/data" exists but is not empty`). Setting `PGDATA=/var/lib/postgresql/data/pgdata` keeps the mount root clean and ensures the exact same manifest works identically on kind (`local-path`) and cloud block storage.
 
-- **“The Pod restarted successfully, so storage is durable.”** A container restart can preserve `emptyDir`. Check whether a new Pod object was created before drawing a conclusion.
-- **“The Service name is stable, so the database is unchanged.”** A Service selects endpoints. It does not inspect their files.
-- **“A persistent volume is a backup.”** It may be the only copy, including any accidental deletions written by the database.
+To practice converting `booking-db` from `emptyDir` to a `StatefulSet` with `volumeClaimTemplates` before bootstrapping the full Stage 3 cluster, run the Author-Before-Bootstrap lab in `Apollo11`'s `learner-work/stage3/` (`learner-work/stage3/starter/booking-db-dep.yaml` → `StatefulSet` validated with `bash learner-work/stage3/check.sh`).
 
-## Check yourself
+### Stage 3 stateful mounts across Apollo Airlines
+
+| Workload | Namespace | Container `mountPath` | Data path inside volume | Claim name |
+|---|---|---|---|---|
+| `identity-db` | `apollo-airlines-apps` | `/var/lib/postgresql/data` | `/var/lib/postgresql/data/pgdata` | `pg-data-identity-db-0` |
+| `flight-db` | `apollo-airlines-apps` | `/var/lib/postgresql/data` | `/var/lib/postgresql/data/pgdata` | `pg-data-flight-db-0` |
+| `booking-db` | `apollo-airlines-apps` | `/var/lib/postgresql/data` | `/var/lib/postgresql/data/pgdata` | `pg-data-booking-db-0` |
+| `redis` | `apollo-airlines-apps` | `/data` | `/data/appendonlydir/` & `/data/dump.rdb` | `redis-data-redis-0` |
+
+## Lab: force a Pod replacement and verify row survival across UIDs
+
+Ensure Stage 3 is running (`./stages/stage3/scripts/apply.sh`).
+
+### 1. Inspect the Pod UID, volume mount, and `PGDATA` files
+
+```bash
+kubectl get pod booking-db-0 -n apollo-airlines-apps \
+  -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName,CLAIM:.spec.volumes[0].persistentVolumeClaim.claimName
+```
+
+Expected output (UID and node name will differ in your cluster):
+
+```text
+NAME           UID                                    NODE                    CLAIM
+booking-db-0   7c2a9f41-8b1e-4d90-9f12-3a6e1d8c4b02   apollo11-worker         pg-data-booking-db-0
+```
+
+Verify that PostgreSQL actually stores its database files under the mounted `PGDATA` subdirectory:
+
+```bash
+kubectl exec -n apollo-airlines-apps booking-db-0 -- ls -la /var/lib/postgresql/data/pgdata | head -n 8
+```
+
+Expected output:
+
+```text
+total 64
+drwx------    19 postgres postgres      4096 Oct 24 12:00 .
+drwxrwxrwx     3 root     root          4096 Oct 24 12:00 ..
+-rw-------     1 postgres postgres         3 Oct 24 12:00 PG_VERSION
+drwx------     5 postgres postgres      4096 Oct 24 12:00 base
+drwx------     2 postgres postgres      4096 Oct 24 12:00 global
+-rw-------     1 postgres postgres      4796 Oct 24 12:00 pg_hba.conf
+-rw-------     1 postgres postgres      1636 Oct 24 12:00 pg_ident.conf
+```
+
+### 2. Break: write a sentinel record, then replace the Pod
+
+Insert a distinct test booking directly so you are not relying on seed data (which setup scripts could recreate):
+
+```bash
+kubectl exec -n apollo-airlines-apps booking-db-0 -- \
+  psql -U postgres -d booking -c \
+  "INSERT INTO bookings (booking_reference, user_id, flight_id, seat_number, status)
+   VALUES ('LAB-VOL-001', gen_random_uuid(), gen_random_uuid(), '12A', 'CONFIRMED');"
+```
+
+Now delete `booking-db-0` to force a **Pod replacement** (crossing the UID boundary, not merely a container restart):
+
+```bash
+kubectl delete pod booking-db-0 -n apollo-airlines-apps
+kubectl wait --for=condition=Ready pod/booking-db-0 -n apollo-airlines-apps --timeout=60s
+```
+
+### 3. Recover and prove survival across a new Pod UID
+
+Compare the new UID against the UID recorded in Step 1, and query the sentinel row:
+
+```bash
+kubectl get pod booking-db-0 -n apollo-airlines-apps \
+  -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName
+kubectl exec -n apollo-airlines-apps booking-db-0 -- \
+  psql -U postgres -d booking -tAc \
+  "SELECT booking_reference, seat_number, status FROM bookings WHERE booking_reference='LAB-VOL-001';"
+```
+
+Expected output:
+
+```text
+NAME           UID                                    NODE
+booking-db-0   e41b0c98-2f7d-4a31-8c55-91d0f2a7e613   apollo11-worker
+LAB-VOL-001|12A|CONFIRMED
+```
+
+The UID changed (`7c2a9f41...` → `e41b0c98...`), proving a brand-new Pod object was created, yet `LAB-VOL-001` survived because `pg-data-booking-db-0` outlived the old Pod sandbox. Clean up the sentinel row:
+
+```bash
+kubectl exec -n apollo-airlines-apps booking-db-0 -- \
+  psql -U postgres -d booking -c "DELETE FROM bookings WHERE booking_reference='LAB-VOL-001';"
+```
+
+For an end-to-end API booking survival test through Envoy Gateway, see the [Stage 3 walkthrough](../../stage-3).
+
+## Diagnosing mount and persistence failures
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| `initdb: error: directory "/var/lib/postgresql/data" exists but is not empty` | `PGDATA` points to the volume root containing `lost+found` or leftover files | `kubectl logs booking-db-0 -n apollo-airlines-apps` | Set `PGDATA=/var/lib/postgresql/data/pgdata` (subdirectory of `mountPath`) |
+| Rows vanish after `kubectl rollout restart` or node drain, but survived earlier crashes | Database mounted `emptyDir` or wrote to container writable layer instead of a PVC | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.spec.volumes}'` | Replace `emptyDir` with a `persistentVolumeClaim` (or StatefulSet `volumeClaimTemplates`) |
+| `Permission denied` on `/var/lib/postgresql/data/pgdata` | Volume root owned by `root:root` while container runs as non-root UID `postgres` (70 on Alpine) | `kubectl exec <pod> -n apollo-airlines-apps -- ls -ld /var/lib/postgresql/data` | Set `securityContext.fsGroup` or initialize ownership via entrypoint/subpath |
+| Pod stuck `ContainerCreating` with `FailedMount` | Node directory or block volume cannot attach/mount (e.g., busy device or missing host dir) | `kubectl describe pod <pod> -n apollo-airlines-apps` | Inspect Events for `FailedAttachVolume`/`FailedMount` and check node storage health |
+
+## Lifetime traps to avoid
+
+- **“The container restarted and my rows are still there, so storage is persistent.”** False. A container restart reuses the existing Pod sandbox and its `emptyDir`. Always verify persistence across a **Pod replacement** (confirming `metadata.uid` changed).
+- **“The database Service name stayed `booking-db`, so the database did not lose data.”** False. A Service routes TCP packets to whatever Ready Pod matches its label selector; it neither inspects nor preserves database files.
+- **“A PersistentVolume guarantees my data cannot be lost.”** False. A PV only decouples storage lifetime from a single Pod. Hardware failure on a local-path node, accidental PVC deletion under `reclaimPolicy: Delete`, or an accidental `DROP TABLE` still destroys the data.
+
+## Check your understanding
 
 <details>
-<summary>Why can a container restart keep rows that a Pod replacement loses?</summary>
+<summary>1. During a Stage 2 incident, `booking-db`'s `postgres` process hits an OOM error and kubelet restarts the container (`RESTARTS: 1`). Are bookings created before the OOM still present? What if an operator runs `kubectl delete pod` instead?</summary>
 
-The original Pod's <code>emptyDir</code> survives replacement of a container inside that Pod. A new Pod gets a new, empty volume.
+After the OOM container restart, bookings written to `emptyDir` are **still present** because kubelet preserved the Pod sandbox (same Pod UID) and re-mounted the existing `emptyDir` directory. If the operator deletes the Pod, the Deployment creates a new Pod with a new UID and a blank `emptyDir`, permanently wiping those bookings.
 
 </details>
 
 <details>
-<summary>The kind node is temporarily offline. Are its database files necessarily destroyed?</summary>
+<summary>2. Why does Stage 3 mount the PVC at `/var/lib/postgresql/data` and set `PGDATA=/var/lib/postgresql/data/pgdata` instead of mounting directly at `/var/lib/postgresql/data/pgdata`?</summary>
 
-No. They may still exist on the node's storage but be unavailable. Permanent destruction of that storage is data loss; a PVC cannot recreate those bytes.
+If the volume root itself is used as `PGDATA`, any filesystem metadata directory such as ext4's `lost+found` causes `initdb` to abort on first boot because the target directory is not empty. Mounting at `/var/lib/postgresql/data` and placing `PGDATA` in a subdirectory guarantees `initdb` starts in an empty directory across both kind's `local-path` and cloud block devices.
 
 </details>
 
-## Where this leads
+<details>
+<summary>3. In Stage 3 on kind, `apollo11-worker` is temporarily stopped and restarted 5 minutes later. What happens to `booking-db-0`'s data compared to permanently deleting the `apollo11-worker` Docker container?</summary>
 
-[Claims and provisioning](./claims-and-provisioning) follows the request from a Pod to the volume that supplies its storage.
+During a temporary node stop, the local-path directory still exists inside the node container's filesystem; `booking-db-0` is unavailable while the node is down, then re-mounts the directory when the node returns. Permanently deleting the `apollo11-worker` container destroys that filesystem — the PVC/PV metadata in etcd cannot reconstruct the lost bytes.
+
+</details>
+
+## Next
+
+[Claims and provisioning](./claims-and-provisioning) traces how a Pod's `PersistentVolumeClaim` is matched to a `StorageClass`, dynamically provisioned on a specific node via `WaitForFirstConsumer`, and bound to a `PersistentVolume`.
 
 ## References
 
-- [Kubernetes volumes and container restarts](https://kubernetes.io/docs/concepts/storage/volumes/#why-volumes-are-important)
-- [The lifetime of emptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir)
+- [Kubernetes Volumes and container restarts](https://kubernetes.io/docs/concepts/storage/volumes/#why-volumes-are-important)
+- [Kubernetes `emptyDir` volume lifecycle](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir)
+- [PostgreSQL `initdb` and `PGDATA` requirements](https://www.postgresql.org/docs/15/app-initdb.html)

@@ -7,112 +7,280 @@ description: "PriorityClasses decide who keeps a place when the cluster is full;
 
 *Stage 4 · Flight Control*
 
-**You will be able to:** explain what a PriorityClass changes when the cluster runs out of room, and read a topology spread constraint and predict where replicas land.
+:::info[What you will learn]
+- Explain how `PriorityClass` values drive both scheduling queue order and **preemption** when cluster capacity is exhausted.
+- Calculate topology spread **skew** (`count(domain) - min_count`) and choose accurately between `whenUnsatisfiable: ScheduleAnyway` and `DoNotSchedule`.
+- Compare Apollo Airlines' placement policy across `booking`, `search`, and `notification` in `stages/stage4/`.
+- Verify resolved Pod priorities, node spread across workers, and point-in-time rebalancing limits.
+:::
 
-[Scheduling](./scheduling) answers "which node *can* take this Pod?". Two questions are left over:
+## Why capacity saturation starves critical services and co-location breaks HA
 
-- **When there is no room at all, who goes first?** In a full cluster a new booking Pod sits `Pending` while notification Pods, which matter far less to a passenger, keep their places. Nothing says booking is more important.
-- **Where do replicas end up?** Two booking replicas protect you from one Pod crashing. They don't protect you from one *node* failing if the scheduler put both on the same node. By default it is free to do exactly that.
+[Scheduling and placement](./scheduling) determines which nodes *can* run a Pod. In production, two failure modes still take Apollo Airlines down even when every Pod has valid requests and tolerations:
 
-## Priority and spread are separate ideas
+1. **Cluster saturation starves critical services:** When worker capacity fills up (e.g., after a worker node crashes and its Pods reschedule onto the remaining worker), `kube-scheduler` has no idea that `booking` (revenue-generating passenger reservations) matters more than `notification` (asynchronous fan-out). Without priority, `booking` sits `Pending` while `notification` occupies the last `200m` CPU.
+2. **Co-located replicas defeat redundancy:** Running `replicas: 2` for `booking` protects against a single container crash—not a node crash. If `kube-scheduler` places both `booking` Pods on `apollo11-worker` and that node loses power, 100% of `booking` goes down simultaneously.
 
-Think of boarding a full flight. Some passengers have priority: if there aren't enough seats, a low-priority passenger is asked to take the next flight so a priority one can board. That's **priority and preemption**.
+Kubernetes solves these two independent problems with **`PriorityClass`** (capacity contention) and **`topologySpreadConstraints`** (failure-domain distribution).
 
-Separately, a family travelling together might want to be *spread out* across exits, so one blocked exit doesn't trap all of them. That's **topology spread**.
+## How PriorityClass preemption and topology skew math work
 
-The analogy breaks in one place. Preemption doesn't politely rebook the evicted Pod. It is deleted, and its controller has to create a new one wherever there's room later.
+### 1. `PriorityClass` and preemption
 
-## Configuring priority and spread
+A `PriorityClass` (`scheduling.k8s.io/v1`) is a cluster-scoped object mapping a name to a 32-bit integer (`<= 1,000,000,000` for user workloads; `2,000,000,000+` is reserved for `system-cluster-critical` and `system-node-critical`).
 
-### PriorityClass
+1. **Admission resolution:** When a Pod specifies `spec.priorityClassName`, the `Priority` admission controller resolves the integer value and writes it into `spec.priority`. Pods without a `priorityClassName` receive `0` (unless a `PriorityClass` sets `globalDefault: true`).
+2. **Queue ordering:** `kube-scheduler` pops higher-priority Pods from the scheduling queue first.
+3. **Preemption (when Filter returns 0 feasible nodes):** If a high-priority Pod cannot fit anywhere, the scheduler runs the `PostFilter` (`DefaultPreemption`) plugin:
 
-A **PriorityClass** is a cluster-wide object that gives a name to a number. Pods refer to it by name, and the higher number wins.
+```mermaid
+flowchart TD
+  P["High-priority Pod unschedulable<br/>(e.g., booking, priority 1000000)"] --> Scan["Simulate evicting lower-priority Pods<br/>on each node (e.g., notification, -100000)"]
+  Scan --> Found{"Node where eviction frees<br/>enough capacity?"}
+  Found -->|"No"| Wait["Pod stays Pending<br/>(FailedScheduling)"]
+  Found -->|"Yes"| Pick["Select victim node<br/>(fewest PDB violations, lowest victim priority)"]
+  Pick --> Evict["Delete victim Pods & set<br/>status.nominatedNodeName on preemptor"]
+  Evict --> Recreate["Victim ReplicaSet creates replacement<br/>(stays Pending until room exists)"]
+  Evict --> Bind["Preemptor binds once victim terminates"]
+```
+
+:::warning[Preemption deletes victims; it does not migrate them]
+Preemption calls `DELETE` on the lower-priority victim Pods (respecting their `terminationGracePeriodSeconds` and honoring PDBs on a *best-effort* basis, not a hard guarantee). The victim's Deployment/ReplicaSet immediately creates a replacement Pod, which remains `Pending` until cluster capacity frees up. If you want a high-priority Pod to jump the scheduling queue *without* evicting running Pods, set `preemptionPolicy: Never` on its `PriorityClass`.
+:::
+
+### 2. `topologySpreadConstraints` and skew math
+
+A topology spread constraint balances Pods matching `labelSelector` across failure domains defined by a node label (`topologyKey`), such as `kubernetes.io/hostname` (per-node) or `topology.kubernetes.io/zone` (per-AZ in cloud clusters like [Stage 9](../../stage-9)).
+
+For every eligible topology domain `D`, the scheduler computes:
+
+```text
+skew(D) = (matching Pods in D + 1 if new Pod lands in D) - min(matching Pods across all eligible domains)
+```
+
+A node in domain `D` satisfies the constraint only if `skew(D) <= maxSkew`.
+
+| `whenUnsatisfiable` | Scheduler phase | Behavior when `skew > maxSkew` | Trade-off |
+|---|---|---|---|
+| `ScheduleAnyway` | **Score** (soft) | Still schedules the Pod, preferring the domain with the lowest skew. | Guarantees replica count even if a worker is down or full; **does not** guarantee strict separation. |
+| `DoNotSchedule` | **Filter** (hard) | Rejects the node; Pod stays `Pending` if no domain satisfies `maxSkew`. | Enforces strict failure-domain separation; risks leaving a replica `Pending` during a node outage. |
+
+:::note[Point-in-time placement only]
+`kube-scheduler` evaluates `topologySpreadConstraints` **only when a Pod is scheduled**. If `apollo11-worker2` goes down, its `booking` Pod reschedules onto `apollo11-worker` (under `ScheduleAnyway`), leaving both replicas on `apollo11-worker`. When `apollo11-worker2` recovers, Kubernetes does **not** automatically move one Pod back—you must either run `kubectl rollout restart` or use an external controller such as the Kubernetes Descheduler.
+:::
+
+### What priority and spread do NOT do
+
+| Mechanism | What it does | What it does NOT do |
+|---|---|---|
+| `PriorityClass` | Resolves `spec.priority` at admission time and orders the scheduling queue plus eviction/preemption tie-breakers. | Does **not** grant extra CPU shares, higher network bandwidth, or lower runtime latency. |
+| `DefaultPreemption` | Evicts lower-priority Pods via `DELETE` when a higher-priority Pod fails the Filter phase across all nodes. | Does **not** live-migrate victims, and honors PDBs only on a *best-effort* basis (not a hard guarantee). |
+| `topologySpreadConstraints` | Evaluates skew across eligible `topologyKey` domains when placing a new `Pending` Pod. | Does **not** rebalance already-running Pods after a failed node returns, and does **not** block placement unless `whenUnsatisfiable: DoNotSchedule`. |
+
+## Apollo Stage 4 priorities and ScheduleAnyway vs. DoNotSchedule
+
+### 1. Cluster-wide `PriorityClass` definitions
+
+*Source: `stages/stage4/k8s/config/priorityclass.yaml`*
 
 ```yaml
-# stages/stage4/k8s/config/priorityclass.yaml
+apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
-metadata: {name: apollo-airlines-app-critical}
-value: 1000000              # booking and search
-globalDefault: false
+metadata:
+  name: apollo-airlines-app-critical
+value: 1000000          # Assigned to booking and search
+globalDefault: false    # Must be opted into explicitly
+description: "Apollo Airlines app-critical pods (booking, search)."
 ---
+apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
-metadata: {name: apollo-airlines-app-low}
-value: -100000              # notification
+metadata:
+  name: apollo-airlines-app-low
+value: -100000          # Assigned to notification (below default priority 0)
 globalDefault: false
+description: "Apollo Airlines app-low pods (notification)."
 ```
 
-1. A Pod sets `priorityClassName: apollo-airlines-app-critical`. The API server copies the value into `spec.priority`.
-2. Pods with a higher priority are tried first in the scheduling queue.
-3. If no node fits a high-priority Pod, the scheduler looks for a node where **evicting lower-priority Pods** would make room. It then evicts them; this is **preemption**.
-4. The evicted Pods' controllers (ReplicaSets) create replacements, which wait for room like any other Pod.
+### 2. Soft spread (`booking`) vs. hard spread (`search`)
 
-Apollo's choice: losing a notification for a while is acceptable; losing booking is not. Pods with no class get priority `0`, so notification's negative value puts it below everything else.
-
-### Topology spread
-
-A **topology spread constraint** tells the scheduler to balance matching Pods across groups of nodes. A *topology* is a node label that defines the groups: `kubernetes.io/hostname` (each node is its own group) or `topology.kubernetes.io/zone` (one group per zone).
+*Source: `stages/stage4/k8s/apps/booking/booking-dep.yaml`*
 
 ```yaml
-# stages/stage4/k8s/apps/booking/booking-dep.yaml
-topologySpreadConstraints:
-  - maxSkew: 1                          # group counts may differ by at most 1
-    topologyKey: kubernetes.io/hostname # group = one node
-    whenUnsatisfiable: ScheduleAnyway   # prefer, don't insist
-    labelSelector: {matchLabels: {app: booking}}
+    spec:
+      priorityClassName: apollo-airlines-app-critical
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway  # Prefer 1 per node, but never block 2nd replica if 1 worker is down
+          labelSelector:
+            matchLabels:
+              app: booking
 ```
 
-- **Skew** is the gap between the busiest and the emptiest group. With two workers and two booking Pods, one Pod per node gives skew 0. Both Pods on one node gives skew 2, which breaks `maxSkew: 1`.
-- **`whenUnsatisfiable`** decides what happens when the rule can't be met:
-  - `DoNotSchedule` is a hard filter. The Pod stays `Pending` rather than break the rule.
-  - `ScheduleAnyway` is a scoring preference. The scheduler tries to balance, but places the Pod anyway.
-- Spreading is checked **only at scheduling time**. If a node drains and comes back, existing Pods are not moved to rebalance.
+*Source: `stages/stage4/k8s/apps/search/search-dep.yaml`*
 
-| Goal | Tool |
-|---|---|
-| Booking must win a fight for capacity | PriorityClass |
-| Two replicas should sit on different nodes | Topology spread (`hostname`) |
-| Spread across zones in the cloud | Topology spread (`zone`), see [Stage 9](../../stage-9) |
-| Keep everyone off a node | Taint ([Scheduling](./scheduling)) |
-| Limit how many Pods a drain removes at once | [PodDisruptionBudget](./disruption-budgets) |
+```yaml
+    spec:
+      priorityClassName: apollo-airlines-app-critical
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule   # Hard anti-co-location across eligible workers
+          nodeTaintsPolicy: Honor            # Exclude untolerated tainted nodes from min_count calculation
+          labelSelector:
+            matchLabels:
+              app: search
+```
 
-## Apollo example
+### Apollo Stage 4 placement policy summary
 
-- Booking and search: `apollo-airlines-app-critical`, with soft spread across nodes.
-- Notification: `apollo-airlines-app-low`.
-- Everything else: default priority `0`.
-- Stage 7 adds a taint, toleration and node affinity for search on top of this; spreading still applies.
+| Workload | `PriorityClass` | Numeric `spec.priority` | Spread policy (`maxSkew: 1`, `hostname`) |
+|---|---|---|---|
+| `booking` | `apollo-airlines-app-critical` | `1000000` | `ScheduleAnyway` |
+| `search` | `apollo-airlines-app-critical` | `1000000` | `DoNotSchedule` + `nodeTaintsPolicy: Honor` |
+| `identity`, `flight`, `frontend` | *(none)* | `0` | `ScheduleAnyway` |
+| `notification` | `apollo-airlines-app-low` | `-100000` | `ScheduleAnyway` |
+| `*-db`, `redis` (StatefulSets) | *(none)* | `0` | 1 replica each (no spread constraint) |
 
-## Try it
+### 3. Discover `PriorityClass` and spread schemas with `kubectl explain` and `--dry-run`
+
+```bash
+kubectl explain priorityclass
+kubectl explain pod.spec.priorityClassName
+kubectl explain pod.spec.topologySpreadConstraints.nodeTaintsPolicy
+kubectl create priorityclass test-critical --value=100000 --dry-run=client -o yaml
+```
+
+## Lab: cordon a worker and trigger a DoNotSchedule skew block
+
+### 1. Inspect PriorityClasses, resolved priorities, and replica spread
 
 ```bash
 kubectl get priorityclass
 kubectl get pods -n apollo-airlines-apps \
-  -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority,NODE:.spec.nodeName
+  -o custom-columns=NAME:.metadata.name,PRIORITY:.spec.priority,CLASS:.spec.priorityClassName,NODE:.spec.nodeName \
+  --sort-by=.spec.priority
 ```
 
-Booking and search show `1000000`, notification `-100000`, and the two booking Pods are normally on different workers.
+Expected output:
 
-## Common misconceptions
+```text
+NAME                           VALUE        GLOBAL-DEFAULT   AGE
+apollo-airlines-app-critical   1000000      false            20m
+apollo-airlines-app-low        -100000      false            20m
+system-cluster-critical        2000000000   false            3d
+system-node-critical           2000001000   false            3d
 
-- **"Priority makes a Pod faster or gives it more CPU."** It only affects queue order and preemption. Resources come from requests and limits.
-- **"Preemption moves the evicted Pod somewhere else."** It deletes it. Its controller makes a new one, which may stay `Pending`.
-- **"Topology spread guarantees separate nodes."** Only with `DoNotSchedule`, and then a full node leaves replicas `Pending`. Apollo chooses `ScheduleAnyway`, so always check the `NODE` column.
-- **"The scheduler rebalances over time."** It doesn't. Placement is decided once.
+NAME                            PRIORITY   CLASS                          NODE
+notification-6f7b9c8d4-2x9kp    -100000    apollo-airlines-app-low        apollo11-worker
+notification-6f7b9c8d4-8m4tq    -100000    apollo-airlines-app-low        apollo11-worker2
+booking-db-0                    0          <none>                         apollo11-worker
+...
+booking-6d8f9c7b4-k2p9x         1000000    apollo-airlines-app-critical   apollo11-worker
+booking-6d8f9c7b4-m8q3z         1000000    apollo-airlines-app-critical   apollo11-worker2
+search-5b7d9f8c6-7k2lp          1000000    apollo-airlines-app-critical   apollo11-worker
+search-5b7d9f8c6-r9m4x          1000000    apollo-airlines-app-critical   apollo11-worker2
+```
 
-## Check yourself
+Notice `booking` and `search` both sit 1-per-worker (`skew = 0`), while `notification` sits at priority `-100000` below default-priority workloads (`0`).
+
+### 2. Break: cordon one worker and compare `ScheduleAnyway` vs. `DoNotSchedule`
+
+*(Note: This multi-node spread exercise requires the 3-node `kind-apollo11` cluster. On a single-worker `kind-apollo11-dev` cluster, only 1 eligible worker domain exists, so `skew` is always `0`. Also, scaling both `booking` and `search` to 4 replicas totals `2400m` CPU / `3072Mi` memory / `18` pods in `apollo-airlines-apps`, fitting comfortably inside `apollo-airlines-quota`'s `4` CPU / `4Gi` / `30` pods cap.)*
+
+Cordon `apollo11-worker2` (blocking new scheduling onto it) and scale both `booking` and `search` from 2 to 3 replicas:
+
+```bash
+TARGET_NODE=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[1].metadata.name}')
+kubectl cordon "$TARGET_NODE"
+
+kubectl scale deployment booking search -n apollo-airlines-apps --replicas=3
+sleep 5
+kubectl get pods -n apollo-airlines-apps -l 'app in (booking,search)' -o wide
+```
+
+Expected output:
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE   NODE
+booking-6d8f9c7b4-k2p9x    1/1     Running   0          25m   apollo11-worker
+booking-6d8f9c7b4-m8q3z    1/1     Running   0          25m   apollo11-worker2
+booking-6d8f9c7b4-w5j2n    1/1     Running   0          5s    apollo11-worker   # ScheduleAnyway: allowed (2 vs 1 -> skew 1)
+search-5b7d9f8c6-7k2lp     1/1     Running   0          25m   apollo11-worker
+search-5b7d9f8c6-r9m4x     1/1     Running   0          25m   apollo11-worker2
+search-5b7d9f8c6-q1v8c     1/1     Running   0          5s    apollo11-worker   # 2 vs 1 -> skew 1 still <= maxSkew: 1!
+```
+
+Now scale both to `4` replicas while `$TARGET_NODE` is still cordoned—forcing `3 vs 1` (`skew = 2 > maxSkew: 1`):
+
+```bash
+kubectl scale deployment booking search -n apollo-airlines-apps --replicas=4
+sleep 5
+kubectl get pods -n apollo-airlines-apps -l 'app in (booking,search)' -o wide
+```
+
+Expected output:
+
+```text
+booking-6d8f9c7b4-z9p4k    1/1     Running   0          4s    apollo11-worker   # ScheduleAnyway places 3rd pod on worker1
+search-5b7d9f8c6-x3n7m     0/1     Pending   0          4s    <none>            # DoNotSchedule blocks skew 2!
+```
+
+### 3. Recover: uncordon the worker and restore 2 replicas
+
+```bash
+kubectl uncordon "$TARGET_NODE"
+kubectl scale deployment booking search -n apollo-airlines-apps --replicas=2
+kubectl rollout status deployment/booking deployment/search -n apollo-airlines-apps
+```
+
+## Diagnosing Pending spread failures, preemption storms, and unbalanced nodes
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| Pod stays `Pending` with `didn't match pod topology spread constraints` | `whenUnsatisfiable: DoNotSchedule` cannot satisfy `maxSkew` on remaining schedulable nodes | `kubectl describe pod <pod>` and `kubectl get nodes` (check cordoned/tainted nodes) | Uncordon/add nodes, add `nodeTaintsPolicy: Honor`, or relax to `ScheduleAnyway` |
+| Lower-priority Pods keep getting terminated unexpectedly | Higher-priority Pods are preempting them because the cluster is at capacity | `kubectl get events -n apollo-airlines-apps --field-selector reason=Preempted` | Add worker capacity or right-size requests so preemption is unnecessary |
+| `PriorityClass` created, but Pod creation fails with `no PriorityClass with name ... was found` | Typo in `priorityClassName` or `PriorityClass` not yet applied | `kubectl get priorityclass` | Apply `stages/stage4/k8s/config/priorityclass.yaml` before Deployments |
+| Both replicas remain on one node after a downed worker returns | `kube-scheduler` never rebalances already-running Pods | `kubectl get pods -o wide -l app=booking` | Run `kubectl rollout restart deployment/booking` (or deploy Descheduler) |
+
+## Misconceptions about Pod priority and topology spread
+
+- **"Higher `PriorityClass` gives a Pod more CPU or lower latency."** False. Priority only affects scheduling queue order, preemption, and node-pressure eviction tie-breaking. CPU and memory shares come strictly from `resources.requests` and `resources.limits`.
+- **"Preemption gracefully migrates the victim Pod to another node."** False. Preemption deletes the victim Pod; its controller creates a replacement that will sit `Pending` if no other node has room.
+- **"`topologySpreadConstraints` guarantees replicas are always on different nodes."** False. Only `DoNotSchedule` enforces a hard filter, and even then a 2-node cluster with 3 replicas legitimately places 2 on one node and 1 on the other (`skew = 1 <= maxSkew`).
+- **"Setting `value: 1000000` makes `booking` outrank Kubernetes system Pods."** False. Built-in `system-cluster-critical` (`2000000000`) and `system-node-critical` (`2000001000`) always outrank user PriorityClasses (capped at `1000000000`).
+
+## Check your understanding
 
 <details>
-<summary>The cluster is full. A new booking Pod is created. What happens to notification?</summary>
+<summary>1. The cluster is completely full. A new <code>booking</code> Pod (priority <code>1000000</code>) is created. Walk through what happens to <code>notification</code> (priority <code>-100000</code>).</summary>
 
-The scheduler can preempt notification Pods (priority -100000) on a node where evicting them frees enough room for booking (1000000). The notification ReplicaSet then creates replacements, which stay `Pending` until room appears.
+The Filter phase finds 0 nodes with `200m` CPU / `256Mi` memory free. `kube-scheduler` runs preemption and identifies a node where evicting lower-priority `notification` Pods frees enough capacity. It deletes those `notification` Pods and nominates that node for `booking`. Once they terminate, `booking` binds; the `notification` ReplicaSet creates replacements that remain `Pending` until cluster capacity frees up.
 </details>
 
 <details>
-<summary>Why `ScheduleAnyway` instead of `DoNotSchedule` for booking?</summary>
+<summary>2. Why did Apollo choose <code>ScheduleAnyway</code> for <code>booking</code> but <code>DoNotSchedule</code> for <code>search</code>?</summary>
 
-With `DoNotSchedule`, if one worker is full or down, the second replica would stay `Pending`. Two replicas on one node are better than one replica.
+For `booking`, losing a second replica during a single-worker outage would reduce capacity by 50%; running two `booking` replicas on one surviving worker is preferable to leaving the second replica `Pending`. For `search`, Stage 4 and Stage 7 demonstrate strict anti-co-location (`DoNotSchedule` + `nodeTaintsPolicy: Honor`) across workers as part of the dedicated-pool scheduling design.
+</details>
+
+<details>
+<summary>3. A cluster has 2 workers. Worker 1 has 1 <code>search</code> Pod, Worker 2 is cordoned and has 1 <code>search</code> Pod. You scale <code>search</code> to 3 replicas. Will the 3rd Pod schedule under <code>maxSkew: 1, DoNotSchedule</code>?</summary>
+
+Yes! Placing the 3rd Pod on Worker 1 results in 2 Pods on Worker 1 and 1 Pod on Worker 2: `skew = 2 - 1 = 1`, which satisfies `maxSkew: 1`. Only a *4th* Pod (`3 - 1 = 2 > 1`) is blocked by `DoNotSchedule`.
+</details>
+
+<details>
+<summary>4. After Worker 2 recovers from a reboot, both <code>booking</code> replicas are still sitting on Worker 1. Is <code>topologySpreadConstraints</code> broken?</summary>
+
+No. `topologySpreadConstraints` are only evaluated at scheduling time. Existing Pods are never automatically migrated. A rolling restart (`kubectl rollout restart deployment/booking`) or a Descheduler run will rebalance them across both workers.
 </details>
 
 ## Where this leads
 
-Priority decides who keeps a place under pressure, and spreading decides where replicas sit. Neither stops *you* from draining a node and taking down both replicas at once. That's the job of [Disruption budgets](./disruption-budgets).
+Priority decides who wins capacity contention, and topology spread distributes replicas across nodes. Neither mechanism stops an administrator or cluster upgrade from draining a node and evicting all healthy replicas of a service at the same time. That guardrail is the topic of the final reliability chapter: [Disruption budgets](./disruption-budgets).
+
+### References
+
+- [Kubernetes Docs: Pod Priority and Preemption](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/)
+- [Kubernetes Docs: Pod Topology Spread Constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)

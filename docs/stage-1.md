@@ -7,9 +7,9 @@ sidebar_label: "Stage 1: Liftoff (Workloads)"
 # Stage 1: Liftoff
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage1`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage1) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage1`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition). Namespace: `apollo-airlines`.
-- Concepts behind this stage: [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Services and readiness](./learn/workloads/services-and-readiness) · [Configuration and identity](./learn/workloads/configuration-and-identity) · [Jobs and initialization](./learn/workloads/jobs-and-initialization) · [Rollouts and rollback](./learn/workloads/rollouts-and-rollback) · [Ephemeral state](./learn/workloads/ephemeral-state)
+- Concepts behind this stage: [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Services and readiness](./learn/workloads/services-and-readiness) · [ConfigMaps and Secrets](./learn/workloads/configmaps-and-secrets) · [Namespaces and workload identity](./learn/workloads/workload-identity-and-namespaces) · [Jobs and initialization](./learn/workloads/jobs-and-initialization) · [Rollouts and rollback](./learn/workloads/rollouts-and-rollback) · [Ephemeral state](./learn/workloads/ephemeral-state)
 :::
 
 ## Where we left off
@@ -28,7 +28,7 @@ Stage 1 closes both gaps, and moves the rest of what Compose did (config, secret
 |---|---|---|---|
 | Keeping a service running | Compose `restart:` on one host; bare Pod in Ignition | **Deployment → ReplicaSet → Pods** (2 replicas per app) | A controller compares *desired* vs *actual* and replaces lost Pods on any node |
 | Finding another service | Compose service name on a Docker network | **Service** (`booking`, `flight`, …) with a label selector | One stable name and virtual IP in front of changing Pod IPs |
-| Reaching the app from your laptop | Compose `ports:` | **NodePort** Services (30080–30084) | Works through kind's port mappings; good enough until Stage 2 |
+| Reaching the app from your laptop | Compose `ports:` | **`ClusterIP` Services + `kubectl port-forward`** (`127.0.0.1:3000`, `8080–8083`) | Keeps all Services internal with zero host ports; Stage 2 introduces `NodePort`, Ingress, and Gateway API |
 | Configuration | `environment:` in `docker-compose.yml` | **ConfigMap** `apollo-airlines-config` | Config lives outside the image and outside the Pod template; change it once for all apps |
 | Passwords and JWT key | Plain env vars in Compose | **Secret** `apollo-airlines-secrets` | Separated from config so access can be controlled (still not encrypted: Stage 8) |
 | "Who is this Pod?" | Nothing | **13 ServiceAccounts**, token automount off | Each workload has its own identity, ready for RBAC later, with no API token it doesn't need |
@@ -49,13 +49,14 @@ Stage 1 closes both gaps, and moves the rest of what Compose did (config, secret
 | `k8s/apps/<service>/` | Six app Deployments + Services | Replaces Compose app services; replaces Ignition's `pod.yaml` |
 | `k8s/kustomization.yaml` | Lists every file above | A single list for rendering; Kustomize proper comes in Stage 5 |
 | `scripts/apply.sh` | Builds, loads and applies in dependency order | Replaces `docker compose up` |
-| `scripts/verify.sh`, `teardown.sh` | Full check, and clean removal | — |
+| `scripts/verify.sh`, `teardown.sh` | Full 197-check verification, and clean removal | — |
+| `../../learner-work/stage1/` | Author-Before-Bootstrap `booking` ConfigMap, Deployment, and `ClusterIP` Service lab | Offline authoring practice before bootstrapping |
 
 ## Walkthrough
 
 ### Step 1: Read one service end to end before applying anything
 
-Open [`k8s/apps/booking/booking-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage1/k8s/apps/booking/booking-dep.yaml) and [`booking-svc.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage1/k8s/apps/booking/booking-svc.yaml). The parts that matter:
+Open [`k8s/apps/booking/booking-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1/k8s/apps/booking/booking-dep.yaml) and [`booking-svc.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1/k8s/apps/booking/booking-svc.yaml). The parts that matter:
 
 ```yaml
 # booking-dep.yaml (trimmed)
@@ -73,6 +74,11 @@ spec:
         - image: apollo11/booking:latest
           ports: [{containerPort: 8082}]
           env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}}
+            # Kubernetes expands only variables declared earlier in this list.
+            - name: DATABASE_URL
+              value: "postgresql://postgres:$(POSTGRES_PASSWORD)@booking-db:5432/booking?sslmode=disable"
             - name: FLIGHT_SERVICE_URL
               valueFrom: {configMapKeyRef: {name: apollo-airlines-config, key: FLIGHT_SERVICE_URL}}
             - name: JWT_SECRET
@@ -82,25 +88,42 @@ spec:
 # booking-svc.yaml
 kind: Service
 spec:
-  type: NodePort
+  type: ClusterIP
   selector: {app: booking}    # the same label again: this is the only link to the Pods
-  ports: [{port: 8082, targetPort: 8082, nodePort: 30082}]
+  ports: [{port: 8082, targetPort: 8082}]
 ```
 
-- **What it is:** the Ignition Pod, wrapped in a template, plus a controller that wants two copies of it, plus a stable name in front.
+- **What it is:** the Ignition Pod, wrapped in a template, plus a controller that wants two copies of it, plus a stable internal `ClusterIP` Service in front.
+- **Dependent `$(VAR)` ordering:** `POSTGRES_PASSWORD` is declared *before* `DATABASE_URL` so Kubernetes substitutes `$(POSTGRES_PASSWORD)` into the connection string when creating the container environment. Reversing the order leaves the literal `$(POSTGRES_PASSWORD)` unexpanded.
 - **Why this way:** the label `app: booking` appears three times. The Deployment uses it to find its Pods. The Service uses it to find where to send traffic. Neither one has a list of Pod names, because Pod names change. Labels are how Kubernetes connects things that come and go.
 - **Compared with Ignition:** `pod.yaml` was a single, named Pod. Here nobody writes a Pod by hand. You write the *template*, and the controller produces Pods from it.
 - **Compared with Launchpad:** in Compose, `FLIGHT_SERVICE_URL=http://flight:8081` worked because of Docker's DNS. It still says `http://flight:8081`, but now `flight` is a Kubernetes Service name, resolved by cluster DNS. The app code did not change.
 - **Watch out:** Kubernetes does not check that these three labels agree. A typo is accepted and fails quietly. That is why the checks in "When something looks wrong" start with endpoints.
 
+### Practice before bootstrapping (`learner-work/stage1/`)
+
+Before deploying the full 10-component fleet, author `booking`'s `ConfigMap`, `Deployment`, and `ClusterIP` `Service` in [`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) and inspect the live API schema for each field:
+
+```bash
+kubectl explain deployment.spec.strategy
+kubectl explain service.spec.type
+kubectl explain job.spec.backoffLimit
+
+mkdir -p learner-work/stage1/work
+cp learner-work/stage1/starter/*.yaml learner-work/stage1/work/
+# Complete booking-cm.yaml, booking-dep.yaml, and booking-svc.yaml in learner-work/stage1/work/
+bash learner-work/stage1/check.sh
+bash learner-work/stage1/check.sh --solution   # compare against the reference solution
+```
+
 ### Step 2: Apply in dependency order
 
 ```bash
-kubectl config current-context        # must be kind-apollo11
-bash stages/stage1/scripts/apply.sh   # add --skip-build to reuse loaded images
+kubectl config current-context        # must be kind-apollo11 (or pass --context kind-apollo11-dev)
+bash stages/stage1/scripts/apply.sh   # add --skip-build to reuse loaded images, or --context kind-apollo11-dev
 ```
 
-[`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage1/scripts/apply.sh) runs six phases:
+[`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1/scripts/apply.sh) runs six phases:
 
 1. Namespace, ConfigMap, Secret, ServiceAccounts.
 2. The three Postgres Deployments and Redis, with their Services.
@@ -140,8 +163,8 @@ kubectl get pods -n apollo-airlines -l app=booking -o wide
 - **What you see:** the Service has one ClusterIP that never changes. The EndpointSlice lists the two Pod IPs, which match the Pod list.
 - **What it means:** the EndpointSlice controller keeps watching for Pods that match the selector **and are Ready**, and updates the list. kube-proxy on every node turns that list into forwarding rules. Callers only ever use the Service name.
 - **Why readiness is involved:** booking's `/readyz` checks its database and dependencies. A booking Pod that is running but can't reach its database is removed from the list, so it gets no traffic. A failing Pod stops receiving requests without anyone touching the Service.
-- **Why NodePort here:** `type: NodePort` also opens port 30082 on every node. kind maps that to `localhost:30082`, so you can reach booking from your laptop. It is a direct, crude door. Stage 2 replaces it with a proper entry point.
-- **Why `notification` has no NodePort:** only booking calls it. A service that nobody outside needs should not have a door to the outside.
+- **Why `ClusterIP` everywhere:** Stage 1 keeps every Service strictly internal (`type: ClusterIP`) with zero host-bound ports, and uses `kubectl port-forward` for local inspection. Stage 2 introduces `NodePort` as Substage 2.
+- **Why `notification` needs no `port-forward`:** only `booking` calls `notification` (`8084`) inside the cluster. A service that no external client calls stays internal-only.
 
 ### Step 5: See configuration and identity arrive in the Pod
 
@@ -165,49 +188,135 @@ kubectl logs job/init-booking-db -n apollo-airlines
 ```
 
 - **What a Job is:** a controller for work that should *finish*. A Deployment restarts a container that exits. A Job counts an exit code 0 as success and stops.
-- **How these Jobs work** ([`init-booking-db.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage1/k8s/jobs/init-booking-db.yaml)):
+- **How these Jobs work** ([`init-booking-db.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1/k8s/jobs/init-booking-db.yaml)):
   - Wait for `pg_isready` on `booking-db`, up to 30 tries.
   - Run `psql -v ON_ERROR_STOP=1 -f /init/init.sql`. The SQL is mounted from a ConfigMap.
   - `backoffLimit: 3` with `restartPolicy: Never`: failed attempts leave Pods you can read logs from.
 - **Why `ON_ERROR_STOP`:** without it, a broken SQL file would still "succeed" and you would find out from empty tables later.
 
-### Step 7: Use the airline
+### Step 7: Use the airline (`ClusterIP` + `kubectl port-forward`)
 
-| Component | URL |
-|---|---|
-| Frontend | `http://localhost:30080` (log in as `passenger@apolloairlines.com` / `pass123`) |
-| Flight API | `http://localhost:30081/api/flights` |
-| Booking | `http://localhost:30082/readyz` |
-| Identity | `http://localhost:30083/metrics` |
-| Search | `http://localhost:30084/readyz` |
+Every Service in Stage 1 is `ClusterIP`, so open temporary local tunnels with `kubectl port-forward` (`stages/stage1/scripts/build-images.sh` bakes `http://localhost:8080`–`8083` into the `frontend` bundle for this local port-forwarded setup):
+
+| Component | Port-forward command | Local URL |
+|---|---|---|
+| Frontend | `kubectl port-forward -n apollo-airlines svc/frontend 3000:3000` | `http://127.0.0.1:3000` (log in as `passenger@apolloairlines.com` / `pass123`) |
+| Identity | `kubectl port-forward -n apollo-airlines svc/identity 8080:8080` | `http://127.0.0.1:8080/metrics` |
+| Flight API | `kubectl port-forward -n apollo-airlines svc/flight 8081:8081` | `http://127.0.0.1:8081/api/flights` |
+| Booking | `kubectl port-forward -n apollo-airlines svc/booking 8082:8082` | `http://127.0.0.1:8082/readyz` |
+| Search | `kubectl port-forward -n apollo-airlines svc/search 8083:8083` | `http://127.0.0.1:8083/readyz` |
 
 ```bash
-curl -s localhost:30081/api/flights | jq '.flights | length'
+kubectl port-forward -n apollo-airlines svc/frontend 3000:3000 >/dev/null 2>&1 & PF_FE=$!
+kubectl port-forward -n apollo-airlines svc/identity 8080:8080 >/dev/null 2>&1 & PF_ID=$!
+kubectl port-forward -n apollo-airlines svc/flight   8081:8081 >/dev/null 2>&1 & PF_FL=$!
+kubectl port-forward -n apollo-airlines svc/booking  8082:8082 >/dev/null 2>&1 & PF_BK=$!
+kubectl port-forward -n apollo-airlines svc/search   8083:8083 >/dev/null 2>&1 & PF_SR=$!
+sleep 2
+
+curl --fail -s http://127.0.0.1:8081/api/flights | jq '.flights | length'
+curl --fail -s http://127.0.0.1:8082/readyz
+# Keep these running while testing the UI at http://127.0.0.1:3000, then stop them:
+kill "$PF_FE" "$PF_ID" "$PF_FL" "$PF_BK" "$PF_SR"
 ```
 
-Make a booking in the UI. The request travels frontend → booking → identity and flight → booking-db → notification. Every hop is now a Service name resolved inside the cluster.
+Make a booking in the UI. The request travels frontend → booking → identity and flight → booking-db → notification. Every hop inside the cluster is a `ClusterIP` Service name resolved by CoreDNS.
 
-### Step 8: See self-healing and a rolling update
+### Step 8: See self-healing, rolling updates, config non-reload, and Job failure limits
 
-These are the two behaviours that Stage 1 exists for. Run them once and watch:
+These behaviours show why controllers exist in Stage 1. Run each check once and watch:
 
 ```bash
-# Self-healing: delete a booking Pod and watch a new one appear
+# 1. Self-healing: delete a booking Pod and watch a new one appear
 kubectl delete -n apollo-airlines --wait=false \
   $(kubectl get pod -n apollo-airlines -l app=booking -o name | head -1)
 kubectl get pods -n apollo-airlines -l app=booking -w     # Ctrl-C after 2/2 Running
 
-# Rolling update and rollback: ship a tag that doesn't exist, then undo it
+# 2. Rolling update and rollback: ship a tag that doesn't exist, then undo it
 kubectl set image deploy/search search=apollo11/search:missing-stage1-demo -n apollo-airlines
 kubectl get rs,pods -n apollo-airlines -l app=search      # new RS stuck in ImagePullBackOff, old Pods still serving
-curl -s localhost:30084/readyz                            # still OK
+kubectl port-forward -n apollo-airlines svc/search 8083:8083 >/dev/null 2>&1 & PF_SR=$!
+sleep 2
+curl --fail -s http://127.0.0.1:8083/readyz               # still 200 from the old ReplicaSet
+kill "$PF_SR"
 kubectl rollout undo deploy/search -n apollo-airlines
 kubectl rollout status deploy/search -n apollo-airlines
 ```
 
 - **Self-healing:** the deleted name is gone for good. The ReplicaSet made a *new* Pod to get back to two. That is reconciliation, the idea from Ignition, now doing real work.
 - **The rollout:** changing the image changes the Pod template, so the Deployment creates a second ReplicaSet and scales it up while scaling the old one down. With the default `maxUnavailable` setting, an old Pod is not removed until a new one is Ready. Because the new Pods never become Ready, the old ones keep serving. A bad release stalls instead of causing an outage.
-- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this.
+- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. (`kubectl v1.37+` warns that `rollout undo` does not update the `kubectl.kubernetes.io/last-applied-configuration` annotation on the Deployment; re-running `kubectl apply` on the manifest later restores client-side apply agreement.)
+
+Now verify two controller boundaries that surprise newcomers:
+
+**Break 3 — ConfigMap and Secret `env` mutation does not reload running Pods:** Kubernetes injects `configMapKeyRef` and `secretKeyRef` environment variables only at container start. Mutating the ConfigMap or Secret afterward leaves running Pods with stale values until a rollout replaces them:
+
+```bash
+kubectl patch configmap apollo-airlines-config -n apollo-airlines --type merge -p '{"data":{"STAGE1_ENV_PROBE":"v1"}}'
+kubectl patch secret apollo-airlines-secrets -n apollo-airlines --type merge -p '{"stringData":{"STAGE1_SECRET_PROBE":"s1"}}'
+kubectl apply -n apollo-airlines -f - <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: env-demo, namespace: apollo-airlines}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: env-demo}}
+  template:
+    metadata: {labels: {app: env-demo}}
+    spec:
+      serviceAccountName: frontend
+      containers:
+        - name: env-demo
+          image: redis:7-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "sleep 3600"]
+          env:
+            - {name: DEMO_CFG, valueFrom: {configMapKeyRef: {name: apollo-airlines-config, key: STAGE1_ENV_PROBE}}}
+            - {name: DEMO_SEC, valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: STAGE1_SECRET_PROBE}}}
+EOF
+kubectl rollout status deployment/env-demo -n apollo-airlines --timeout=120s
+ENV_POD=$(kubectl get pod -n apollo-airlines -l app=env-demo -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n apollo-airlines "$ENV_POD" -- printenv DEMO_CFG DEMO_SEC   # v1, s1
+
+kubectl patch configmap apollo-airlines-config -n apollo-airlines --type merge -p '{"data":{"STAGE1_ENV_PROBE":"v2"}}'
+kubectl patch secret apollo-airlines-secrets -n apollo-airlines --type merge -p '{"stringData":{"STAGE1_SECRET_PROBE":"s2"}}'
+kubectl exec -n apollo-airlines "$ENV_POD" -- printenv DEMO_CFG DEMO_SEC   # still v1, s1
+
+kubectl rollout restart deployment/env-demo -n apollo-airlines
+kubectl rollout status deployment/env-demo -n apollo-airlines --timeout=120s
+NEW_ENV_POD=$(kubectl get pod -n apollo-airlines -l app=env-demo -o jsonpath='{.items[0].metadata.name}')
+kubectl exec -n apollo-airlines "$NEW_ENV_POD" -- printenv DEMO_CFG DEMO_SEC   # now v2, s2
+
+kubectl delete deployment env-demo -n apollo-airlines
+kubectl replace -f stages/stage1/k8s/config/configmap.yaml
+kubectl replace -f stages/stage1/k8s/config/secrets.yaml
+```
+
+**Break 4 — Job `backoffLimit: 2` with `restartPolicy: Never`:** A failing Job retries up to `backoffLimit` times (`status.failed` reaches `3`: 1 initial attempt + 2 retries), transitions to `Failed` with reason `BackoffLimitExceeded`, and preserves the failed Pods so `kubectl logs` stays readable:
+
+```bash
+kubectl apply -n apollo-airlines -f - <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: stage1-backoff-lab, namespace: apollo-airlines}
+spec:
+  backoffLimit: 2
+  template:
+    metadata: {labels: {app: stage1-backoff-lab}}
+    spec:
+      serviceAccountName: init-booking-db
+      restartPolicy: Never
+      containers:
+        - name: fail-probe
+          image: postgres:15-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo stage1-backoff-probe >&2; exit 1"]
+EOF
+kubectl wait --for=condition=Failed job/stage1-backoff-lab -n apollo-airlines --timeout=120s
+kubectl describe job stage1-backoff-lab -n apollo-airlines   # Reason: BackoffLimitExceeded, Failed: 3
+kubectl logs job/stage1-backoff-lab -n apollo-airlines       # stage1-backoff-probe
+kubectl delete job stage1-backoff-lab -n apollo-airlines
+```
 
 ## When something looks wrong
 
@@ -227,7 +336,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | Limitation you can see now | Why it hurts | Fixed in |
 |---|---|---|
 | Delete `booking-db`'s Pod and every booking is gone | `emptyDir` lives and dies with the Pod | [Stage 3](./stage-3): PVCs and StatefulSets |
-| Five NodePorts, one per service, plain HTTP | No single front door, no hostnames, no TLS | [Stage 2](./stage-2): DNS, Ingress, Gateway API |
+| `ClusterIP`-only Services (manual `port-forward` per service, plain HTTP) | No external door, no hostnames, no TLS | [Stage 2](./stage-2): DNS, NodePort, Ingress, Gateway API |
 | Everything in one namespace | Apps, UI and databases share one boundary | Stage 2 splits into `apollo-airlines-apps` / `-ui` |
 | Probes are basic; Pods have no resource requests | The scheduler and kubelet are guessing | [Stage 4](./stage-4): probes, requests/limits, PDBs |
 | Thirty YAML files applied by a script | Repeating values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
@@ -241,7 +350,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | Unit of deployment | Compose service | Bare Pod | **Deployment** |
 | Recovery | `restart:` on one host | None | **ReplicaSet replaces Pods** |
 | Service discovery | Docker DNS | Pod IP only | **Service + cluster DNS** |
-| External access | `ports:` | `kubectl port-forward` | **NodePort** |
+| External access | `ports:` | `kubectl port-forward` | **`ClusterIP` + `kubectl port-forward`** |
 | Config / secrets | `environment:` | Inline in `pod.yaml` | **ConfigMap / Secret** |
 | Data | Named volume | — | **`emptyDir` (ephemeral)** |
 
@@ -261,7 +370,7 @@ They only look; nothing in them changes Apollo. Come back here when you are done
 ## Clean up
 
 ```bash
-bash stages/stage1/scripts/verify.sh      # optional: the full automated check
+bash stages/stage1/scripts/verify.sh      # optional: runs all 197 checks (ClusterIP, seed, rollout, env non-reload, backoffLimit)
 bash stages/stage1/scripts/teardown.sh
 kubectl get ns apollo-airlines            # NotFound
 kubectl config set-context --current --namespace=default  # reset context namespace if altered during Flight Deck
@@ -278,4 +387,4 @@ The kind cluster stays for Stage 2.
 - Why config and secrets are separate objects, and what a Secret does *not* protect.
 - Why booking's data disappears when its database Pod is replaced.
 
-**Next:** if you skipped it, take the [flight deck](./flight-deck/kubectl-zero-to-hero) first. Then [Stage 2: Guidance](./stage-2) replaces five NodePorts with names, hostnames and a real front door.
+**Next:** if you skipped it, take the [flight deck](./flight-deck/kubectl-zero-to-hero) first. Then [Stage 2: Guidance](./stage-2) takes these `ClusterIP` Services through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.

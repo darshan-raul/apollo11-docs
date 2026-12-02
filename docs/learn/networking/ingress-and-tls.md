@@ -1,59 +1,70 @@
 ---
 title: "Ingress and TLS"
-description: "Ingress is rules, the controller is the proxy; how Traefik is wired into Apollo, where TLS terminates, how a client decides to trust a certificate, and how to read and break it."
+description: "How Ingress separates HTTP routing rules from the Traefik v3 proxy, how Apollo wires Traefik RBAC, DaemonSet, and Ingresses, and how TLS SNI, SAN verification, and dual-namespace Secrets behave."
 ---
 
 # Ingress and TLS
 
 *Stage 2 · Guidance*
 
-**You will be able to:** separate Ingress rules from the proxy that applies them, read every object that makes Apollo's Traefik edge work, trace where TLS ends, explain what a self-signed certificate cannot prove, and diagnose a failure from the symptom alone.
+:::info[What you will learn]
+- Why Layer 4 `NodePort` breaks down at scale and how `Ingress`, `IngressClass`, and an Ingress controller separate API routing rules from the running reverse proxy.
+- How Apollo wires Traefik `v3.1` across five manifests in Stage 2 Substage 3 (`03-traefik-ingress-tls`), why it runs as a `DaemonSet` pinned to `apollo11-control-plane`, and how it routes directly to Pod IPs via `EndpointSlice`.
+- How TLS Server Name Indication (SNI), X.509 `subjectAltName` (`*.apollo.local`), and client `--cacert` verification work—and how `apollo-tls-secret` vs. `apollo-edge-tls` ownership evolves across Stages 2–7.
+- How to inspect `Ingress` schemas with `kubectl explain`, verify positive and exit-code-`60` negative TLS checks, and reproduce `TRAEFIK DEFAULT CERT` by deleting `apollo-tls-secret` in both namespaces.
+:::
 
-With NodePort, every service needs its own port number: flight on 30081, booking on 30082. Passengers should not need to know that. Yet every HTTP request already carries a `Host` header with the hostname it was meant for (`flight.apollo.local`). One proxy listening on the standard ports 80 and 443 can read that header and choose the right backend itself.
+## Why NodePort breaks down at L7—and how Ingress splits rules from the proxy
 
-Two more problems arrive at the same time:
+With `NodePort` (Substage 2), every exposed service demands its own TCP port (`30080`–`30084`), and exposing a sixth service requires editing `kind-config.yaml` and recreating the cluster. Worse, `kube-proxy` operates at Layer 4: it forwards TCP connections without inspecting HTTP `Host` headers, URL paths, or TLS handshakes.
 
-- **Encryption.** Passwords and bearer tokens cross this edge. Someone has to hold a certificate and private key, and it should not be baked into every application image.
-- **Ownership.** Six services and a frontend would each need their own TLS code if the edge did not do it once, centrally.
+Every HTTP request already carries a `Host` header (for example, `Host: flight.apollo.local`), and every HTTPS handshake carries an unencrypted **Server Name Indication (SNI)** hostname in its TLS `ClientHello`. A single Layer 7 reverse proxy listening on ports `80` and `443` can multiplex all Apollo hostnames through one edge and terminate TLS centrally so backend Pods do not manage certificates or private keys.
 
-An Ingress controller solves all three at the one place every request already passes through.
+Kubernetes models this separation across three distinct objects:
 
-## Rules versus the proxy that reads them
+- **`Ingress` (`networking.k8s.io/v1`):** Declarative routing configuration persisted in `etcd` (*"route `flight.apollo.local/` to `Service/flight:8081`"*). An `Ingress` starts no process and allocates no ports on its own.
+- **`IngressClass` (`networking.k8s.io/v1`):** Cluster-scoped claim record (`spec.controller: traefik.io/ingress-controller`) identifying which controller reconciles Ingresses naming `ingressClassName: traefik`.
+- **Ingress controller (Traefik `v3.1`):** An external Pod running in `kube-system` that watches `Ingress`, `IngressClass`, `Service`, `EndpointSlice`, and `Secret` objects via the Kubernetes API and compiles them into live reverse-proxy routes.
 
-Picture a hotel receptionist. Guests all arrive at one front desk and say which room they want; the receptionist directs them. Two separate things exist: the **guest list and room map** (the rules) and **the receptionist** (the one who acts on them).
-
-- An **Ingress** is only the rules: "host `flight.apollo.local` goes to Service `flight` on 8081."
-- An **Ingress controller** (Traefik, NGINX, …) is the running proxy that reads Ingress objects and configures itself from them.
-- An **IngressClass** is the name tag that says which controller owns which Ingress, because a cluster can run more than one.
-
-An Ingress with no controller does nothing. It is accepted by the API server, stored in etcd, and never acted on. This is the single most common reason a new Ingress "doesn't work".
+If you apply an `Ingress` with no running controller (or a mismatched `ingressClassName`), `kube-apiserver` stores the object in `etcd`, `kubectl get ingress` shows it as present, and zero traffic routes.
 
 ```mermaid
 flowchart LR
-  B["Browser Host: flight.apollo.local"] -->|HTTPS :30443| T[Traefik]
-  T -.reads.-> I[Ingress: flight.apollo.local → flight:8081]
-  T --> S[flight Service] --> P[flight Pod]
+  B["Client (SNI + Host: flight.apollo.local)"] -->|"HTTPS :30443 (TLS terminates)"| T["Traefik v3.1 Pod<br/>(control-plane DaemonSet)"]
+  T -.->|"watches API"| I["Ingress: flight<br/>ingressClassName: traefik"]
+  T -->|"plain HTTP to Pod IP<br/>via EndpointSlice"| P["flight Pod (:8081)"]
 ```
 
-## The four pieces Apollo installs
+## How Apollo wires Traefik v3 (five manifests)
 
 *Source: `stages/stage2/k8s/substages/03-traefik-ingress-tls/`*
 
-Traefik is not built into Kubernetes. Apollo installs it from five manifests, and each one answers a different question:
+Traefik is not built into Kubernetes. Substage 3 installs five resource files (plus a certificate generator script), each serving one specific role:
 
-| File | Object(s) | Question it answers |
+| File | Object(s) | Operational role |
 |---|---|---|
-| `00-traefik-rbac-and-class.yaml` | ServiceAccount, ClusterRole, ClusterRoleBinding, IngressClass | May Traefik read Ingresses, and which Ingresses are its own? |
-| `01-traefik-daemonset.yaml` | DaemonSet | What process actually runs, and on which node? |
-| `01b-traefik-service.yaml` | Service (NodePort) | How does traffic from outside the cluster reach it? |
-| `02-ingress-frontend.yaml`, `03-ingress-apps.yaml` | Ingress ×5 | What are the routing rules? |
-| `generate-certs.sh` | Secret `apollo-tls-secret` | What certificate does it present? |
+| `00-traefik-rbac-and-class.yaml` | `ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`, `IngressClass` | Grants Traefik read/watch permission across namespaces and registers `ingressClassName: traefik`. |
+| `01-traefik-daemonset.yaml` | `DaemonSet` (`kube-system/traefik`) | Runs `traefik:v3.1` on `apollo11-control-plane` where `kind` port mappings arrive. |
+| `01b-traefik-service.yaml` | `Service` (`kube-system/traefik`, `NodePort`) | Maps host ports `30080`/`30443` to Traefik's non-root ports `8000`/`8443` (replaced by `LoadBalancer` in Substage 4). |
+| `02-ingress-frontend.yaml`, `03-ingress-apps.yaml` | Five `Ingress` objects | Defines hostnames, paths, target Services, and `apollo-tls-secret` references. |
+| `generate-certs.sh` | `Secret/apollo-tls-secret` (in both namespaces) | Generates a self-signed `*.apollo.local` X.509 certificate and stores `tls.crt`/`tls.key`. |
 
-### Permission: RBAC and the IngressClass
+### RBAC permissions and `IngressClass` (`00-traefik-rbac-and-class.yaml`)
 
-Traefik is a program that *watches the Kubernetes API*. To do that it needs read access, which is granted to its ServiceAccount through a ClusterRole:
+Traefik watches cluster-wide API state across both `apollo-airlines-apps` and `apollo-airlines-ui`, which is why it uses a `ClusterRole` and `ClusterRoleBinding` rather than a single-namespace `Role`:
 
 ```yaml
+# stages/stage2/k8s/substages/03-traefik-ingress-tls/00-traefik-rbac-and-class.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: traefik
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: traefik
 rules:
   - apiGroups: [""]
     resources: ["services", "endpoints", "secrets", "nodes"]
@@ -61,16 +72,27 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingressclasses", "ingresses"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses/status"]
+    verbs: ["update"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
-```
-
-Read it as a shopping list of what the proxy needs to do its job: Ingresses (the rules), Services and EndpointSlices (where to send traffic), and **Secrets** (the certificate). A ClusterRole rather than a namespaced Role is needed because Apollo's Ingresses live in two namespaces, `apollo-airlines-apps` and `apollo-airlines-ui`.
-
-The IngressClass is one line of substance:
-
-```yaml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: traefik
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: traefik
+subjects:
+  - kind: ServiceAccount
+    name: traefik
+    namespace: kube-system
+---
+apiVersion: networking.k8s.io/v1
 kind: IngressClass
 metadata:
   name: traefik
@@ -78,14 +100,27 @@ spec:
   controller: traefik.io/ingress-controller
 ```
 
-Every Apollo Ingress says `ingressClassName: traefik`, which is how Traefik knows to claim it.
+Notice `endpointslices` (`discovery.k8s.io`) and `secrets`: Traefik needs `secrets` to load TLS certificates and private keys, `ingresses/status` (`update`) to publish its load-balancer address onto `Ingress.status`, and `endpointslices` because Traefik proxies directly to ready Pod IPs rather than bouncing through `ClusterIP` `iptables` rules.
 
-### The proxy itself: a DaemonSet on the control-plane node
+### Control-plane `DaemonSet` (`01-traefik-daemonset.yaml`) and `Service` (`01b-traefik-service.yaml`)
 
 ```yaml
+# stages/stage2/k8s/substages/03-traefik-ingress-tls/01-traefik-daemonset.yaml
+apiVersion: apps/v1
 kind: DaemonSet
+metadata:
+  name: traefik
+  namespace: kube-system
+  labels:
+    app: traefik
 spec:
+  selector:
+    matchLabels:
+      app: traefik
   template:
+    metadata:
+      labels:
+        app: traefik
     spec:
       serviceAccountName: traefik
       nodeSelector:
@@ -100,18 +135,26 @@ spec:
             - --entrypoints.web.address=:8000
             - --entrypoints.websecure.address=:8443
             - --entrypoints.websecure.http.tls=true
+            - --log.level=INFO
+            - --accesslog=true
+          ports:
+            - name: web
+              containerPort: 8000
+            - name: websecure
+              containerPort: 8443
+          resources:
+            requests:
+              cpu: 100m
+              memory: 50Mi
 ```
 
-Three choices here are worth understanding rather than copying:
-
-- **`--providers.kubernetesingress`** is the line that turns on "read Ingress objects". Without it Traefik would start, listen, and have no routes.
-- **Two entrypoints.** `web` on 8000 is plain HTTP; `websecure` on 8443 speaks TLS. Traefik listens on high ports inside the container so it need not run as root. The standard-looking 80/443 appear one layer out, on the Service.
-- **DaemonSet pinned to the control-plane node.** `nodeSelector` plus a tolerations rule that accepts every taint puts exactly one Traefik Pod on the control-plane node. In kind that is the node whose ports Docker publishes to your laptop, so the proxy has to run there for `localhost:30443` to arrive at it.
-
-### The way in: a NodePort Service
-
 ```yaml
+# stages/stage2/k8s/substages/03-traefik-ingress-tls/01b-traefik-service.yaml
+apiVersion: v1
 kind: Service
+metadata:
+  name: traefik
+  namespace: kube-system
 spec:
   type: NodePort
   selector:
@@ -127,17 +170,18 @@ spec:
       nodePort: 30443
 ```
 
-Read each port as a translation: the Service's own `port: 443` is for in-cluster callers, `targetPort: 8443` is where Traefik really listens, and `nodePort: 30443` is what your laptop uses through kind's port mapping. So `https://…:30443` becomes Traefik's `websecure` entrypoint. This is the same two-hop path described in [NodePort and LoadBalancer](./nodeport-and-loadbalancer).
+Three design details explain why this works in `kind`:
 
-:::note
-Substage 4 adds a `traefik-loadbalancer-svc.yaml` that swaps this for `type: LoadBalancer` so MetalLB gives Traefik a real IP. The Ingress objects do not change at all; only the way *in* to the proxy does. That is the point of separating rules from proxy.
-:::
+- **Why a `DaemonSet` pinned to `control-plane`:** `stages/ignition/kind-config.yaml` maps host ports `30080` and `30443` only onto `apollo11-control-plane`. Using `nodeSelector: {node-role.kubernetes.io/control-plane: ""}` together with `tolerations: [{operator: Exists}]` overrides the control-plane `NoSchedule` taint and pins one Traefik Pod onto that exact node, ensuring traffic enters the proxy without an extra cross-node hop.
+- **Unprivileged container ports (`8000`/`8443`):** Traefik binds high ports inside the container so it does not require `CAP_NET_BIND_SERVICE` or root privileges; `01b-traefik-service.yaml` translates `port: 80` / `443` and `nodePort: 30080` / `30443` down to `8000` / `8443` (following the two-hop path in [NodePort and host port mapping](./nodeport)).
+- **`--providers.kubernetesingress`:** Enables the standard `networking.k8s.io/v1` Ingress provider (Stage 2 deliberately omits Traefik's CRD provider and dashboard; see `stages/stage2/NOTES.md`). In Substage 4, `traefik-loadbalancer-svc.yaml` swaps only `01b-traefik-service.yaml` to `type: LoadBalancer` while all five `Ingress` objects stay untouched.
 
-## Reading an Ingress
+## Reading an Ingress and inspecting schemas
 
 *Source: `stages/stage2/k8s/substages/03-traefik-ingress-tls/03-ingress-apps.yaml`*
 
 ```yaml
+# stages/stage2/k8s/substages/03-traefik-ingress-tls/03-ingress-apps.yaml (booking excerpt)
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -162,49 +206,45 @@ spec:
                   number: 8082
 ```
 
-| Field | Meaning |
-|---|---|
-| `ingressClassName: traefik` | Which controller owns this Ingress |
-| `rules[].host` | The `Host` header to match |
-| `paths[].path` and `pathType: Prefix` | `/` with `Prefix` matches every path below it |
-| `backend.service` | Target Service and port. It is a **Service**, never a Pod |
-| `tls[].hosts` | Hostnames the certificate is meant to cover |
-| `tls[].secretName` | Secret holding `tls.crt` and `tls.key`, **in the Ingress's own namespace** |
+Apollo deploys five Ingresses following this exact template: `identity` (`8080`), `flight` (`8081`), `booking` (`8082`), and `search` (`8083`) in `apollo-airlines-apps`, plus `frontend` (`3000`) in `apollo-airlines-ui` (`02-ingress-frontend.yaml`).
 
-Apollo has five Ingresses (identity, flight, booking and search in `apollo-airlines-apps`; frontend in `apollo-airlines-ui`). They follow one pattern, so once you can read one you can read them all. Notice there are *two copies* of `apollo-tls-secret`, one per namespace: an Ingress can only reference a Secret next to it, so `generate-certs.sh` creates the same certificate in both.
+To verify the `Ingress` and `IngressClass` schema directly against your cluster:
 
-### How a request is matched
+```bash
+kubectl explain ingress.spec
+kubectl explain ingress.spec.rules.http.paths
+kubectl explain ingressclass.spec
+```
 
-1. The connection arrives on an entrypoint (`web` or `websecure`).
-2. For HTTPS, Traefik picks a certificate using the TLS **SNI** name the client sent in its handshake. This happens *before* any HTTP is read.
-3. Traefik reads the `Host` header and the path, and picks the best-matching rule.
-4. The rule's backend names a Service. Traefik reads that Service's EndpointSlices and sends the request to a ready Pod.
+### How Traefik matches a request
 
-Notice that step 4 does not use the Service's ClusterIP at all. Traefik talks to Pod IPs directly, which is why its ClusterRole includes `endpointslices`. See [Service control path and packet path](./service-control-and-data-paths) for how those lists are built.
+1. TCP arrives at `web` (`:8000`) or `websecure` (`:8443`).
+2. On `websecure`, Traefik reads the **SNI** hostname in the unencrypted TLS `ClientHello` **before** any HTTP bytes are decrypted, selects the matching certificate from its loaded Secret pool, and completes the TLS handshake.
+3. Traefik decrypts the HTTP request, matches the `Host` header and URL `path` (`pathType: Prefix`) against reconciled `Ingress` rules, and selects the backend `Service`.
+4. Traefik resolves the target `Service`'s `EndpointSlice` (from [Service control path and packet path](./service-control-and-data-paths)) and sends plain HTTP directly to a ready Pod IP.
 
-## TLS termination
+## TLS termination, X.509 SAN matching, and Secret ownership
 
-TLS is the encryption behind HTTPS. **Terminating** TLS means the encrypted connection ends at the proxy, which holds the certificate and private key (loaded from a Kubernetes Secret). From there the proxy forwards the request to the Service in plain HTTP.
+Terminating TLS at the proxy means the encrypted tunnel ends at Traefik; backend Pods receive plain HTTP inside the cluster network:
 
 ```mermaid
 sequenceDiagram
-  participant B as Browser
-  participant P as Proxy
-  participant S as TLS Secret
-  participant F as flight Service
-  S-->>P: certificate + key
-  B->>P: HTTPS (encrypted)
-  Note over P: TLS ends here
-  P->>F: plain HTTP
+  participant C as Client (curl / browser)
+  participant T as Traefik v3 (websecure :8443)
+  participant S as Secret (apollo-tls-secret)
+  participant B as booking Pod (:8082)
+  S-->>T: Loads tls.crt + tls.key
+  C->>T: TLS ClientHello (SNI: booking.apollo.local)
+  T-->>C: ServerHello + Certificate (SAN: *.apollo.local)
+  Note over C: Verifies signature (CA), SAN match, and dates
+  C->>T: Encrypted HTTP GET /readyz (Host: booking.apollo.local)
+  Note over T: Decrypts TLS
+  T->>B: Plain HTTP GET /readyz (via EndpointSlice Pod IP)
 ```
 
-So TLS protects only the browser → proxy leg in Stage 2. If the Secret is missing or invalid, Traefik falls back to its own default certificate (`CN=TRAEFIK DEFAULT CERT`) instead of dropping the connection, which means the application is fine but the certificate is wrong.
-
-### Where the certificate comes from
+### How `generate-certs.sh` builds the wildcard certificate
 
 *Source: `stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh`*
-
-There is no certificate authority in the loop. The script makes one certificate with `openssl` and stores it as a Secret:
 
 ```bash
 openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
@@ -213,174 +253,195 @@ openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
   -addext 'subjectAltName=DNS:*.apollo.local,DNS:apollo.local'
 ```
 
-Pick out what matters:
+- **Self-signed (`-x509`):** Signed by its own private key rather than a public CA. Fixed 365-day validity; no automatic rotation unless you pass `--rotate` to `generate-certs.sh`.
+- **`subjectAltName` overrides `CN`:** Modern TLS stacks (Go, OpenSSL/curl, Chrome, Firefox) ignore the legacy `Common Name` (`/CN=`) and validate hostnames strictly against `subjectAltName` (`SAN`).
+- **Single-label wildcard:** `DNS:*.apollo.local` matches `booking.apollo.local` and `identity.apollo.local`, but **not** multi-label subdomains (`a.b.apollo.local`) and **not** the apex name `apollo.local` (which is why `DNS:apollo.local` is listed separately).
 
-- `-x509` produces a certificate directly, signed by its own key. That is what **self-signed** means.
-- `-days 365` is a fixed expiry. Nothing renews it.
-- `subjectAltName=DNS:*.apollo.local` is the list of names the certificate is valid for. Modern clients check this field, not the `CN`.
-- The wildcard is why one certificate covers `identity.`, `flight.`, `booking.`, `search.` and `frontend.apollo.local`. It does **not** cover `apollo.local` itself, which is why that name is added separately.
+### How a client verifies trust (positive and exit-code-`60` checks)
 
-The Secret is created with `kubectl create secret tls`, which enforces the shape Ingress expects: exactly the keys `tls.crt` and `tls.key`. The script also refuses to run unless your context is a kind cluster, and re-running it leaves existing Secrets alone unless you pass `--rotate`.
+TLS encryption without trust proves nothing—an attacker can encrypt with a fake certificate. On every TLS handshake, a verifying client checks three invariants:
 
-## How a client decides to trust a certificate
+1. **Signature chain:** Signed by a CA in the client's trust store (for a self-signed cert, the leaf certificate itself is its own trust anchor).
+2. **Hostname (`SAN`):** Requested hostname matches an entry in `subjectAltName`.
+3. **Validity window:** Current time falls between `NotBefore` and `NotAfter`.
 
-Encryption alone isn't the point of TLS. An attacker can encrypt too. The client also needs to know it's talking to the *real* `booking.apollo.local`. It checks three things:
-
-1. **Signature:** the certificate is signed by an authority (CA) the client already trusts. Browsers and operating systems ship a list of public CAs.
-2. **Name:** the hostname you asked for is listed in the certificate. Apollo's is valid for `*.apollo.local`, so `untrusted.apollo.invalid` fails.
-3. **Dates:** it hasn't expired.
-
-Apollo's local certificate is **self-signed**: no public CA signed it, so by default nothing trusts it. You have two options:
-
-- **Turn checking off** (`curl -k`). That proves only that a TLS port answered, not that it's the right server.
-- **Add the certificate to the client's trust** (`curl --cacert /tmp/apollo-ca.crt`). Now all three checks run for real. This is what Stage 2's `verify-tls.sh` does.
-
-A self-signed certificate is its own CA, so trusting it means handing curl a copy of the certificate and saying "this one, and only this one". `verify-tls.sh` reads it straight out of the Secret:
+`curl -k` disables checks 1 and 2 and only proves something spoke TLS. To verify TLS properly, extract the public certificate from the Secret into a temporary CA file (`mktemp`) and pass `--cacert`:
 
 ```bash
-kube -n apollo-airlines-apps get secret "$SECRET_NAME" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CA_FILE"
+CA_FILE=$(mktemp)
+kubectl -n apollo-airlines-apps get secret apollo-tls-secret \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CA_FILE"
+
+# Positive check: valid SAN (*.apollo.local) + matching trust anchor -> HTTP 200
+curl -sS --cacert "$CA_FILE" --resolve "flight.apollo.local:30443:127.0.0.1" \
+  https://flight.apollo.local:30443/readyz
+
+# Negative check: hostname absent from SAN -> curl exits 60
+curl -sS --max-time 15 --cacert "$CA_FILE" --resolve "untrusted.apollo.invalid:30443:127.0.0.1" \
+  https://untrusted.apollo.invalid:30443/healthz || echo "exit=$?"
+
+rm -f "$CA_FILE"
 ```
 
-It then proves the checks are real by asking for a name the certificate does not cover and requiring curl to exit with code 60 (certificate verification failed):
+Expected output:
 
-```bash
-curl -sS --max-time 15 --cacert "$CA_FILE" --resolve "untrusted.apollo.invalid:443:$IP" \
-  https://untrusted.apollo.invalid/healthz
+```text
+{"status":"ok"}
+curl: (60) SSL: no alternative certificate subject name matches target host name 'untrusted.apollo.invalid'
+exit=60
 ```
 
-A test that can only pass is not a test. This negative case is what makes the positive ones mean something.
+### TLS Secret ownership across Stages 2–7
 
-In production, a public CA (often through cert-manager and Let's Encrypt) signs the certificate, so every client already trusts it, and renewal is automatic.
+*Source: `Apollo11/docs/local-https.md`*
 
-## What a local self-signed certificate does not give you
+An `Ingress` can only reference a `Secret` in its **own** namespace (`apollo-airlines-apps` or `apollo-airlines-ui`), whereas Envoy Gateway (`Gateway`) centralizes TLS in `apollo-airlines-apps`, and Stages 5–7 rename the Secret to separate runtime certificates from Helm/Kustomize release ownership:
 
-| Missing | Effect |
-|---|---|
-| Browser trust | Warnings; you must supply the CA yourself (`curl --cacert`) |
-| Renewal | Fixed expiry, no automatic issuing |
-| Proxy → Pod encryption | Needs mTLS, which is out of scope here |
-| Proof from `curl -k` | `-k` disables verification, so it proves only that a TLS port answered |
-| Per-team or per-host keys | One wildcard key is copied into two namespaces; anyone who can read either Secret holds the key for every host |
+| Stage Scope | Controller | Secret Name | Namespace(s) | Ownership |
+|---|---|---|---|---|
+| **Stage 2 Substage 3–4** (`03-traefik-ingress-tls`, `04-metallb`) | Traefik Ingress | `apollo-tls-secret` | `apollo-airlines-apps` **and** `apollo-airlines-ui` | Created by `generate-certs.sh` |
+| **Stage 2 Substage 5 – Stage 4** | Envoy Gateway | `apollo-tls-secret` | `apollo-airlines-apps` | Created by `generate-certs.sh` |
+| **Stages 5–7** (`helm` / `kustomize`) | Envoy Gateway | `apollo-edge-tls` | `apollo-airlines-apps` | Runtime-generated outside Helm/Kustomize release ownership (`generate-certs.sh`) |
+| **Stage 5 Optional Argo CD (Substage 5B)** | Envoy Gateway | `apollo-edge-tls` | `apollo-airlines-{dev,staging,prod}-{apps,ui}` | Pre-created per tenant by `argocd/scripts/bootstrap.sh` |
 
-That last row matters beyond Apollo. A Secret is only base64-encoded, not encrypted by default, so who may `get secrets` is the real boundary around the private key.
+### What Ingress and self-signed TLS do NOT do
 
-## Reading failures at the edge
-
-The symptom tells you which layer to look at. Work from the outside in:
-
-| Symptom | Layer | First thing to check |
+| Boundary | What Ingress / self-signed TLS does NOT do | Layer or pattern that handles it |
 |---|---|---|
-| Connection refused on `:30443` | Reaching the proxy | Is the Traefik Pod running? Does kind map the port? |
-| Wrong certificate issuer | The TLS Secret is missing or invalid | `kubectl get secret apollo-tls-secret -n <ns>` |
-| Certificate name mismatch | You used a host the certificate does not list | `subjectAltName`, and your `--resolve` or `Host` |
-| 404 from the proxy | No rule matched the host or path; the backend was never contacted | Ingress `host`, `ingressClassName`, namespace |
-| 502 / 503 | A rule matched but the backend has no ready endpoint | The Service's EndpointSlice |
-| 200 but wrong page | A different rule matched than you expected | Overlapping hosts and paths |
+| **Built-in proxy or IP allocation** | Creating an `Ingress` does not start a proxy or allocate an external IP; it requires an Ingress controller + `NodePort`/`LoadBalancer`. | Traefik `DaemonSet` + `Service` ([MetalLB](./metallb-and-loadbalancer)) |
+| **Role separation & typed extensions** | `Ingress` mixes platform TLS/entry config with app routes in one object and pushes redirects/canary weights into untyped annotations. | [Gateway API](./gateway-api) (`Gateway`, `HTTPRoute`, `RequestRedirect`) |
+| **Cross-namespace TLS Secret sharing** | An `Ingress` cannot reference `tls.secretName` in another namespace; `apollo-tls-secret` must be duplicated into both `apps` and `ui`. | `Gateway` listener `certificateRefs` (or `ReferenceGrant`) |
+| **Proxy-to-Pod encryption (mTLS)** | Edge TLS termination decrypts at Traefik; Pod-to-Pod and proxy-to-Pod hops remain plain HTTP. | Service mesh (e.g., Linkerd mTLS, Stage 10 optional) |
+| **OS/browser trust & auto-renewal** | Self-signed OpenSSL certificates expire after 365 days and trigger browser warnings unless trusted manually. | `cert-manager` + Let's Encrypt / internal PKI in production |
 
-Notice the useful asymmetry: **404 means Traefik answered for itself, 502/503 means it tried your backend and failed.** One narrows the problem to routing rules, the other to the application.
+## Lab: inspect Traefik routing and break TLS across both namespaces
 
-## Try it
+Deploy Stage 2 Substage 3 (`./stages/stage2/scripts/apply.sh --substage 3 --skip-build` if HTTP images are built, or omit `--skip-build`):
 
 ```bash
-curl -kv --resolve flight.apollo.local:30443:127.0.0.1 https://flight.apollo.local:30443/readyz 2>&1 | grep -E 'issuer|subject|expire'
-kubectl describe secret apollo-tls-secret -n apollo-airlines-apps
-kubectl get ingress -n apollo-airlines-apps
+./stages/stage2/scripts/apply.sh --substage 3 --skip-build
 ```
 
-- The first command shows who issued the certificate the proxy presented.
-- The second shows the Secret's keys and sizes without printing the key itself.
-- The third lists each Ingress with its class and hosts.
-
-Next, look at it from Traefik's side:
+### 1. Inspect IngressClass, DaemonSet, Ingresses, and Host routing
 
 ```bash
 kubectl get ingressclass
-kubectl get daemonset traefik -n kube-system
-kubectl logs -n kube-system daemonset/traefik --tail=20
-kubectl get ingress -A -o wide
-```
-
-- Traefik's access log is on (`--accesslog=true`), so each request you make appears here with the host, path and status. This is the quickest way to see whether a request reached the proxy at all.
-
-Then confirm routing is by `Host` header, over plain HTTP on the `web` entrypoint:
-
-```bash
+kubectl get daemonset traefik -n kube-system -o wide
+kubectl get ingress -A
 curl -s -H "Host: identity.apollo.local" http://localhost:30080/healthz
-curl -s -H "Host: flight.apollo.local"   http://localhost:30080/healthz
 curl -si -H "Host: nothing.apollo.local" http://localhost:30080/healthz | head -n 1
+curl -kv --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep -E 'subject:|HTTP/'
 ```
 
-- The same address and port answer differently depending only on the header. The third request matches no rule and returns Traefik's own 404.
+Expected output:
 
-## Try breaking it
+```text
+NAME      CONTROLLER                      PARAMETERS   AGE
+traefik   traefik.io/ingress-controller   <none>       3m
+
+NAME      DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR                             IMAGES
+traefik   1         1         1       1            1           node-role.kubernetes.io/control-plane=    traefik:v3.1
+
+NAMESPACE              NAME       CLASS     HOSTS                    ADDRESS   PORTS     AGE
+apollo-airlines-apps   booking    traefik   booking.apollo.local               80, 443   3m
+apollo-airlines-apps   flight     traefik   flight.apollo.local                80, 443   3m
+apollo-airlines-apps   identity   traefik   identity.apollo.local              80, 443   3m
+apollo-airlines-apps   search     traefik   search.apollo.local                80, 443   3m
+apollo-airlines-ui     frontend   traefik   frontend.apollo.local              80, 443   3m
+
+{"status":"ok"}
+HTTP/1.1 404 Not Found
+*  subject: CN=*.apollo.local
+< HTTP/2 200
+```
+
+Notice the useful diagnostic split: `nothing.apollo.local` returns Traefik's own `404 Not Found` (no Ingress rule matched, no backend touched), whereas a matched host whose Service has 0 ready endpoints returns `503 Service Unavailable`. You can confirm incoming requests in Traefik's access log with `kubectl logs -n kube-system daemonset/traefik --tail=20`.
+
+### 2. Break: delete `apollo-tls-secret` in BOTH namespaces
 
 *Source: `stages/stage2/k8s/substages/03-traefik-ingress-tls/README.md`*
 
-Predict first, then run. Delete the certificate Secret in one namespace:
+Why **both** namespaces? Traefik pools every TLS certificate it reads from `Ingress` objects across all watched namespaces. Because `apollo-airlines-ui/apollo-tls-secret` holds the exact same `*.apollo.local` wildcard certificate as `apollo-airlines-apps/apollo-tls-secret`, deleting only `apollo-airlines-apps/apollo-tls-secret` leaves `CN=*.apollo.local` active in Traefik's store! Delete the Secret in **both** namespaces to trigger fallback:
 
 ```bash
 kubectl delete secret apollo-tls-secret -n apollo-airlines-apps
+kubectl delete secret apollo-tls-secret -n apollo-airlines-ui
 curl -k -v --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep "subject:"
 ```
 
-What do you expect? The service is untouched, its Pods are Ready, and the Ingress still exists. Yet the certificate subject is no longer `CN=*.apollo.local`: Traefik now presents `TRAEFIK DEFAULT CERT`. The failure is entirely in the edge's configuration, and nothing about the application changed.
+Expected output:
 
-Notice also the blast radius. Only hosts whose Ingress lives in `apollo-airlines-apps` are affected; `frontend.apollo.local` has its own copy of the Secret in `apollo-airlines-ui` and keeps working.
+```text
+secret "apollo-tls-secret" deleted
+secret "apollo-tls-secret" deleted
+*  subject: CN=TRAEFIK DEFAULT CERT
+```
 
-Recover by re-running the script, which recreates only what is missing:
+Traefik did not drop the TCP connection—instead, it fell back to `CN=TRAEFIK DEFAULT CERT`. Plain `curl -k` still succeeds while any verifying client (`curl --cacert`) rejects the handshake with exit code `60`.
+
+### 3. Recover: regenerate Secrets and prove `CN=*.apollo.local` is restored
+
+Re-run `generate-certs.sh` (which recreates both missing Secrets) and verify the restored subject and `--cacert` response:
 
 ```bash
 ./stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh
+curl -k -v --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep "subject:"
 ```
 
-Then confirm the subject is `CN=*.apollo.local` again.
+Expected output:
+
+```text
+*  subject: CN=*.apollo.local
+```
+
+## Diagnosing edge Ingress and TLS failures
+
+| Symptom | Layer | First command to run | Fix |
+|---|---|---|---|
+| `Connection refused` on `:30080` or `:30443` | Reaching Traefik (`NodePort` / `DaemonSet`) | `kubectl get pods -n kube-system -l app=traefik -o wide` | Ensure Traefik Pod is `1/1` on `apollo11-control-plane` and `01b-traefik-service.yaml` owns `30080`/`30443`. |
+| `subject: CN=TRAEFIK DEFAULT CERT` | Missing TLS Secret in all referenced namespaces | `kubectl get secret -A --field-selector metadata.name=apollo-tls-secret` | Run `generate-certs.sh` to recreate `apollo-tls-secret`. |
+| `curl` exits `60` (`no alternative certificate subject name matches`) | Hostname absent from certificate `SAN` | `openssl x509 -noout -ext subjectAltName < cert.crt` | Use a `*.apollo.local` hostname or add the hostname to `subjectAltName`. |
+| `404 Not Found` from Traefik | No `Ingress` rule matched `Host` / `path` | `kubectl get ingress -A` and `kubectl get ingressclass` | Verify `ingressClassName: traefik` and exact `rules[].host` spelling. |
+| `502` / `503` from Traefik | Rule matched, backend Service has 0 ready endpoints | `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>` | Fix backend Pod `/readyz` readiness or `backend.service.port.number`. |
 
 ## Common misconceptions
 
-- **"An Ingress is a proxy."** It is configuration.
-- **"HTTPS means the whole path is encrypted."** Only up to the TLS-terminating proxy.
-- **"`curl -k` working means TLS is correct."** It skips the checks that matter.
-- **"The Ingress routes to Pods."** It routes to a Service port; endpoints are looked up from there.
-- **"A wildcard certificate covers every name."** It covers one label: `*.apollo.local` matches `booking.apollo.local` but not `a.b.apollo.local` and not bare `apollo.local`.
-- **"Creating an Ingress is enough."** Without a controller whose class matches, nothing reads it.
-- **"A missing Secret makes HTTPS fail."** Traefik keeps serving, with the wrong certificate. Clients that verify will fail; clients using `-k` will not notice.
+- **"An `Ingress` is a reverse proxy."** False. An `Ingress` is API configuration in `etcd`; the Ingress controller (`traefik` Pod) is the proxy process.
+- **"Deleting `apollo-tls-secret` in `apollo-airlines-apps` alone forces Traefik to fall back to `TRAEFIK DEFAULT CERT`."** False. Traefik pools certificates across namespaces, and `apollo-airlines-ui/apollo-tls-secret` contains the same `*.apollo.local` wildcard; both Secrets must be removed to trigger the default certificate.
+- **"`curl -k` returning 200 proves TLS is configured correctly."** False. `-k` disables CA trust and SAN hostname verification; it can silently accept `TRAEFIK DEFAULT CERT`.
+- **"A wildcard `*.apollo.local` covers `a.b.apollo.local` and `apollo.local`."** False. Wildcards match exactly one DNS label (`booking.apollo.local`), which is why `generate-certs.sh` explicitly adds `DNS:apollo.local`.
 
-## Check yourself
+## Check your understanding
 
 <details>
-<summary>Why does a 404 from the proxy not implicate the backend?</summary>
+<summary>1. Why does a <code>404 Not Found</code> from Traefik rule out a backend Pod crash, whereas <code>503 Service Unavailable</code> points straight at the backend?</summary>
 
-The proxy answered itself because no route matched; the backend was never contacted.
+Traefik returns `404` itself when no `Ingress` rule matches the `Host` header or path—no backend Pod is ever contacted. A `503` means Traefik matched an `Ingress` rule, looked up the target Service's `EndpointSlice`, and found zero ready endpoints.
 </details>
 
 <details>
-<summary>You apply a new Ingress for <code>refunds.apollo.local</code> and Traefik returns 404 for it. The Ingress exists and the Service is healthy. What do you check?</summary>
+<summary>2. Why does <code>00-traefik-rbac-and-class.yaml</code> create a <code>ClusterRole</code> with <code>endpointslices</code> permission instead of routing via <code>ClusterIP</code>?</summary>
 
-That its `ingressClassName` is `traefik` and that an IngressClass of that name exists. If the class does not match, no controller claims the Ingress, so the proxy has never heard of the host and answers 404 as for any unknown host. Then check the namespace and the `host` spelling.
+Traefik watches `Ingress`, `Service`, `Secret`, and `EndpointSlice` objects across both `apollo-airlines-apps` and `apollo-airlines-ui` and proxies HTTP directly to ready Pod IPs listed in `EndpointSlice`, bypassing `kube-proxy` `ClusterIP` NAT.
 </details>
 
 <details>
-<summary>Why are there two copies of <code>apollo-tls-secret</code>?</summary>
+<summary>3. Why did Stage 2 Substage 3 duplicate <code>apollo-tls-secret</code> into both <code>apollo-airlines-apps</code> and <code>apollo-airlines-ui</code>?</summary>
 
-An Ingress can reference only a Secret in its own namespace. Apollo has Ingresses in both <code>apollo-airlines-apps</code> and <code>apollo-airlines-ui</code>, so <code>generate-certs.sh</code> creates the same certificate in each.
+A `networking.k8s.io/v1` `Ingress` can only reference `spec.tls[].secretName` in its **own** namespace. Because `frontend` lives in `apollo-airlines-ui` and the APIs live in `apollo-airlines-apps`, `generate-certs.sh` creates `apollo-tls-secret` in both namespaces.
 </details>
 
 <details>
-<summary><code>curl -k</code> to <code>https://flight.apollo.local:30443</code> returns 200. Is TLS configured correctly?</summary>
+<summary>4. You delete the <code>traefik</code> <code>DaemonSet</code> while leaving all five <code>Ingress</code> objects intact. What happens to traffic and to the <code>Ingress</code> objects?</summary>
 
-Not necessarily. `-k` skips verification of the signature, name and dates, so it shows only that something answered the TLS handshake. It could be Traefik's default certificate. Use `--cacert` with the certificate from the Secret to run the real checks.
+External HTTP/HTTPS traffic fails immediately (`Connection refused`) because nothing listens on `targetPort` `8000`/`8443`. The `Ingress` objects remain unchanged in `etcd` and take effect again as soon as the `DaemonSet` is reapplied.
 </details>
 
-<details>
-<summary>The Traefik DaemonSet is deleted but the Ingresses remain. What happens to traffic, and to the Ingress objects?</summary>
-
-Traffic stops: nothing listens on the NodePort's targets. The Ingress objects are untouched, because they are only stored configuration. Re-creating the DaemonSet restores service with no change to any Ingress.
-</details>
-
-## Where this leads
-
-Ingress combines the entry point and the application's routes in one object. Gateway API separates them so different teams can own each part.
+Ingress combines platform listener/TLS settings and application routes inside one object and relies on controller-specific annotations for redirects or traffic splitting. Substage 4 swaps Traefik's `NodePort` Service for [LoadBalancer Services and MetalLB](./metallb-and-loadbalancer), and Substage 5 transitions to [Gateway API](./gateway-api) (`Envoy Gateway v1.5.0`) to split ownership cleanly.
 
 ## References
 
-- [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) · [Ingress controllers](https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/) · [TLS Secrets](https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets) · [Traefik Kubernetes Ingress provider](https://doc.traefik.io/traefik/providers/kubernetes-ingress/)
+- [Kubernetes Documentation: Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/)
+- [Kubernetes Documentation: Ingress Controllers](https://kubernetes.io/docs/concepts/services-networking/ingress-controllers/)
+- [Kubernetes Documentation: TLS Secrets](https://kubernetes.io/docs/concepts/configuration/secret/#tls-secrets)
+- [Traefik Kubernetes Ingress Provider](https://doc.traefik.io/traefik/providers/kubernetes-ingress/)

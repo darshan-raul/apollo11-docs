@@ -7,247 +7,415 @@ description: "What a Pod is, how it differs from a container, what its container
 
 *Ignition*
 
-**You will be able to:** explain what a Pod adds on top of a container, decide when two containers belong in one Pod, read a Pod's phase and conditions, and say exactly what survives when the kubelet restarts a crashed container.
+:::info[What you will learn]
+- Explain how the `pause` sandbox container shares network, IPC, and UTS namespaces across a Pod's containers while isolating mount namespaces, PID namespaces, and cgroups.
+- Read `stages/ignition/pod.yaml` (`apollo-shell`) line by line and generate an equivalent manifest with `kubectl run --dry-run=client -o yaml` and `kubectl explain`.
+- Interpret Pod phases, conditions (`PodScheduled`, `Initialized`, `ContainersReady`, `Ready`), container states (`Waiting`, `Running`, `Terminated`), and `imagePullPolicy` rules.
+- Execute a four-path lab on `apollo-shell` comparing in-place container crash recovery (same UID), `ImagePullBackOff`, and bare Pod deletion (stays `NotFound`).
+:::
 
-Kubernetes never runs a bare container. The smallest thing it schedules, starts and reports on is a **Pod**. Every higher-level object you meet later (ReplicaSets, Deployments, Jobs, StatefulSets) exists to create Pods. Getting the Pod right makes the rest of Kubernetes much easier to read.
+Kubernetes never schedules or runs a bare container directly. The atomic unit that `kube-scheduler` places onto a node and `kubelet` supervises is a **Pod**: one or more co-located containers wrapped in a shared execution boundary. Every higher-level workload object (`ReplicaSet`, `Deployment`, `Job`, `StatefulSet`, `DaemonSet`) manages Pods.
 
-## Container versus Pod
+## Why Kubernetes schedules Pods instead of bare containers
 
-From Launchpad you know a **container** is one isolated process, with its own network namespace, filesystem and resource limits.
+On a single Docker host in Launchpad, each container received its own isolated network interface, IP address, filesystem, and process tree. Sometimes, however, an application process needs a tight companion—for example, a log collector tailing files written by the main binary, or a local proxy terminating TLS on `localhost`—that must always land on the same node, start/stop in lockstep, and share one network identity.
 
-A **Pod** is a small group of one or more containers that Kubernetes treats as one unit. The containers in a Pod:
-
-- **share one network identity:** one IP address, one set of ports, one `localhost`;
-- **can share volumes:** a folder mounted into several of them;
-- **are placed together:** always on the same node, started and stopped as a group.
+A **Pod** solves that by creating a shared kernel sandbox before any application container starts:
 
 ```mermaid
 flowchart TB
-  subgraph Node["Node"]
-    subgraph Pod["Pod · IP 10.244.1.5"]
+  subgraph Node["Worker node (apollo11-worker)"]
+    subgraph Pod["Pod: apollo-shell · IP 10.244.1.x"]
       direction LR
-      pause["pause container<br/>holds the network namespace"]
-      app["app container<br/>listens on :8080"]
-      side["helper container<br/>calls localhost:8080"]
-      vol[("shared volume<br/>/var/log/app")]
+      pause["pause sandbox container<br/>owns netns (IP/ports/localhost), IPC, UTS"]
+      app["app container (shell)<br/>own rootfs/mounts, own PID ns, own cgroup"]
+      side["optional sidecar container<br/>own rootfs/mounts, own PID ns, own cgroup"]
+      vol[("shared volume (e.g., emptyDir)")]
       app --- vol
       side --- vol
-      side -->|localhost| app
-      app -.->|"joins its network"| pause
-      side -.->|"joins its network"| pause
+      side -->|"127.0.0.1:<port>"| app
+      app -.->|"joins net/IPC/UTS"| pause
+      side -.->|"joins net/IPC/UTS"| pause
     end
   end
 ```
 
-How does the sharing work? When the kubelet starts a Pod, the runtime first creates a tiny **pause** container whose only job is to own the Pod's network namespace. Every app container in the Pod then *joins* that namespace instead of getting its own. That is why they share an IP and `localhost`, and why the Pod's IP survives when an app container restarts.
+When `kubelet` asks `containerd` to start a Pod:
 
-| | Container | Pod |
+1. `containerd` first creates a tiny **`pause` (sandbox) container** whose sole job is to hold open the Pod's **network namespace** (assigned one IP from `10.244.0.0/16` by `kindnet`), **IPC namespace**, and **UTS (hostname) namespace**.
+2. Each application or sidecar container joins those shared namespaces, while keeping its own **mount namespace** (image filesystem + explicit `volumeMounts`), **PID namespace** (unless `shareProcessNamespace: true` is set), and **cgroup** CPU/memory limits.
+3. Because the `pause` container owns the network namespace, the Pod's IP address and open `localhost` namespace survive even if an application container crashes and restarts.
+
+| Property | Standalone container | Kubernetes Pod |
 |---|---|---|
-| What it is | One isolated process (plus its children) | One or more containers managed as a unit |
-| Network identity | Its own (in Docker) | **One per Pod**, shared by its containers |
-| Who creates it | The container runtime | The kubelet, from a Pod object in the API |
-| Scheduled by Kubernetes? | No, never on its own | Yes: the unit the scheduler places |
-| Has an IP address in the cluster | Through its Pod | Yes |
-| Typical lifetime | Restarted in place if it crashes | Replaced as a whole, with a new IP, if lost |
+| **Scope** | One isolated process tree | One or more co-scheduled containers (`containers` + `initContainers`) |
+| **Network identity** | Per-container | **Shared across all containers in the Pod** (one IP, shared port space, `localhost`) |
+| **Filesystem** | Single container rootfs | Separate rootfs per container; files shared only via declared `volumes` |
+| **Scheduled unit** | Never scheduled independently by Kubernetes | Placed atomically onto one node by `kube-scheduler` |
+| **Failure unit** | Process restarted by runtime | Containers restart in place; deleted/evicted Pod is replaced only if owned by a controller |
 
-Comparing with Compose: a Compose service with one container is closest to a Pod with one container. Most Pods you write have exactly one.
+### Co-locating containers vs. separate Pods
 
-## One container or several?
-
-Put containers in the same Pod only if they **must** live and die together on the same machine and share its network or files. The common patterns:
+Only place two containers in the same Pod when they are tightly coupled and must scale 1-to-1 on the same machine:
 
 ```mermaid
 flowchart LR
-  subgraph Good["Good: one Pod"]
+  subgraph Valid["Same Pod (1:1 coupling)"]
     direction TB
-    a1["app"] --- s1["log shipper<br/>(sidecar)"]
-    a2["app"] --- s2["local proxy<br/>(sidecar)"]
+    a1["app container"] --- s1["log shipper / local TLS proxy sidecar"]
+    i1["init container (runs first, exits 0)"] -.-> a1
   end
-  subgraph Bad["Bad: one Pod"]
+  subgraph Invalid["Separate Pods (independent lifecycle)"]
     direction TB
-    w["web app"] --- d["its database"]
+    b1["Deployment: booking (replicas: 2)"] -->|TCP :5432 via Service| db1["booking-db (replicas: 1)"]
   end
 ```
 
-- **Sidecar:** a helper that extends the main container, such as a log shipper reading a shared folder or a proxy handling TLS on `localhost`.
-- **Init container:** a container that runs to completion *before* the app containers start, such as one that waits for a database or prepares files. (More in Stage 1.)
+In Apollo11 Stage 1, `booking` (`replicas: 2`) and `booking-db` (`replicas: 1`) run as **separate Pods** connected via `booking-db:5432`. Bundling them in one Pod would prevent independent scaling, upgrades, and restarts. Multi-container Pods are reserved for **init containers** (run sequentially to completion before app containers start) and **sidecars** (helpers extending a single Pod instance).
 
-The database example is wrong because the web app and its database scale differently (you want many web copies, one database), fail differently, and should be updated separately. Two Pods, connected over the network, is the right shape.
+## Anatomy of `stages/ignition/pod.yaml` (and generating one with `kubectl run`)
 
-## A Pod manifest
+Here is Ignition's actual Pod manifest (`stages/ignition/pod.yaml`), verbatim:
 
 ```yaml
 apiVersion: v1
 kind: Pod
 metadata:
-  name: hello
-  labels: {app: hello}            # tags used to select Pods later
+  name: apollo-shell
+  labels:
+    app: shell
+    stage: ignition
 spec:
-  restartPolicy: Always           # kubelet restarts containers that exit
+  restartPolicy: Always
   containers:
-    - name: web
-      image: nginx:1.27-alpine    # what to run
+    - name: shell
+      image: busybox:1.36.1
+      imagePullPolicy: IfNotPresent
+      command:
+        - sh
+        - -c
+        - |
+          mkdir -p /www
+          printf 'Apollo11 Ignition ready\n' > /www/index.html
+          echo 'ignition HTTP server started'
+          httpd -f -p 8080 -h /www &
+          server_pid=$!
+          wait "${server_pid}"
       ports:
-        - containerPort: 80       # documentation, like EXPOSE
-      resources:
-        requests: {cpu: 50m, memory: 32Mi}   # what the scheduler reserves (Stage 4)
+        - name: http
+          containerPort: 8080
+          protocol: TCP
 ```
 
-Two parts to notice, which every Kubernetes object shares:
+You do not have to memorize this YAML from scratch. Scaffold a starting Pod manifest with `--dry-run=client -o yaml` and inspect nested fields with `kubectl explain`:
 
-- **`metadata`**: what the object is called and how it is tagged.
-- **`spec`**: what you want. When the Pod runs, the cluster adds a **`status`** section reporting what is actually happening.
+```bash
+kubectl run apollo-shell \
+  --image=busybox:1.36.1 \
+  --restart=Always \
+  --labels=app=shell,stage=ignition \
+  --port=8080 \
+  --dry-run=client -o yaml
+```
 
-## A Pod's life
+Output (excerpt):
 
-A Pod has a coarse **phase**:
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: shell
+    stage: ignition
+  name: apollo-shell
+spec:
+  containers:
+  - image: busybox:1.36.1
+    name: shell
+    ports:
+    - containerPort: 8080
+    resources: {}
+  dnsPolicy: ClusterFirst
+  restartPolicy: Always
+```
+
+Check exact field behavior—such as `imagePullPolicy` or `terminationGracePeriodSeconds`—against the cluster's schema:
+
+```bash
+kubectl explain pod.spec.containers.imagePullPolicy
+```
+
+Output (excerpt):
+
+```text
+FIELD: imagePullPolicy <string>
+
+DESCRIPTION:
+    Image pull policy. One of Always, Never, IfNotPresent. Defaults to Always
+    if :latest tag is specified, or IfNotPresent otherwise. ...
+```
+
+That default matters in `kind`: pinning an explicit tag (`busybox:1.36.1`) defaults to `IfNotPresent`, while `:latest` defaults to `Always`—which is why Stage 1 manifests (`apollo11/booking:latest` loaded locally into `kind`) explicitly set `imagePullPolicy: IfNotPresent` so `kubelet` does not try to pull local-only images from Docker Hub.
+
+## Pod phases, conditions, and container states
+
+A Pod's `status` reports three layers of detail:
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Pending: stored in the API
-  Pending --> Running: scheduled, containers started
-  Running --> Succeeded: all containers exited 0 (restartPolicy Never/OnFailure)
-  Running --> Failed: a container failed and will not be restarted
-  Pending --> Failed: e.g. cannot be started
-  Running --> Unknown: node stopped reporting
+  [*] --> Pending: stored in etcd
+  Pending --> Running: scheduled + at least one container started
+  Running --> Succeeded: all containers exit 0 (restartPolicy Never/OnFailure)
+  Running --> Failed: container stopped non-zero and will not restart
+  Pending --> Failed: unrecoverable init/admission failure
+  Running --> Unknown: node heartbeat lost
   Succeeded --> [*]
   Failed --> [*]
 ```
 
-| Phase | Meaning |
+| `status.phase` | Meaning |
 |---|---|
-| `Pending` | Accepted, but not all containers are running: waiting for a node, an image pull, or a volume |
-| `Running` | Placed on a node; at least one container is running or restarting |
-| `Succeeded` | All containers finished successfully and will not restart (typical for jobs) |
-| `Failed` | All containers have stopped, and at least one failed |
-| `Unknown` | The node is not reporting, so nobody knows |
+| `Pending` | Accepted by `kube-apiserver`, waiting for scheduling, image pull, or volume attachment. |
+| `Running` | Bound to a node and at least one container is running, starting, or restarting. |
+| `Succeeded` | All containers exited `0` and `restartPolicy` prevents restart (typical for `Job` Pods). |
+| `Failed` | All containers terminated and at least one exited non-zero without restart. |
+| `Unknown` | Control plane lost communication with the node's `kubelet`. |
 
-The phase is a summary and hides a lot. For a real answer, read the **conditions**, each a yes/no fact with a reason:
-
-```mermaid
-flowchart TB
-  c1["PodScheduled<br/>(scheduler)"] --> c2["Initialized<br/>(init containers done)"] --> c3["ContainersReady<br/>(all containers ready)"] --> c4["Ready<br/>(can receive traffic)"]
-```
-
-…and the **state of each container**: `Waiting` (with a reason such as `ContainerCreating`, `ImagePullBackOff` or `CrashLoopBackOff`), `Running`, or `Terminated` (with an exit code and reason such as `OOMKilled`). `kubectl get pods` shows the most useful of these in the `STATUS` column, which is why you see `CrashLoopBackOff` there even though the phase is `Running`.
-
-## When a container crashes: restart in place
-
-The kubelet watches every container of every Pod on its node. If one exits, the Pod's `restartPolicy` decides what happens:
-
-| `restartPolicy` | After a container exits | Used for |
-|---|---|---|
-| `Always` (default) | Restart it, whatever the exit code | Servers that should run forever |
-| `OnFailure` | Restart only if it exited with an error | Batch work that should retry |
-| `Never` | Leave it stopped | One-shot tasks |
-
-Restarts use **exponential back-off**: 10 s, 20 s, 40 s … up to 5 minutes between tries, so a container that keeps crashing does not hammer the node. While it waits, the status reads `CrashLoopBackOff`.
-
-```mermaid
-sequenceDiagram
-  participant P as Pod (same UID, same IP)
-  participant K as kubelet
-  participant C as container
-  C->>K: exits (code 1)
-  K->>C: restart (restartCount 1)
-  C->>K: exits again
-  Note over K: wait 10s (CrashLoopBackOff)
-  K->>C: restart (restartCount 2)
-  C->>K: exits again
-  Note over K: wait 20s, then 40s ... max 5 min
-```
-
-A restart replaces the **process**, not the **Pod**:
-
-| | Survives a container restart? |
-|---|---|
-| Pod name, UID, IP address | ✓ Same Pod |
-| Volumes such as `emptyDir` | ✓ Belong to the Pod |
-| The container's writable layer | ✗ A fresh container starts from the image |
-| Process memory | ✗ |
-| `restartCount` | Goes up by one |
-| The previous container's logs | Kept once: `kubectl logs <pod> --previous` |
-
-## Pods are mortal
-
-A container restart is the kubelet's job, and it only works while the Pod exists on a healthy node. If the Pod itself is **deleted**, **evicted**, or its **node dies**, the Pod is gone for good. The kubelet will not recreate it, and a Pod you created directly (a **bare Pod**) has nothing else watching over it.
+Because `phase: Running` can still mean a container is crashing every 20 seconds, always inspect **conditions** and **containerStatuses**:
 
 ```mermaid
 flowchart LR
-  ev["Pod deleted, evicted,<br/>or its node is lost"] --> gone["Pod object is gone"]
-  gone --> q{"Does anything<br/>own this Pod?"}
-  q -->|"no (bare Pod)"| stay["Stays gone"]:::bad
-  q -->|"yes (a controller)"| new["Controller creates a new Pod:<br/>new name, new UID, new IP"]
+  c1["PodScheduled<br/>(kube-scheduler bound spec.nodeName)"] --> c2["Initialized<br/>(initContainers exited 0)"] --> c3["ContainersReady<br/>(all containers pass readinessProbe)"] --> c4["Ready<br/>(Pod IP eligible for Service EndpointSlice)"]
+```
+
+Each container in `status.containerStatuses` is in one of three states:
+- **`Waiting`:** Not yet executing; `reason` identifies the blocker (`ContainerCreating`, `ImagePullBackOff`, `CreateContainerConfigError`, `CrashLoopBackOff`).
+- **`Running`:** Process executing under `containerd` (`startedAt` recorded).
+- **`Terminated`:** Process exited (`exitCode`, `signal`, and `reason` such as `Completed`, `Error`, or `OOMKilled`).
+
+## What survives a container restart (and what does not)
+
+The `kubelet` monitors every container inside Pods bound to its node. When a container exits, `spec.restartPolicy` controls what happens next:
+
+| `restartPolicy` | Behavior on container exit | Typical workload |
+|---|---|---|
+| `Always` (default) | Restart container regardless of exit code (`0` or non-zero) | Long-running services (`apollo-shell`, `booking`) |
+| `OnFailure` | Restart only when exit code is non-zero | Batch `Job`s (`stages/stage1/k8s/jobs/init-booking-db.yaml` uses `Never`) |
+| `Never` | Never restart container inside this Pod | One-shot tasks where `Job` replaces failed Pods |
+
+Repeated crashes trigger **exponential backoff** (`10s` → `20s` → `40s` → `80s` → `160s` → capped at `300s` / 5 minutes). During that wait timer, `kubectl get pods` displays `STATUS: CrashLoopBackOff`.
+
+When a container stops gracefully (for example, during Pod deletion), `kubelet` sends `SIGTERM` to PID 1 inside the container, waits up to `spec.terminationGracePeriodSeconds` (default `30s`), and sends `SIGKILL` if the process has not exited.
+
+```mermaid
+sequenceDiagram
+  participant Pod as Pod apollo-shell (same UID, same IP)
+  participant Kub as kubelet
+  participant Ctr as container shell
+  Ctr->>Kub: process exits (code 137 / killed)
+  Kub->>Ctr: start fresh container (restartCount: 1)
+  Ctr->>Kub: exits again immediately
+  Note over Kub: CrashLoopBackOff: wait 10s, then 20s, 40s ... 5m max
+```
+
+A restart replaces **only the container process**, not the Pod object:
+
+| Artifact | Survives container restart? | Notes |
+|---|---|---|
+| `metadata.name`, `metadata.uid`, `status.podIP` | **Yes** | Pod object and `pause` sandbox remain intact |
+| Pod-scoped volumes (`emptyDir`) | **Yes** | Mounted directory belongs to the Pod lifecycle |
+| Container writable rootfs layer (`/www/index.html`) | **No** | Recreated fresh from image layers and startup command |
+| Process memory and PIDs | **No** | New process starts inside a fresh container instance |
+| Previous container stdout/stderr | **Yes (1 prior copy)** | Readable via `kubectl logs <pod> --previous` |
+
+## Why a deleted bare Pod never returns
+
+```mermaid
+flowchart LR
+  del["Pod deleted, evicted,<br/>or node lost"] --> gone["Pod object removed from etcd"]
+  gone --> chk{"Does metadata.ownerReferences<br/>point to a controller?"}
+  chk -->|"No (bare Pod: apollo-shell)"| dead["Stays NotFound permanently"]:::bad
+  chk -->|"Yes (ReplicaSet / Deployment)"| rep["Controller creates new Pod:<br/>new name, new UID, new IP"]
   classDef bad stroke:#c62828,stroke-width:2px;
 ```
 
-Bringing a Pod back requires something that remembers "there should be one of these" and keeps checking. That something is a **controller**, the subject of the next chapter.
+`kubelet` only reconciles containers inside Pods that currently exist in `kube-apiserver` and have `spec.nodeName` equal to that node.
 
-## Try it
+| What `kubelet` does | What `kubelet` does NOT do |
+|---|---|
+| Restarts crashed containers inside an existing Pod per `restartPolicy` | Does **not** recreate a Pod after `kubectl delete pod` removes it from `etcd` |
+| Executes `livenessProbe` and `readinessProbe` | Does **not** reschedule a Pod onto another node when its current node dies |
+| Mounts Pod volumes and reports `status` to `kube-apiserver` | Does **not** preserve the container's writable filesystem across restarts |
+| Tears down containers via `SIGTERM` → `SIGKILL` | Does **not** repair broken image tags or application bugs |
 
-A two-container Pod whose containers share `localhost`, then a restart:
+## Lab: Inspect, crash in place, trigger `ImagePullBackOff`, and delete a bare Pod
+
+Execute all four paths against `stages/ignition/pod.yaml` on `kind-apollo11`.
+
+### Path A: Apply and climb the 5-rung evidence ladder
 
 ```bash
-kubectl apply -f - <<'YAML'
-apiVersion: v1
-kind: Pod
-metadata: {name: pair}
-spec:
-  containers:
-    - name: web
-      image: nginx:1.27-alpine
-    - name: helper
-      image: busybox:1.36.1
-      command: ["sh", "-c", "while true; do wget -qO- http://localhost:80 >/dev/null && echo ok; sleep 5; done"]
-YAML
-kubectl wait --for=condition=Ready pod/pair --timeout=60s
-kubectl logs pair -c helper --tail=2              # ok: helper reached web over localhost
-kubectl get pod pair -o jsonpath='{.metadata.uid} {.status.podIP}{"\n"}'
-
-kubectl exec pair -c web -- nginx -s stop         # make the web container exit
-sleep 5
-kubectl get pod pair -o jsonpath='{.metadata.uid} {.status.podIP} restarts={.status.containerStatuses[?(@.name=="web")].restartCount}{"\n"}'
-
-kubectl delete pod pair
-kubectl get pod pair                              # NotFound: nothing brings a bare Pod back
+kubectl apply -f stages/ignition/pod.yaml
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
+kubectl get pod apollo-shell -o wide
 ```
 
-- Same UID and IP after the crash, with the restart count up: a restart, not a replacement.
-- After the delete, it stays gone.
+Output (excerpt — Pod IP, worker node, and age vary per run):
+
+```text
+pod/apollo-shell created
+pod/apollo-shell condition met
+NAME           READY   STATUS    RESTARTS   AGE   IP           NODE              NOMINATED NODE   READINESS GATES
+apollo-shell   1/1     Running   0          6s    10.244.1.9   apollo11-worker   <none>           <none>
+```
+
+Inspect events, `containerd` on the assigned worker, and live HTTP behavior:
+
+```bash
+kubectl get events --field-selector involvedObject.name=apollo-shell --sort-by=.lastTimestamp
+kubectl logs apollo-shell
+docker exec apollo11-worker crictl ps --name shell
+kubectl port-forward pod/apollo-shell 18080:8080 >/tmp/pf-shell.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl --fail http://127.0.0.1:18080/
+kill "${PF_PID}"
+```
+
+Output (excerpt):
+
+```text
+LAST SEEN   TYPE     REASON      OBJECT             MESSAGE
+6s          Normal   Scheduled   pod/apollo-shell   Successfully assigned default/apollo-shell to apollo11-worker
+5s          Normal   Pulling     pod/apollo-shell   Pulling image "busybox:1.36.1"
+4s          Normal   Pulled      pod/apollo-shell   Successfully pulled image "busybox:1.36.1" in 1.12s
+4s          Normal   Created     pod/apollo-shell   Created container: shell
+4s          Normal   Started     pod/apollo-shell   Started container: shell
+
+ignition HTTP server started
+
+CONTAINER       IMAGE               CREATED         STATE     NAME    ATTEMPT   POD ID          POD
+3f8b2a19d04e2   busybox:1.36.1      10 seconds ago  Running   shell   0         91a7c4d2e01f3   apollo-shell
+
+Apollo11 Ignition ready
+```
+
+### Path B: Kill the HTTP process inside the Pod (container restart, same UID)
+
+Record the current `metadata.uid`, kill `httpd` inside the `shell` container, and inspect what changed:
+
+```bash
+ORIG_UID=$(kubectl get pod apollo-shell -o jsonpath='{.metadata.uid}')
+echo "Original UID: ${ORIG_UID}"
+kubectl exec apollo-shell -- sh -c 'kill "$(pidof httpd)"' || true
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=60s
+kubectl get pod apollo-shell -o jsonpath='uid={.metadata.uid} ip={.status.podIP} restarts={.status.containerStatuses[0].restartCount}{"\n"}'
+kubectl logs apollo-shell --previous
+kubectl exec apollo-shell -- wget -qO- http://127.0.0.1:8080/
+```
+
+Output (excerpt — exact UID and IP vary per run):
+
+```text
+Original UID: 6f4a8d12-9c31-4e7b-a102-1c8e54f20b91
+pod/apollo-shell condition met
+uid=6f4a8d12-9c31-4e7b-a102-1c8e54f20b91 ip=10.244.1.9 restarts=1
+ignition HTTP server started
+Apollo11 Ignition ready
+```
+
+The UID and IP stayed identical while `restarts` incremented from `0` to `1` and `--previous` preserved the prior container's log output.
+
+### Path C: Trigger `ImagePullBackOff` on a broken tag
+
+```bash
+kubectl run apollo-shell-bad --image=busybox:1.36.1-does-not-exist --restart=Always
+sleep 12
+kubectl get pod apollo-shell-bad
+kubectl describe pod apollo-shell-bad | tail -n 10
+kubectl delete pod apollo-shell-bad
+```
+
+Output (excerpt):
+
+```text
+pod/apollo-shell-bad created
+NAME               READY   STATUS             RESTARTS   AGE
+apollo-shell-bad   0/1     ImagePullBackOff   0          12s
+
+Events:
+  Type     Reason     Age                From               Message
+  ----     ------     ----               ----               -------
+  Normal   Scheduled  12s                default-scheduler  Successfully assigned default/apollo-shell-bad to apollo11-worker2
+  Normal   Pulling    11s                kubelet            Pulling image "busybox:1.36.1-does-not-exist"
+  Warning  Failed     9s                 kubelet            Failed to pull image "busybox:1.36.1-does-not-exist": ... not found
+  Warning  Failed     9s                 kubelet            Error: ErrImagePull
+  Normal   BackOff    7s                 kubelet            Back-off pulling image "busybox:1.36.1-does-not-exist"
+```
+
+Notice that `default-scheduler` placed the Pod successfully (`Scheduled`); only `kubelet` / `containerd` failed during image pull.
+
+### Path D: Delete the bare Pod (stays absent until reapplied)
+
+```bash
+kubectl delete pod apollo-shell --wait=true
+kubectl get pod apollo-shell
+```
+
+Output:
+
+```text
+pod "apollo-shell" deleted
+Error from server (NotFound): pods "apollo-shell" not found
+```
+
+Wait 10 seconds—no controller exists to recreate it. Reapply `stages/ignition/pod.yaml` and verify a **new** UID and working HTTP response:
+
+```bash
+kubectl apply -f stages/ignition/pod.yaml
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
+kubectl get pod apollo-shell -o jsonpath='new_uid={.metadata.uid} ip={.status.podIP}{"\n"}'
+kubectl exec apollo-shell -- wget -qO- http://127.0.0.1:8080/
+kubectl delete -f stages/ignition/pod.yaml
+```
+
+Output (excerpt — new UID differs from `ORIG_UID`):
+
+```text
+pod/apollo-shell created
+pod/apollo-shell condition met
+new_uid=c219b740-3a8e-4c11-9d44-8b2f10e67a32 ip=10.244.2.14
+Apollo11 Ignition ready
+pod "apollo-shell" deleted
+```
 
 ## Common misconceptions
 
-- **"A Pod is just Kubernetes' word for a container."** A Pod can hold several containers that share one IP and volumes; the Pod, not the container, is what gets scheduled and gets an address.
-- **"Put my app and its database in one Pod so they are close."** They would scale, fail and update together. Use separate Pods.
-- **"`Running` means it works."** It means the Pod is on a node and a container is running or restarting. Check `Ready`, and then a real request.
-- **"The kubelet will recreate my Pod if it is deleted."** The kubelet restarts *containers* in Pods that exist. Recreating a Pod needs a controller.
+- **"A Pod is just a synonym for one container."** A Pod can contain multiple containers sharing one network IP, IPC/UTS namespaces, and declared volumes; the Pod is what `kube-scheduler` places.
+- **"Always bundle an app and its database in the same Pod."** Co-located containers scale, restart, and deploy together. Keep `booking` and `booking-db` in separate Pods connected via a `Service`.
+- **"`STATUS: Running` means the application is healthy."** A Pod's `phase` is `Running` even while a container loops in `CrashLoopBackOff` or fails `readinessProbe`. Check `READY` (`1/1`) and test the HTTP endpoint.
+- **"`kubelet` recreates Pods after `kubectl delete pod`."** `kubelet` restarts exited containers inside an *existing* Pod. Recreating deleted Pods requires a controller.
 
 ## Check yourself
 
 <details>
-<summary>Two containers in the same Pod. How does one call the other?</summary>
+<summary>Two containers in the same Pod need to communicate. What address do they use, and what constraint applies to their ports?</summary>
 
-Over `localhost`, on the other container's port. They share the Pod's network namespace, so they also cannot both listen on the same port.
+They reach each other over `127.0.0.1` (`localhost`) because they share the `pause` sandbox's network namespace. For the same reason, two containers in the same Pod cannot bind the same TCP/UDP port simultaneously.
 </details>
 
 <details>
-<summary>UID is unchanged and <code>restartCount</code> went from 0 to 2. What happened?</summary>
+<summary><code>kubectl get pod apollo-shell</code> shows <code>RESTARTS: 2</code> and an unchanged <code>metadata.uid</code>. Which component acted, and how do you read the crashed run's logs?</summary>
 
-The kubelet restarted a container twice inside the same Pod. No replacement occurred.
+The node's `kubelet` restarted the exited container inside the same Pod sandbox (`pause` container and IP remained intact). Inspect the prior container's output with `kubectl logs apollo-shell --previous`.
 </details>
 
 <details>
-<summary>The STATUS column says <code>CrashLoopBackOff</code>. Which component is acting, and where do you look first?</summary>
+<summary>A Pod fails with <code>ErrImagePull</code> / <code>ImagePullBackOff</code>. Did <code>kube-scheduler</code> fail?</summary>
 
-The kubelet, which keeps restarting the container with growing delays. Look at the previous container's logs with `kubectl logs <pod> --previous`, and its last exit code in `kubectl describe pod`.
-</details>
-
-<details>
-<summary>A bare Pod's node is shut down. What happens to the Pod?</summary>
-
-It is eventually marked as lost and removed, and nothing recreates it, because nothing owns it.
+No. `ImagePullBackOff` means `kube-scheduler` already bound the Pod to a node (`Scheduled` event present), and `kubelet`/`containerd` failed to pull the container image from the registry.
 </details>
 
 ## Where this leads
 
-Something needs to hold the goal "there should be a Pod like this" and keep making it true. [The controller loop](./controller-loop) explains how Kubernetes does that, and why it works even when its own components crash.
+Keeping a Pod alive after deletion, eviction, or node failure requires an API controller that compares desired replicas against live Pods continuously. [The controller loop](./controller-loop) explains how Kubernetes builds self-healing out of level-triggered reconciliation loops.

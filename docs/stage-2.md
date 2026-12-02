@@ -7,20 +7,20 @@ sidebar_label: "Stage 2: Guidance (Networking)"
 # Stage 2: Guidance
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage2`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage2`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition) and the workloads from [Stage 1](./stage-1). Stage 1 must be torn down first.
 - **Namespaces change here:** `apollo-airlines-apps` (APIs, databases, Redis) and `apollo-airlines-ui` (frontend). Stage 1's `apollo-airlines` is not reused.
-- Concepts behind this stage: [Pod networks and CNI](./learn/networking/pod-network-and-cni) · [DNS and namespaces](./learn/networking/dns-and-namespaces) · [Service control and data paths](./learn/networking/service-control-and-data-paths) · [NodePort and LoadBalancer](./learn/networking/nodeport-and-loadbalancer) · [Ingress and TLS](./learn/networking/ingress-and-tls) · [Gateway API](./learn/networking/gateway-api)
+- Concepts behind this stage: [Pod networks and CNI](./learn/networking/pod-network-and-cni) · [Service control and data paths](./learn/networking/service-control-and-data-paths) · [DNS and namespaces](./learn/networking/dns-and-namespaces) · [NodePort](./learn/networking/nodeport) · [Ingress and TLS](./learn/networking/ingress-and-tls) · [MetalLB LoadBalancer](./learn/networking/metallb-and-loadbalancer) · [Gateway API](./learn/networking/gateway-api)
 :::
 
 ## Where we left off
 
 - **Stage 1** put all ten components on Kubernetes. Deployments kept Pods alive. Services gave each one a stable name.
-- But getting *into* the airline was crude:
-  - **Five doors, one per service.** NodePorts 30080–30084. The frontend image had `http://localhost:30083` and friends baked in.
-  - **No hostnames.** A passenger had to know that booking lives on port 30082.
-  - **No TLS.** Logins and JWTs crossed the wire in plain HTTP.
-  - **Adding a sixth service meant recreating the cluster**, because kind only forwards the host ports listed in `kind-config.yaml` when the cluster is created.
+- But getting *into* the airline was manual and unencrypted:
+  - **Every Service was `ClusterIP` only**, reached from your workstation through five separate `kubectl port-forward` tunnels (`localhost:3000` and `8080–8083`). The frontend image had `http://localhost:8080`–`8083` baked in.
+  - **No hostnames and no shared front door.** Each service required its own local port tunnel.
+  - **No TLS.** Logins and JWTs crossed plain HTTP.
+  - **Even raw `NodePort` hits a wall fast:** kind only forwards the host ports listed in `kind-config.yaml` (`30080–30084`, `30443`) when the cluster is created, so adding a sixth port means recreating the cluster.
 - And everything shared **one namespace**. The frontend sat next to the database password.
 
 Stage 2 fixes the edge one step at a time. Each step adds one tool, and each tool exists because the previous one hit a wall.
@@ -31,12 +31,12 @@ Stage 2 fixes the edge one step at a time. Each step adds one tool, and each too
 |---|---|---|---|
 | Namespaces | One: `apollo-airlines` | **`apollo-airlines-apps`** and **`apollo-airlines-ui`** | UI and backends get separate boundaries for names, config, secrets and (later) policy |
 | Config and secrets | One ConfigMap and Secret for everything | **One copy per namespace**; the UI Secret holds only `JWT_SECRET` | ConfigMaps and Secrets can't be read across namespaces, so the UI no longer holds the DB password |
-| Service type | NodePort on every public service | **ClusterIP** on every app and DB Service | Inside traffic needs no outside door; the edge is a separate decision |
+| Service type | `ClusterIP` (reached via `kubectl port-forward`) | **ClusterIP** on every app and DB Service (plus a temporary `NodePort` substage for comparison) | Inside traffic needs no outside door; the edge is a separate decision |
 | Calling across namespaces | Short names, all in one namespace | **`<svc>.<namespace>`** names via CoreDNS | Works from any namespace without changing the target |
-| Reaching the app from your laptop | Five NodePorts | **One Gateway address** on ports 80 and 443 (after trying NodePort, Ingress and MetalLB on the way) | One front door; routing by hostname |
-| Routing | By port number | **By `Host` header**: `booking.apollo.local` → `booking` | Passengers use names, not numbers |
+| Reaching the app from your laptop | Five `kubectl port-forward` tunnels | **One Gateway address** on ports 80 and 443 (after trying NodePort, Ingress and MetalLB on the way) | One front door; routing by hostname |
+| Routing | By local port-forward tunnel | **By `Host` header**: `booking.apollo.local` → `booking` | Passengers use names, not numbers |
 | TLS | None | **Wildcard `*.apollo.local` certificate** terminated at the edge | Encrypted from browser to edge |
-| Frontend API URLs (baked at build time) | `http://localhost:3008x` | **`http(s)://<svc>.apollo.local`** | The browser talks to hostnames, not ports |
+| Frontend API URLs (baked at build time) | `http://localhost:8080`–`8083` | **`http(s)://<svc>.apollo.local`** | The browser talks to hostnames, not ports |
 | Database storage | `emptyDir` | Still `emptyDir` | Not this stage's job: [Stage 3](./stage-3) |
 
 ## What's in the folder
@@ -46,14 +46,14 @@ Stage 2 fixes the edge one step at a time. Each step adds one tool, and each too
 | `k8s/config/00-namespaces.yaml` | `apollo-airlines-apps` and `apollo-airlines-ui` | Replaces Stage 1's `namespace.yaml` |
 | `k8s/config/configmap.yaml`, `secrets.yaml` | One ConfigMap and Secret per namespace | Replaces Stage 1's single copies |
 | `k8s/config/serviceaccounts.yaml` | The same 13 ServiceAccounts; `frontend` now lives in the UI namespace | Same as Stage 1, new namespaces |
-| `k8s/infra/`, `k8s/jobs/`, `k8s/apps/` | Databases, seed Jobs, apps. Same as Stage 1 except namespaces and **ClusterIP** Services | Replaces Stage 1's NodePort Services |
+| `k8s/infra/`, `k8s/jobs/`, `k8s/apps/` | Databases, seed Jobs, apps. Same `ClusterIP` pattern as Stage 1, split into two namespaces | Replaces Stage 1's single-namespace layout |
 | `k8s/substages/01-internal-dns/` | A `curl-client` Pod in the UI namespace | New |
-| `k8s/substages/02-nodeport/` | NodePort versions of five Services | Brings Stage 1's NodePorts back, on purpose, for comparison |
+| `k8s/substages/02-nodeport/` | NodePort versions of five Services (`30080–30084`) | Introduces `NodePort` for the first time, to show L4 edge limits |
 | `k8s/substages/03-traefik-ingress-tls/` | Traefik RBAC + IngressClass, DaemonSet, Service, Ingresses, `generate-certs.sh` | New: first single front door |
 | `k8s/substages/04-metallb/` | MetalLB install, IP pool, Traefik as `type: LoadBalancer` | New: a real IP instead of a high port |
-| `k8s/substages/05-envoy-gateway/` | Envoy Gateway install, GatewayClass, EnvoyProxy, Gateway, ReferenceGrant, six HTTPRoutes | New: **the edge every later stage keeps** |
-| `scripts/apply.sh` | Applies the base, then the chosen substage (`--substage 1-5`, default 5) | Replaces Stage 1's `apply.sh` |
-| `scripts/verify.sh`, `verify-tls.sh`, `teardown.sh` | Detects the active substage and checks it; trusted-HTTPS workflow; clean removal | — |
+| `k8s/substages/05-envoy-gateway/` | Envoy Gateway install, GatewayClass, EnvoyProxy, Gateway, ReferenceGrant, eight HTTPRoutes | New: **the edge every later stage keeps** |
+| `scripts/apply.sh` | Applies the base, then the chosen substage (`--substage 1-5`, default 5, `--context`) | Replaces Stage 1's `apply.sh` |
+| `scripts/verify.sh`, `verify-tls.sh`, `fault-drill.sh`, `teardown.sh` | Substage checks; trusted-HTTPS workflow; 4-scenario blind troubleshooting drill; clean removal | — |
 
 There is no top-level `kustomization.yaml` in this stage. `apply.sh` is the list.
 
@@ -72,18 +72,18 @@ The five substages are a ladder. Each one is applied with the same script, and e
 ### Step 1: Clear Stage 1 and build the images
 
 ```bash
-kubectl config current-context                 # must be kind-apollo11
-bash stages/stage1/scripts/teardown.sh         # Stage 1 used different namespaces and ports
+kubectl config current-context                 # must be kind-apollo11 (or pass --context kind-apollo11-dev)
+bash stages/stage1/scripts/teardown.sh         # Stage 1 used different namespaces and frontend URLs
 bash stages/stage2/scripts/apply.sh --substage 1
 ```
 
-- **What happens:** `apply.sh` builds and loads the six images, then applies in five phases: namespaces and config, databases, seed Jobs, apps, then the chosen substage. Later substages can reuse the images with `--skip-build`.
-- **Why tear down Stage 1:** each stage is a snapshot, not a patch. Stage 1's NodePorts would still hold ports 30080–30084, and Stage 2 needs them.
-- **Watch out:** the frontend bakes its API URLs in at build time. [`build-images.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/scripts/build-images.sh) uses `http://<svc>.apollo.local` for substages 1–4 and `https://<svc>.apollo.local` for substage 5. If you reuse images with `--skip-build`, you keep whichever scheme you built last.
+- **What happens:** `apply.sh` builds and loads the six images, then applies in five phases: namespaces and config, databases, seed Jobs, apps, then the chosen substage. Later substages can reuse the images with `--skip-build`. Every Stage 2 script (`apply.sh`, `verify.sh`, `verify-tls.sh`, `fault-drill.sh`, `teardown.sh`, and `generate-certs.sh`) also accepts `--context kind-apollo11` or `--context kind-apollo11-dev` (or `KUBE_CONTEXT`).
+- **Why tear down Stage 1:** each stage is a snapshot, not a patch. Stage 1 deployed into `apollo-airlines` and baked `http://localhost:8080`–`8083` into the `frontend` image, whereas Stage 2 splits workloads across two namespaces and targets `*.apollo.local`.
+- **Watch out:** the frontend bakes its API URLs in at build time. [`build-images.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/scripts/build-images.sh) uses `http://<svc>.apollo.local` for substages 1–4 and `https://<svc>.apollo.local` for substage 5. If you reuse images with `--skip-build`, you keep whichever scheme you built last.
 
 ### Step 2: See the namespace split
 
-Open [`00-namespaces.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/config/00-namespaces.yaml), [`configmap.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/config/configmap.yaml) and [`secrets.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/config/secrets.yaml):
+Open [`00-namespaces.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/config/00-namespaces.yaml), [`configmap.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/config/configmap.yaml) and [`secrets.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/config/secrets.yaml):
 
 ```yaml
 # secrets.yaml (trimmed): the same Secret name, twice
@@ -102,13 +102,13 @@ stringData:
 ```bash
 kubectl get deploy -n apollo-airlines-apps     # identity, flight, booking, search, notification, 3 DBs, redis
 kubectl get deploy -n apollo-airlines-ui       # frontend
-kubectl get svc -n apollo-airlines-apps        # all ClusterIP now
+kubectl get svc -n apollo-airlines-apps        # all ClusterIP
 ```
 
 - **What a namespace is:** a boundary for names. Two objects can share a name if they live in different namespaces. Quotas, RBAC and NetworkPolicies are also set per namespace.
 - **Why split here:** the UI and the backends have different owners, different risks and (from Stage 8) different network rules. A namespace is the cheapest boundary to draw early.
 - **Why two copies of config:** a Pod can only read ConfigMaps and Secrets from its own namespace. That restriction is the point: the UI namespace never holds `POSTGRES_PASSWORD`.
-- **Compared with Stage 1:** the app Deployments are the same apart from `namespace:` (only Redis's probe delays were tuned). The Services lost their `nodePort` and became `type: ClusterIP`. Exposure is now a separate layer you add on top.
+- **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (`k8s/networkpolicies/` files exist in the repo for reference, but `apply.sh` does not apply them because kind's `kindnet` CNI does not enforce `NetworkPolicy`; enforcement waits for Calico in Stage 8.)
 
 ### Step 3: Substage 1, find services by name across namespaces
 
@@ -122,7 +122,7 @@ $C curl -s http://identity.apollo-airlines-apps.svc.cluster.local:8080/healthz
 kubectl get endpointslices -n apollo-airlines-apps
 ```
 
-[`curl-client.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/01-internal-dns/curl-client.yaml) is a plain Pod (`curlimages/curl`, `sleep 3600`) placed in the UI namespace on purpose, so it calls the backends from the *other* side of the boundary.
+[`curl-client.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/01-internal-dns/curl-client.yaml) is a plain Pod (`curlimages/curl`, `sleep 3600`) placed in the UI namespace on purpose, so it calls the backends from the *other* side of the boundary.
 
 - **What you see:**
   - `resolv.conf` has `search apollo-airlines-ui.svc.cluster.local svc.cluster.local cluster.local` and `options ndots:5`.
@@ -143,7 +143,7 @@ curl -s localhost:30081/healthz
 curl -s localhost:30083/healthz
 ```
 
-[`nodeport-services.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/02-nodeport/nodeport-services.yaml) re-declares five Services with the same names:
+[`nodeport-services.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/02-nodeport/nodeport-services.yaml) re-declares five Services with the same names:
 
 ```yaml
 kind: Service
@@ -158,9 +158,9 @@ spec:
 ```
 
 - **What happens:** every node now listens on 30081 and forwards to a ready flight Pod, on any node.
-- **Why it works on your laptop:** kind's [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/ignition/kind-config.yaml) maps host ports 30080–30084 and 30443 to the control-plane container. A NodePort outside that list is open on the nodes but not on `localhost`.
+- **Why it works on your laptop:** kind's [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/kind-config.yaml) maps host ports 30080–30084 and 30443 to the control-plane container. A NodePort outside that list is open on the nodes but not on `localhost`.
 - **Three port numbers, three jobs:** `port` is what other Pods call. `targetPort` is what the container listens on. `nodePort` is what the outside calls. A wrong `targetPort` gives "connection refused" even though the Pod is healthy.
-- **Compared with Stage 1:** this *is* Stage 1's edge, now isolated as one rung so you can see its limits.
+- **Compared with Stage 1:** Stage 1 kept all Services as `ClusterIP` with `kubectl port-forward`; this substage introduces `NodePort` (`30080–30084`) for the first time to show why raw L4 node ports are an awkward edge before L7 Ingress.
 - **The wall:**
   - One port per service. Exposing a sixth means editing `kind-config.yaml` and recreating the cluster.
   - Layer 4 only: kube-proxy forwards TCP, it never reads the HTTP request. So no routing by hostname or path, and no TLS.
@@ -179,7 +179,7 @@ done
 curl -kv --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep -E 'subject:|issuer:'
 ```
 
-From [`01-traefik-daemonset.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/03-traefik-ingress-tls/01-traefik-daemonset.yaml), [`01b-traefik-service.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/03-traefik-ingress-tls/01b-traefik-service.yaml) and [`03-ingress-apps.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/03-traefik-ingress-tls/03-ingress-apps.yaml):
+From [`01-traefik-daemonset.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/01-traefik-daemonset.yaml), [`01b-traefik-service.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/01b-traefik-service.yaml) and [`03-ingress-apps.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/03-ingress-apps.yaml):
 
 ```yaml
 # Traefik DaemonSet (trimmed), in kube-system
@@ -212,8 +212,8 @@ spec:
 
 - **What happens:** every request arrives at the same port. Traefik reads the `Host` header and picks the Service. `identity/flight/booking/search` return `200`. `nonexistent` returns `404`.
 - **Reading a 404 vs a 503:** the 404 is Traefik's own reply: no rule matched, no backend was contacted. If a rule matches but its Service has no ready Pods, you get `503` instead. 404 means "routing", 5xx means "routing worked, backend didn't".
-- **TLS:** [`generate-certs.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh) makes one self-signed `*.apollo.local` certificate and stores it as `apollo-tls-secret` in **both** namespaces, because each Ingress can only reference a Secret in its own namespace. Traefik decrypts at the edge and talks plain HTTP to the Pods. This is **TLS termination**.
-- **Default certificate fallback:** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection. It serves `TRAEFIK DEFAULT CERT` instead. The app stays healthy; only the certificate changed. `curl -k` hides this, so check the issuer.
+- **TLS:** [`generate-certs.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh) makes one self-signed `*.apollo.local` certificate and stores it as `apollo-tls-secret` in **both** namespaces, because each Ingress can only reference a Secret in its own namespace. Traefik decrypts at the edge and talks plain HTTP to the Pods. This is **TLS termination**.
+- **Default certificate fallback (dual-namespace caveat):** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection—it serves `TRAEFIK DEFAULT CERT` instead. Because Traefik pools certificates across namespaces, triggering that fallback in a break drill requires deleting `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`; deleting only one copy leaves `*.apollo.local` active. `curl -k` hides the fallback, so inspect the issuer line (`subject:` / `issuer:`).
 - **Compared with substage 2:** five ports became one pair. Routing moved from Layer 4 (port numbers) to Layer 7 (hostnames). TLS appeared.
 - **The wall:** the front door is still a NodePort on 30080 / 30443. Real clients expect ports 80 and 443 on a real address.
 
@@ -230,7 +230,7 @@ curl -s -H "Host: identity.apollo.local" http://$LB_IP/healthz
 curl -k -s --resolve identity.apollo.local:443:$LB_IP https://identity.apollo.local/healthz
 ```
 
-From [`01-ip-pool.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml) and [`traefik-loadbalancer-svc.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/04-metallb/traefik-loadbalancer-svc.yaml):
+From [`01-ip-pool.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml) and [`traefik-loadbalancer-svc.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/04-metallb/traefik-loadbalancer-svc.yaml):
 
 ```yaml
 kind: IPAddressPool
@@ -279,6 +279,8 @@ The **Gateway API** is the successor to Ingress. It splits the edge into objects
 
 ```bash
 bash stages/stage2/scripts/apply.sh --substage 5      # no --skip-build: substage 5 needs the HTTPS frontend
+kubectl explain gateway.spec.listeners.allowedRoutes
+kubectl explain httproute.spec.rules.backendRefs
 kubectl get gatewayclass,gateway -A
 kubectl get httproute -A
 kubectl get svc -n envoy-gateway-system               # the proxy Service, type LoadBalancer, MetalLB IP
@@ -289,12 +291,14 @@ for h in identity flight booking search; do
   printf '%-9s ' $h; curl -s -o /dev/null -w '%{http_code}\n' -H "Host: $h.apollo.local" http://$GW/healthz
 done
 curl -s -o /dev/null -w 'frontend %{http_code}\n' -H "Host: frontend.apollo.local" http://$GW/
+curl -s -o /dev/null -w 'cross-ns %{http_code}\n' -H "Host: cross-ns.apollo.local" http://$GW/
+curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -iE '^(HTTP/|location:)'
 
 # On macOS/Windows Docker Desktop (where $GW is not directly host-routable), test via control-plane:
 # docker exec apollo11-control-plane curl -s -H "Host: identity.apollo.local" http://$GW/healthz
 ```
 
-From [`01-gateway.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml), [`00b-envoyproxy.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/05-envoy-gateway/00b-envoyproxy.yaml), [`07-httproute-frontend.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/05-envoy-gateway/07-httproute-frontend.yaml) and [`01a-referencegrant.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml):
+From [`01-gateway.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml), [`00b-envoyproxy.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/00b-envoyproxy.yaml), [`07-httproute-frontend.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/07-httproute-frontend.yaml), [`01a-referencegrant.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml), [`08-httproute-cross-ns-refgrant.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/08-httproute-cross-ns-refgrant.yaml), and [`09-httproute-https-redirect.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/09-httproute-https-redirect.yaml):
 
 ```yaml
 kind: Gateway
@@ -331,6 +335,24 @@ metadata: {name: apollo-gateway-grant, namespace: apollo-airlines-ui}
 spec:
   from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: apollo-airlines-apps}]
   to:   [{group: "", kind: Service, name: frontend}]   # lets routes in -apps point at this Service
+---
+kind: HTTPRoute
+metadata: {name: frontend-cross-ns, namespace: apollo-airlines-apps}
+spec:
+  parentRefs: [{name: apollo-gateway}]
+  hostnames: ["cross-ns.apollo.local"]
+  rules:
+    - backendRefs: [{name: frontend, namespace: apollo-airlines-ui, port: 3000}]
+---
+kind: HTTPRoute
+metadata: {name: https-redirect, namespace: apollo-airlines-apps}
+spec:
+  parentRefs: [{name: apollo-gateway, sectionName: http}]
+  hostnames: ["redirect.apollo.local"]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: {scheme: https, statusCode: 301}
 ```
 
 - **What happens:**
@@ -341,7 +363,8 @@ spec:
 - **Two separate permissions:**
   - *May this route attach to the Gateway?* Decided by the listener's `allowedRoutes`. Failure: `Accepted=False` (`NotAllowedByListeners`) on the route.
   - *May this route point at a Service in another namespace?* Decided by a `ReferenceGrant` in the Service's namespace. Failure: `ResolvedRefs=False` (`RefNotPermitted`).
-  - The frontend route lives next to its Service, so it only needs the first. The grant lets a route in `apollo-airlines-apps` target `frontend` if one is ever added.
+  - `HTTPRoute/frontend` lives in `apollo-airlines-ui` next to its Service, so it only needs `allowedRoutes`. `08-httproute-cross-ns-refgrant.yaml` (`HTTPRoute/frontend-cross-ns` in `apollo-airlines-apps`, `cross-ns.apollo.local` → `apollo-airlines-ui/frontend:3000`) actively exercises `apollo-gateway-grant`: deleting `01a-referencegrant.yaml` flips `frontend-cross-ns` to `ResolvedRefs=False` (`RefNotPermitted`) and returns HTTP `500` on `cross-ns.apollo.local`, while `frontend.apollo.local` keeps returning `200`.
+- **Standard filters without annotations (`09-httproute-https-redirect.yaml`):** `HTTPRoute/https-redirect` binds only to `sectionName: http` and uses Gateway API's built-in `RequestRedirect` filter (`scheme: https`, `statusCode: 301`) on `redirect.apollo.local`. Envoy answers at the edge with `301` `Location: https://redirect.apollo.local/` without touching a backend Pod or controller-specific Ingress annotations.
 - **Status is per object:** GatewayClass `Accepted`; Gateway `Accepted` and `Programmed` (the data plane is live); each route reports `Accepted` and `ResolvedRefs` per parent. A route pointing at a wrong port shows `ResolvedRefs=False`, and requests get a 5xx (Envoy returns 500). Ingress had nothing like this.
 - **One certificate:** the Gateway terminates TLS for every hostname with one Secret in its own namespace. With Ingress, each namespace needed its own copy.
 - **Compared with substage 4:** same MetalLB address model, same hostnames. What changed is *who owns what*, and that every hop now reports its own status. This Gateway + MetalLB pair is the edge in [Stage 3](./stage-3) and every stage after it.
@@ -366,15 +389,31 @@ bash stages/stage2/scripts/verify-tls.sh
 ```
 
 - **What you see:** the HTTPS listener's conditions are all `True`. Booking answers with verification on. The foreign hostname fails with exit code 60: the certificate is only valid for `*.apollo.local`.
-- **What [`verify-tls.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage2/scripts/verify-tls.sh) does:** trusted HTTPS health on each API, the frontend, a passenger login, a populated search, a booking and its cancellation, and the hostname rejection. Its last line is `Trusted HTTPS login, populated search, booking, cancellation, and hostname rejection passed.`
+- **What [`verify-tls.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/scripts/verify-tls.sh) does:** trusted HTTPS health on each API, the frontend, a passenger login, a populated search, a booking and its cancellation, and the hostname rejection. Its last line is `Trusted HTTPS login, populated search, booking, cancellation, and hostname rejection passed.`
 - **Listeners are independent:** if `apollo-tls-secret` is deleted, the HTTPS listener goes `ResolvedRefs=False` (`InvalidCertificateRef`) and HTTPS fails, while plain HTTP on port 80 keeps returning 200. Check the *listener* before suspecting the app.
 - **Using the browser:** follow the [Linux hostname, certificate-trust and cleanup steps](./labs/local-access#browser-on-a-routable-linux-host). Direct Gateway browser access on Docker Desktop is not a verified course path; use the documented API route there.
 
 :::caution[Self-signed certificate gotchas]
 - The certificate is self-signed. Nothing trusts it until you trust it. That is normal for a local cluster and not a production setup.
 - `generate-certs.sh` keeps an existing Secret and only creates missing ones (`--rotate` renews on purpose). If a Secret was deleted and recreated, it is a **new** certificate: extract `/tmp/apollo-ca.crt` again and update local trust. A stale CA copy is a common cause of "it worked yesterday".
-- Pass `--context kind-apollo11` (or set `KUBE_CONTEXT`) to `generate-certs.sh` when running it by hand. It refuses any other context.
+- Pass `--context kind-apollo11` (or `--context kind-apollo11-dev` / `KUBE_CONTEXT`) to `generate-certs.sh` when running it by hand. It refuses any other context.
 :::
+
+### Blind troubleshooting capstone (`fault-drill.sh`)
+
+Once Substage 5 is healthy, practice diagnosing live Envoy Gateway and Service failures without knowing the injected cause upfront using [`fault-drill.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/scripts/fault-drill.sh):
+
+```bash
+bash stages/stage2/scripts/fault-drill.sh --list --context kind-apollo11
+bash stages/stage2/scripts/fault-drill.sh --inject --context kind-apollo11
+# Follow Status -> Events -> Detail -> Logs -> Behavior (record in learner-work/EVIDENCE_TEMPLATE.md)
+# Fix the broken Kubernetes object manually, prove recovery with curl, then validate:
+bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11
+# Or reset cleanly from manifests:
+bash stages/stage2/scripts/fault-drill.sh --restore --context kind-apollo11
+```
+
+Available drill IDs (`--inject-id <name>`): `wrong-selector` (backend `503`/`500` while Pods stay `Running`), `bad-route-port` (frontend `500` while backends stay healthy), `missing-tls-secret` (HTTPS handshake failure while HTTP `80` stays `200`), and `missing-refgrant` (`cross-ns.apollo.local` `500` with `RefNotPermitted` while `frontend.apollo.local` works).
 
 ## When something looks wrong
 
@@ -414,8 +453,8 @@ More in the [troubleshooting page](./troubleshooting).
 | Recovery | `restart:` on one host | None | ReplicaSet replaces Pods | Same |
 | Namespaces | — | `default` | `apollo-airlines` | **`apollo-airlines-apps` / `-ui`** |
 | Service discovery | Docker DNS | Pod IP only | Service + cluster DNS | **Cross-namespace DNS names** |
-| External access | `ports:` | `kubectl port-forward` | NodePort | **Envoy Gateway on a MetalLB IP** |
-| Routing | By port | — | By port | **By hostname (HTTPRoute)** |
+| External access | `ports:` | `kubectl port-forward` | `ClusterIP` + `kubectl port-forward` | **Envoy Gateway on a MetalLB IP** |
+| Routing | By port | — | By port-forward tunnel | **By hostname (HTTPRoute)** |
 | TLS | None | None | None | **Wildcard cert at the Gateway** |
 | Config / secrets | `environment:` | Inline in `pod.yaml` | ConfigMap / Secret | **One copy per namespace** |
 | Data | Named volume | — | `emptyDir` (ephemeral) | `emptyDir` (ephemeral) |
@@ -425,8 +464,8 @@ The teardown now also audits and removes owned Gateway API, Envoy Gateway and Me
 ## Clean up
 
 ```bash
-bash stages/stage2/scripts/verify.sh       # optional: checks whichever substage is active
-bash stages/stage2/scripts/teardown.sh     # removes Traefik, Gateway objects and the four namespaces
+bash stages/stage2/scripts/verify.sh --context kind-apollo11       # checks active substage (1:46, 2:48, 3:49, 4:46, 5:68)
+bash stages/stage2/scripts/teardown.sh --context kind-apollo11     # removes Traefik, Gateway objects and the four namespaces
 kubectl get ns apollo-airlines-apps apollo-airlines-ui envoy-gateway-system metallb-system   # all NotFound
 ```
 

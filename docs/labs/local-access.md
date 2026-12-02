@@ -1,38 +1,106 @@
 ---
 title: "Local Gateway and Browser Access"
-description: "Choose an access route for native Linux or Docker Desktop, verify HTTPS, and remove local trust changes afterwards."
+description: "Choose an access route for native Linux or Docker Desktop, understand TLS Secret ownership, verify HTTPS and SAN rejection, and clean up local trust changes."
 ---
 
 # Local Gateway and browser access
 
-Use this reference after Stage 2 substage 5, or with a running Stage 3–7
-Helm/Kustomize dev snapshot. Commands assume context `kind-apollo11` and
-namespace `apollo-airlines-apps`. Argo uses different namespaces.
+Use this reference after Stage 2 substage 5, or with a running Stage 3–7 Helm/Kustomize dev snapshot. Commands assume context `kind-apollo11` (or `kind-apollo11-dev`) and namespace `apollo-airlines-apps`. Argo CD (Stage 5B) uses per-environment namespaces.
+
+See also the shared upstream reference [`docs/local-https.md`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/docs/local-https.md).
 
 ## Choose the route from your host
 
 | Host | Gateway access | Passenger browser |
 |---|---|---|
-| Native Linux with Docker Engine | MetalLB IP, if the Docker network is routable from the host | Hostname mapping and local certificate trust, below |
-| macOS/Windows with Docker Desktop | Use the HTTPS port-forward below; the MetalLB IP is inside Docker's VM | Direct Stage 2–7 Gateway browser access is not a verified course path; use the API workflow below |
+| Native Linux with Docker Engine | MetalLB L2 IP (`172.18.0.50-100`, typically `172.18.0.50`), directly routable from host | `/etc/hosts` mapping and local certificate trust, below |
+| macOS/Windows with Docker Desktop | `kubectl port-forward` to the Envoy Gateway Service (`8443:443` for `curl --resolve`, or `sudo -E ... 443:443 80:80` for browser) or [`cloud-provider-kind`](https://github.com/kubernetes-sigs/cloud-provider-kind) (`Apollo11/README.md`) | Direct Stage 2–7 Gateway browser access on Docker Desktop is not a verified course path; prefer the `curl` HTTPS workflow below |
 
-Launchpad (`localhost:3000`) and Stage 1's mapped NodePorts are separate access
-paths. Opening a port-forward to the frontend alone does not fix later-stage
-browser access: its JavaScript calls the API hostnames on HTTPS port 443.
+- **Stage 1 vs. Stage 2+ access:** Launchpad (`localhost:3000`) uses Docker Compose host ports, and **all 10 Stage 1 Services are `type: ClusterIP`** accessed via `kubectl port-forward` (zero host ports). Mapped `NodePort`s (`30080–30084`) begin in Stage 2 Substage 2 (`02-nodeport`), Traefik Ingress (`30080`/`30443`) in Substage 3, MetalLB `LoadBalancer` in Substage 4, and Envoy Gateway HTTPS in Substage 5.
+- **Frontend `VITE_*` build-time URLs:** The `frontend` NGINX bundle bakes `VITE_IDENTITY_URL`, `VITE_FLIGHT_URL`, `VITE_BOOKING_URL`, and `VITE_SEARCH_URL` at `docker build` time (`http://` in Stage 2 Substages 1–4; `https://` in Stage 2 Substage 5 through Stage 7). Opening a port-forward to `frontend` alone does not fix later-stage browser calls—its JavaScript calls the four API hostnames on HTTPS port `443`—and switching between HTTP and HTTPS stages always requires rebuilding `frontend`.
 
 :::caution[Unverified]
-The recipes below are checked against the pinned manifests and API workflow,
-but have not received a fresh live run for this documentation change. The
-recorded Stage 2 trusted-HTTPS verifier uses the direct MetalLB address.
-Browser trust stores vary; do not interpret a successful port-forward health
-check as proof of a complete browser workflow.
+The port-forward and browser trust recipes below are checked against the pinned `18c887e` manifests and `stages/stage{2,5}/scripts/verify-tls.sh`, but browser trust stores vary across OSes and releases. The recorded Stage 2 and Stage 5 trusted-HTTPS verifiers test directly against the MetalLB IP on Linux. Do not interpret a successful port-forward health check as proof of a complete browser workflow.
 :::
+
+## How TLS termination and local access paths work
+
+- **Direct MetalLB path (Linux):** MetalLB announces `172.18.0.50` via L2 ARP on the `kind` Docker bridge. Packets reach the Envoy proxy Pod on port `443`, where Envoy terminates TLS using the wildcard certificate referenced by the `Gateway` listener (`DNS:*.apollo.local,DNS:apollo.local`) and forwards plaintext HTTP internally to the matching `ClusterIP` Service endpoints (`identity`, `flight`, `booking`, `search`, `notification`, `frontend`, and `grafana` in Stage 6+).
+- **`kubectl port-forward` path:** Opens a SPDY/WebSocket stream `workstation -> kube-apiserver -> kubelet -> single Envoy Pod` on port `443`. That verifies Envoy TLS termination, SNI matching, and `HTTPRoute` dispatch, **not** MetalLB L2 ARP reachability.
+
+| Check | What it proves | What it does NOT prove |
+|---|---|---|
+| `curl --cacert "$CA_FILE" --resolve "...:18443:127.0.0.1"` | Envoy terminates TLS, presents valid SANs for `*.apollo.local`, and routes `HTTPRoute`s to Ready backends | Does **not** test MetalLB IP routing from the host or OS/browser CA trust |
+| `curl -k https://...` | A TCP/TLS socket answered | Does **not** verify certificate chain or hostname SANs (never use `-k` as verification) |
+
+Condensed `Gateway` TLS listener contract (grounded in `stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml` and `stages/stage5/helm/apollo11/templates/gateway/gateway.yaml`):
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: apollo-gateway
+  namespace: apollo-airlines-apps
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: apollo-tls-secret   # apollo-edge-tls in Stages 5–7
+      allowedRoutes:
+        namespaces:
+          from: All
+```
+
+Inspect listener TLS fields directly against your cluster's Gateway API CRD schema:
+
+```bash
+kubectl explain gateway.spec.listeners.tls
+```
+
+## TLS certificates and Secret ownership
+
+Secret names and namespaces depend on the ingress/gateway controller and packaging stage (`Apollo11/docs/local-https.md`):
+
+| Stage scope | Controller | Secret name | Namespace(s) | Ownership |
+|---|---|---|---|---|
+| **Stage 2 Substage 3** (`03-traefik-ingress-tls`) | Traefik Ingress | `apollo-tls-secret` | `apollo-airlines-apps` **and** `apollo-airlines-ui` | Created by `generate-certs.sh` |
+| **Stage 2 Substage 5 – Stage 4** | Envoy Gateway | `apollo-tls-secret` | `apollo-airlines-apps` | Created by `generate-certs.sh` |
+| **Stages 5–7** (`helm` / `kustomize`) | Envoy Gateway | `apollo-edge-tls` | `apollo-airlines-apps` | Created outside Helm/Kustomize release ownership (`generate-certs.sh`) |
+| **Stage 5 Optional Argo CD (5B)** | Envoy Gateway | `apollo-edge-tls` | `apollo-airlines-{dev,staging,prod}-{apps,ui}` | Pre-created per tenant by `argocd/scripts/bootstrap.sh` |
+
+- **Traefik Substage 3 caveat:** Traefik pools TLS Secrets across namespaces. If you break Substage 3 TLS intentionally, delete `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`.
+
+### Generating certificates (`generate-certs.sh` or optional `mkcert`)
+
+Every HTTPS stage provides a context-guarded certificate script (`kind-apollo11` or `kind-apollo11-dev`):
+
+```bash
+export KUBE_CONTEXT=kind-apollo11
+bash scripts/generate-certs.sh          # keeps existing Secret unless --rotate is passed
+```
+
+If you prefer a locally trusted CA (`mkcert`) so browsers trust `*.apollo.local` without manual authority imports:
+
+```bash
+mkcert -install
+mkcert -cert-file /tmp/apollo-mkcert.crt -key-file /tmp/apollo-mkcert.key '*.apollo.local' apollo.local
+
+# Use apollo-tls-secret (Stages 2–4) or apollo-edge-tls (Stages 5–7):
+kubectl --context "$KUBE_CONTEXT" -n apollo-airlines-apps create secret tls apollo-edge-tls \
+  --cert=/tmp/apollo-mkcert.crt --key=/tmp/apollo-mkcert.key --dry-run=client -o yaml | \
+  kubectl --context "$KUBE_CONTEXT" apply -f -
+```
+
+For Stage 2 Substage 3 (Traefik), apply `apollo-tls-secret` into `apollo-airlines-ui` as well. Never commit `.key` files to Git.
 
 ## HTTPS through a local port-forward
 
-This route needs kubectl, curl, jq and a free local port 18443. It keeps trust
-local to each curl invocation and does not require hostname-file edits.
-In one terminal, from the Apollo11 root:
+This route needs `kubectl`, `curl`, `jq`, and a free local port `18443` (or `8443:443 8080:80` per `Apollo11/README.md`). It keeps certificate trust scoped to `curl` and needs no `/etc/hosts` edits. In one terminal, from the `Apollo11` root:
 
 ```bash
 kubectl config use-context kind-apollo11
@@ -43,8 +111,7 @@ test -n "$ENVOY_SERVICE" && kubectl -n envoy-gateway-system \
   port-forward "svc/$ENVOY_SERVICE" 18443:443
 ```
 
-Expect `Forwarding from 127.0.0.1:18443`. Leave that terminal running. In a
-second terminal, use the same kubeconfig/context and run this in a Bash shell:
+Expect `Forwarding from 127.0.0.1:18443 -> ...`. Leave that terminal running. In a second terminal, open a Bash shell:
 
 ```bash
 bash
@@ -52,6 +119,7 @@ CA_FILE=$(mktemp)
 TLS_SECRET=apollo-tls-secret    # Stages 2–4; use apollo-edge-tls for Stages 5–7
 kubectl -n apollo-airlines-apps get secret "$TLS_SECRET" \
   -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CA_FILE"
+
 route() {
   local host="$1" path="$2"
   shift 2
@@ -59,13 +127,23 @@ route() {
     --cacert "$CA_FILE" --resolve "$host:18443:127.0.0.1" \
     "$@" "https://$host:18443$path"
 }
+
 route frontend.apollo.local / -o /dev/null
 route identity.apollo.local /healthz
+
+# Negative SAN verification: untrusted hostname must fail with curl exit code 60
+curl -sS --max-time 15 --cacert "$CA_FILE" \
+  --resolve "untrusted.apollo.invalid:18443:127.0.0.1" \
+  https://untrusted.apollo.invalid:18443/healthz || echo "curl exit: $?"
 ```
 
-The identity check should return HTTP success. A certificate failure means the
-extracted certificate, hostname or listener is wrong; keep verification enabled.
-Select a real available flight and make a reversible booking:
+```text
+{"status":"ok"}
+curl: (60) SSL: no alternative certificate subject name matches target host name 'untrusted.apollo.invalid'
+curl exit: 60
+```
+
+Select a real available flight and run a reversible booking:
 
 ```bash
 TOKEN=$(route identity.apollo.local /api/users/login \
@@ -88,45 +166,48 @@ route booking.apollo.local "/api/bookings/$BOOKING_ID" \
   -H "Authorization: Bearer $TOKEN" | jq -e '.status == "CANCELLED"'
 ```
 
-Require populated search results, a booking ID, `Booking cancelled` and a final
-`true`. Stop at a failed command and inspect its response before proceeding.
-If interrupted after creation, run the DELETE and final GET with the saved
-booking ID before cleanup.
+```text
+{"message":"Booking cancelled"}
+true
+```
+
+Require populated search results, a booking ID, `Booking cancelled`, and a final `true`. Stop at a failed command and inspect its response before proceeding. If interrupted after creation, run the `DELETE` and final `GET` with the saved booking ID before cleanup.
+
+*(On Docker Desktop when testing the browser SPA on standard port `443`, `Apollo11/README.md` documents either mapping the `*.apollo.local` hostnames to `127.0.0.1` with `sudo -E kubectl port-forward -n envoy-gateway-system "svc/${ENVOY_SERVICE}" 443:443 80:80`, or running `cloud-provider-kind`, with the caveat that host browser trust remains unverified.)*
 
 ## Browser on a routable Linux host
 
-1. Read the current address with `kubectl get gateway apollo-gateway -n apollo-airlines-apps -o wide`.
-2. Confirm host reachability with `curl -H 'Host: frontend.apollo.local' http://<gateway-ip>/`.
-   Replace `<gateway-ip>` with that address. If this times out, use the
-   port-forward route; a hosts-file entry cannot repair routing.
-3. Edit `/etc/hosts` with administrator privileges. Add one marked line, using
-   the real address: `<gateway-ip> frontend.apollo.local identity.apollo.local flight.apollo.local booking.apollo.local search.apollo.local # Apollo11 lab`.
+1. Read the MetalLB address assigned to the Gateway:
+   ```bash
+   GATEWAY_IP=$(kubectl -n envoy-gateway-system get svc \
+     -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
+     -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')
+   echo "$GATEWAY_IP"   # typically 172.18.0.50
+   ```
+2. Extract the TLS certificate as above (`CA_FILE`) and verify **both** positive HTTPS routing and negative SAN rejection directly against `$GATEWAY_IP`:
+   ```bash
+   curl -fsS --cacert "$CA_FILE" --resolve "identity.apollo.local:443:${GATEWAY_IP}" \
+     https://identity.apollo.local/healthz
+   curl -sS --cacert "$CA_FILE" --resolve "untrusted.apollo.invalid:443:${GATEWAY_IP}" \
+     https://untrusted.apollo.invalid/healthz || echo "curl exit: $?"
+   ```
+   If this times out, use the port-forward route above; a hosts-file entry cannot repair L2 routing.
+3. Edit `/etc/hosts` with administrator privileges. Add one marked line using the real address (note `notification.apollo.local` also has a Gateway route, and `grafana.apollo.local` arrives in Stage 6 via a cross-namespace `HTTPRoute` in `apollo-observability`):
+   ```text
+   172.18.0.50 frontend.apollo.local identity.apollo.local flight.apollo.local booking.apollo.local search.apollo.local grafana.apollo.local # Apollo11 lab
+   ```
    Remove or update older entries for those names.
-4. Extract the certificate as above. For a dedicated Firefox profile, open
-   Settings → Privacy & Security → Certificates → View Certificates → Authorities,
-   import the extracted certificate and enable trust for identifying websites.
-   If the browser refuses it as an authority, use the curl route and retain the
-   error rather than disabling certificate checks. Other browsers may use a
-   different trust store; importing into one does not configure the others.
-5. Open `https://frontend.apollo.local`. Sign in as
-   `passenger@apolloairlines.com` / `pass123`, search a seeded route/date, book,
-   then cancel. In Developer Tools → Network, require successful HTTPS API calls
-   to the mapped service names, with no certificate or mixed-content failures.
+4. Import `$CA_FILE` into a dedicated browser profile (or use `mkcert` above). In Firefox: Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import, and enable trust for identifying websites. If the browser refuses it as an authority, use the `curl` route and retain the error rather than disabling certificate checks. Other browsers may use a different trust store; importing into one does not configure the others.
+5. Open `https://frontend.apollo.local`. Sign in as `passenger@apolloairlines.com` / `pass123`, search a seeded route/date, book, then cancel. In Developer Tools → Network, require successful `https://` API calls to `identity.apollo.local`, `flight.apollo.local`, `booking.apollo.local`, and `search.apollo.local` with zero certificate or mixed-content errors.
 
-Changing clusters or regenerating the TLS Secret can change the address and
-certificate. Re-extract and compare them before updating mappings or trust.
+Changing clusters or regenerating the TLS Secret (`generate-certs.sh --rotate`) changes the address or certificate. Re-extract and compare them before updating mappings or trust.
 
 ## Clean up host changes
 
 - Cancel any booking created above before removing access.
 - Stop the port-forward with `Ctrl+C` in its terminal.
 - In the Bash shell holding `CA_FILE`, run `rm -f "$CA_FILE"`, then `exit`.
-  This restores the parent shell's variables.
-- Remove the marked Apollo11 line from `/etc/hosts` if you added it. Remove the
-  imported lab certificate from the browser's Authorities list, or delete the
-  dedicated test profile. Removing the extracted file alone does not revoke
-  browser trust.
+- Remove the marked `# Apollo11 lab` line from `/etc/hosts` if you added it. Remove the imported lab certificate from the browser's Authorities list, or delete the dedicated test profile. Removing the extracted file alone does not revoke browser trust.
 - Run the installed stage's documented teardown when finished with the stage.
 
-For failures, check the [networking troubleshooting flow](../troubleshooting)
-and the stage's listener/route conditions before changing application code.
+For failures, check the [networking troubleshooting flow](../troubleshooting) and the stage's `Gateway` listener and `HTTPRoute` `Accepted`/`ResolvedRefs` conditions before changing application code.

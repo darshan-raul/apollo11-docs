@@ -7,238 +7,299 @@ description: "Desired versus observed state, the observe-compare-act loop, why K
 
 *Ignition*
 
-**You will be able to:** explain a reconciliation loop in your own words, read an object's `spec` and `status` as desired and observed state, explain why controllers survive missed events, and apply five questions to any Kubernetes object you meet.
+:::info[What you will learn]
+- Trace the `Observe -> Diff -> Act` reconciliation cycle in distributed-systems terms without treating Kubernetes as a black box.
+- Read `spec`, `status`, `metadata.generation`, and `status.observedGeneration` on a live ReplicaSet or Deployment in `apollo-airlines`.
+- Explain why level-triggered Informer caches (`List` + `Watch` via `resourceVersion` + workqueue + periodic resync) recover from missed events, and how `Lease` objects prevent split-brain actions across `kube-controller-manager` replicas.
+- Pause `kube-controller-manager` on `kind-apollo11`, prove reconciliation halts, restore it, and verify HTTP recovery.
+:::
 
-A bare Pod that is deleted stays deleted. Nothing in the cluster holds the goal "there should be one of these". This chapter is about the mechanism that holds goals and keeps them true. It is the single most important idea in Kubernetes: almost every feature you meet later is one more instance of it.
+A bare Pod like `apollo-shell` disappears permanently if deleted because no object in `etcd` declares that it ought to exist. Keeping workloads alive, scaling replicas, maintaining `EndpointSlice` lists, and rolling out versions all rely on a single distributed-systems pattern: **continuous closed-loop reconciliation**.
 
-## Cruise control: one loop
+## Closed-loop reconciliation: observe, diff, act
 
-Think of cruise control in a car. You do not tell the engine "add 10% throttle now". You set a **target speed** and take your foot off.
+Every Kubernetes controller runs an endless control loop against `kube-apiserver`:
 
 ```mermaid
 flowchart LR
-  set["You set: 100 km/h<br/>(desired state)"] --> cmp{"compare"}
-  sensor["Speedometer reads 94 km/h<br/>(observed state)"] --> cmp
-  cmp -->|"too slow"| act["open the throttle a little"]
-  cmp -->|"too fast"| act2["close the throttle a little"]
-  cmp -->|"equal"| none["do nothing"]
-  act --> car["the car"]
-  act2 --> car
-  car --> sensor
+  spec["Desired state (spec)<br/>stored in etcd"] --> cmp{"Diff:<br/>desired == observed?"}
+  obs["Observed state<br/>(live objects & Pod status)"] --> cmp
+  cmp -->|"gap exists"| act["Act via kube-apiserver<br/>(create/delete Pod, patch status)"]
+  cmp -->|"converged"| idle["Update status, requeue on next Watch/resync"]
+  act --> world["Scheduler + kubelet<br/>converge runtime state"]
+  world --> obs
 ```
 
-Cruise control has a few properties that matter:
+Three properties define this loop:
 
-- **It holds a goal, not a command.** On a hill the car slows; the system notices and adds throttle. You never asked for "more throttle on hills".
-- **It never finishes.** Reaching 100 km/h is not the end; it keeps measuring and correcting for as long as it is switched on.
-- **It takes small steps.** It nudges the throttle, then measures again, rather than calculating one perfect action.
-- **It only needs the current reading.** It does not care *why* the car slowed (hill, wind, trailer). It sees the gap and closes it.
+1. **Indirect actuation via the API server:** As shown in [Architecture and the basic flow](./architecture), a controller never connects to a node or calls `containerd`. To fix a missing Pod, the controller writes a new Pod object to `kube-apiserver`; `kube-scheduler` and `kubelet` react separately.
+2. **Idempotent incremental steps:** Each pass computes the current delta and takes one bounded step toward convergence, then re-observes on the next pass.
+3. **Never terminates while the parent object exists:** Reaching `replicas: 2` does not end the loop—it keeps observing indefinitely so any future drift (a Pod deletion, a node failure, a `spec` edit) is corrected automatically.
 
-## Autopilot: many loops at once
+## `spec` vs. `status` (and `observedGeneration`) on a ReplicaSet
 
-An aircraft autopilot is the same idea, multiplied. It is really a set of independent loops, each holding one value:
-
-```mermaid
-flowchart TB
-  subgraph AP["Autopilot"]
-    direction LR
-    alt["altitude hold<br/>target: 35,000 ft<br/>moves the elevators"]
-    hdg["heading hold<br/>target: 270°<br/>moves the ailerons"]
-    thr["autothrottle<br/>target: 480 knots<br/>moves the throttles"]
-  end
-  turb["turbulence pushes<br/>the aircraft off course"] --> plane["the aircraft"]
-  alt --> plane
-  hdg --> plane
-  thr --> plane
-  plane -->|"instruments"| AP
-```
-
-No single loop flies the plane. Each one watches a narrow slice, and together they hold the whole flight plan. Turbulence knocks the aircraft off; each loop independently pulls its own value back.
-
-**Kubernetes is an autopilot for your application.** Each loop is called a **controller**. One holds the number of copies, one holds the list of healthy Pods behind a name, one makes sure finished jobs are cleaned up, one notices dead nodes, and so on. Each runs the same cycle, called **reconciliation**:
-
-1. **Observe:** read the desired state and the actual state.
-2. **Compare:** is there a gap?
-3. **Act:** make one small change that moves reality towards the goal. Then go back to step 1.
-
-### Where the analogy breaks
-
-An autopilot moves the control surfaces directly. A Kubernetes controller **never touches the world directly**. It acts by writing to the API server: "create a Pod object", "update this status". Other components notice that write and do their part, as you saw in [Architecture and the basic flow](./architecture). A controller "creating a Pod" means writing a Pod record; the scheduler and kubelet do the rest.
-
-## Desired and observed: `spec` and `status`
-
-Every goal-holding object in Kubernetes keeps both halves of the loop in one place:
+Goal-holding Kubernetes objects pair user intent and controller telemetry in the same resource:
 
 ```yaml
+# Excerpt from Stage 1 booking ReplicaSet in namespace apollo-airlines
 apiVersion: apps/v1
 kind: ReplicaSet
 metadata:
-  name: web
-spec:              # desired state: written by you (or by another controller)
-  replicas: 3
-  # ...
-status:            # observed state: written by the controller
+  name: booking-7f8d9c6b4d
+  namespace: apollo-airlines
+  generation: 1                # incremented by kube-apiserver when spec changes
+spec:                          # desired state: owned by the parent Deployment (or user)
   replicas: 2
-  readyReplicas: 2
+  selector:
+    matchLabels:
+      app: booking
+      pod-template-hash: 7f8d9c6b4d
+status:                        # observed state: written exclusively by ReplicaSet controller
+  observedGeneration: 1        # latest spec generation the controller has processed
+  replicas: 2
+  fullyLabeledReplicas: 2
+  readyReplicas: 1             # only 1 of 2 Pods currently passes /readyz
+  availableReplicas: 1
 ```
 
 ```mermaid
 flowchart LR
-  you["You"] -->|"write spec<br/>(replicas: 3)"| obj["object<br/>spec + status"]
-  ctrl["controller"] -->|"reads spec"| obj
-  ctrl -->|"observes Pods"| world["the cluster"]
-  ctrl -->|"acts: create Pod"| world
-  ctrl -->|"writes status<br/>(replicas: 2 → 3)"| obj
-  you -->|"read status"| obj
+  user["Deployment controller / User"] -->|"writes spec<br/>(increments generation)"| obj["ReplicaSet object<br/>in etcd"]
+  rc["ReplicaSet controller"] -->|"reads spec + Lists/Watches Pods"| obj
+  rc -->|"creates/deletes Pods"| api["kube-apiserver"]
+  rc -->|"writes status + observedGeneration"| obj
 ```
 
-- **`spec`** is what you want. You write it.
-- **`status`** is what the controller has observed. It writes it; you read it.
-- When `spec` and `status` disagree, the loop is still working, or something is stopping it. That gap is the first thing to look at when debugging.
+- **`spec`:** Desired state authored by you or an upstream controller (`Deployment`).
+- **`status`:** Observed state reported by the owning controller.
+- **`metadata.generation` vs. `status.observedGeneration`:** If `observedGeneration < generation`, the controller has not yet processed your latest `spec` edit. If `observedGeneration == generation` but `status.readyReplicas < spec.replicas`, the controller processed your spec and created the Pod(s), and something downstream (scheduling, image pull, or `/readyz`) is blocking readiness.
 
-## Level, not edge: why controllers recover
+## Level-triggered vs. edge-triggered control (and Informer watches)
 
-There are two ways to build a loop:
+Distributed controllers can react to changes in two ways:
 
-- **Edge-triggered:** react to *events*. "A Pod was deleted, so create one." If you miss the event, the work is lost.
-- **Level-triggered:** react to the *current state*. "There are 2 Pods and there should be 3, so create one." Whenever you look, you see the gap.
-
-Kubernetes controllers are level-triggered, like cruise control reading the speedometer.
+- **Edge-triggered:** React strictly to change events (*"PodDeleted event arrived → create 1 Pod"*). If the controller process crashes, restarts, or drops its network socket while the event fires, that work is permanently lost.
+- **Level-triggered:** Compute action from current state (*"Observed 1 matching Pod, desired 2 → create 1 Pod"*). Even if events were missed during downtime, the next state inspection sees the exact gap.
 
 ```mermaid
 sequenceDiagram
-  participant C as ReplicaSet controller
-  participant A as API server
-  Note over A: replicas: 3, Pods: 3
-  Note over C: controller crashes
-  A->>A: a Pod is deleted (Pods: 2)
-  Note over C: missed the event entirely
-  Note over C: controller restarts
-  C->>A: list current state
-  A-->>C: want 3, have 2
-  C->>A: create 1 Pod
-  Note over A: Pods: 3 again
+  participant RC as ReplicaSet controller
+  participant API as kube-apiserver (etcd)
+  Note over API: spec.replicas: 2 · matching Pods: 2
+  Note over RC: controller Pod restarts (offline 15s)
+  API->>API: Pod booking-... deleted (matching Pods: 1)
+  Note over RC: Watch event missed while offline
+  Note over RC: controller restarts
+  RC->>API: LIST Pods + ReplicaSets (captures resourceVersion=4102)
+  API-->>RC: 1 matching Pod, spec.replicas=2
+  RC->>API: WATCH starting at resourceVersion=4102
+  Note over RC: Workqueue diffs state: want 2, have 1
+  RC->>API: POST Pod (create 1 replacement)
+  Note over API: matching Pods: 2 again
 ```
 
-Because each pass compares current levels, a controller that was down, restarted, or missed a notification simply sees the gap the next time it looks, and closes it. This is why Kubernetes heals itself after its *own* components fail.
+Inside `kube-controller-manager`, controllers achieve both low latency and level-triggered safety using the **Informer** pattern:
 
-### Watching, not polling
+1. **Reflector (`List` + `Watch`):** On startup, the controller lists all relevant objects at a consistent `etcd` `resourceVersion`, then opens a long-lived HTTPS Watch stream from that `resourceVersion` forward (never polling `etcd` every second).
+2. **Thread-safe local cache:** Incoming Watch events update an in-memory cache so controllers read state locally without hammering `kube-apiserver`.
+3. **Deduplicating Workqueue:** Events enqueue only object keys (`apollo-airlines/booking-7f8d9c6b4d`), not full payloads. Multiple rapid events coalesce into one reconciliation pass that reads current state from the cache.
+4. **Periodic resync:** Every resync interval, the Informer re-enqueues cached keys as a safety net against subtle state drift.
 
-Controllers do not ask the API server "anything new?" every second. Each opens a **watch**: one long-lived request that streams every change to the kinds of object it cares about. The controller keeps a local copy of those objects, updated by the stream, and wakes up to reconcile when something changes. It also re-checks everything periodically, as a safety net.
+## Composing controllers and leader election
 
-## Controllers build on each other
-
-A controller's *output* is often another controller's *input*. That lets simple loops combine into rich behaviour:
+Complex behavior emerges by chaining single-purpose controllers, where one controller's output object is the next controller's input:
 
 ```mermaid
 flowchart TB
-  you["You write a<br/>Deployment"] --> dc["Deployment<br/>controller"]
-  dc -->|"writes a"| rs["ReplicaSet"]
-  rs --> rsc["ReplicaSet<br/>controller"]
-  rsc -->|"writes"| pods["Pods"]
-  pods --> sch["scheduler"]
-  sch -->|"writes node choice"| pods2["Pods with a node"]
-  pods2 --> kub["kubelet"]
-  kub -->|"starts"| ctr["containers"]
+  you["User applies Deployment"] --> dc["Deployment controller"]
+  dc -->|"creates/scales"| rs["ReplicaSet"]
+  rs --> rsc["ReplicaSet controller"]
+  rsc -->|"creates/deletes"| pod["Pod (spec.nodeName empty)"]
+  pod --> sch["kube-scheduler"]
+  sch -->|"writes spec.nodeName"| bpod["Pod (bound to worker)"]
+  bpod --> kub["kubelet"]
+  kub -->|"CRI / CNI"| ctr["Running containers"]
 ```
 
-Each box only knows its own slice: the Deployment controller does not know how Pods are scheduled, and the kubelet does not know Deployments exist. You will build this chain up one link at a time: [ReplicaSets](./replicasets) next, then [Deployments](./deployments).
+Each loop is isolated: `kubelet` does not know Deployments exist, and the Deployment controller never picks worker nodes. Most built-in cluster controllers run inside a single binary, `kube-controller-manager`:
 
-The built-in controllers live together in one program, `kube-controller-manager`. The ones you meet in this course:
-
-| Controller | Holds this goal | By doing |
+| Built-in controller | Reconciled goal | API writes performed |
 |---|---|---|
-| ReplicaSet | N copies of a Pod exist | Creating or deleting Pods |
-| Deployment | The right version is rolled out | Creating and scaling ReplicaSets |
-| StatefulSet | Ordered Pods with stable names and disks | Creating Pods and claims one by one (Stage 3) |
-| DaemonSet | One Pod on every node | Creating a Pod per node |
-| Job / CronJob | Work runs to completion, or on a schedule | Creating Pods until enough succeed |
-| EndpointSlice | A Service lists its ready Pods | Updating address lists (Stage 1) |
-| Node lifecycle | Dead nodes are noticed | Marking nodes `NotReady`, evicting their Pods |
-| Garbage collector | Nothing outlives its owner | Deleting objects whose owner is gone |
+| **ReplicaSet** | Maintain N Pods matching `selector` | Creates or deletes `Pod`s; updates `ReplicaSet.status` |
+| **Deployment** | Progress template revisions safely | Creates, scales, and retains `ReplicaSet`s |
+| **StatefulSet** | Ordered Pods with stable ordinal identities and PVCs | Creates/deletes Pods and PVCs sequentially (Stage 3) |
+| **DaemonSet** | One Pod per eligible node | Creates node-pinned Pods (e.g., `kindnet`, `kube-proxy`) |
+| **Job / CronJob** | Complete N successful runs (or on cron schedule) | Creates `Pod`s until `completions` satisfied |
+| **EndpointSlice** | Mirror ready Pod IPs behind each `Service` | Updates `EndpointSlice` addresses as `Ready` changes (Stage 1) |
+| **Node lifecycle** | Detect unresponsive nodes | Marks nodes `NotReady` and evicts Pods after grace timeout |
+| **Garbage collector** | Remove orphaned dependents | Deletes child objects once `ownerReferences` target vanishes |
 
-Production clusters run two or three copies of `kube-controller-manager` for availability. Only one acts at a time; the copies compete for a **Lease** object, and the holder is the leader. Otherwise two copies might each create the missing Pod.
+### Leader election via `Lease` objects
 
-## What reconciliation does not do
+Multi-node production clusters run multiple `kube-controller-manager` (and `kube-scheduler`) replicas for high availability. If three controller managers acted simultaneously, a single missing Pod would trigger three duplicate replacements. Kubernetes prevents split-brain writes using **`Lease` objects in `kube-system`**: only the replica currently holding the active `kube-controller-manager` Lease runs the reconciliation loops; standby replicas wait and take over if the leader fails to renew its Lease before `leaseDurationSeconds` expires.
 
-A loop restores what its goal describes, and nothing else.
+## What reconciliation does not guarantee
 
-| A controller will | A controller will not |
+| What a controller loop does | What it does NOT do |
 |---|---|
-| Recreate a missing Pod from its template | Recreate data held only in the lost Pod's memory |
-| Keep a count of Pods | Check that your app gives correct answers |
-| Replace a Pod on a dead node | Prevent the next node from dying |
-| Keep fighting the same gap | Tell you *why* it cannot close it (you read events and status for that) |
+| Replaces a deleted or evicted Pod from its template | Does **not** recover ephemeral memory or writable-layer files from the lost Pod |
+| Keeps `spec.replicas` Pods running | Does **not** verify business logic correctness beyond configured probes |
+| Retries failed reconciliations indefinitely | Does **not** fix invalid image tags, missing Secrets, or insufficient cluster CPU/RAM |
+| Recovers missed Watch events after restart | Does **not** undo side effects written to databases while a broken version ran |
 
-## Five questions for every object
+## Five diagnostic questions for any Kubernetes resource
 
-Use these on every new Kubernetes object you meet. They turn a list of YAML fields into a loop you can reason about:
+Whenever you encounter a new Kubernetes resource (in Ignition, Stage 1 Services, Stage 3 StatefulSets, or Stage 7 HPAs), answer these five questions:
 
-1. What application problem does it solve?
-2. Which field records the desired state?
-3. Which controller observes it?
-4. What action can that controller take?
-5. What evidence shows the result is useful, and what does the mechanism *not* guarantee?
+1. **What problem does it solve?** (e.g., keeping N identical stateless Pods alive.)
+2. **Where is the desired state declared?** (e.g., `spec.replicas` and `spec.template`.)
+3. **Which controller watches it?** (e.g., the ReplicaSet controller inside `kube-controller-manager`.)
+4. **What API objects does that controller create or mutate?** (e.g., creates/deletes `Pod` objects and writes `ReplicaSet.status`.)
+5. **What behavioral proof confirms success—and what boundary remains?** (e.g., `kubectl port-forward` + `curl` returns `200`, noting container memory is still ephemeral.)
 
-For a missing Pod of a 3-replica set: the problem is "keep 3 copies serving"; the desired state is `spec.replicas`; the ReplicaSet controller observes the gap; it creates a Pod; and the evidence is a real request succeeding, not just a new Pod name.
+## Lab: pause `kube-controller-manager` and prove level-triggered recovery
 
-## Try it
-
-Stop the controllers and watch nothing heal, then start them and watch the loop catch up. Run on the Ignition kind cluster.
+On `kind-apollo11`, pause `kube-controller-manager` by moving its static-Pod manifest out of `/etc/kubernetes/manifests`, delete a Pod while no controller is watching, and prove that restoring the controller reconciles purely from current cluster state.
 
 :::caution
-This temporarily disables the controller manager. Only do it on a local practice cluster.
+Moving `/etc/kubernetes/manifests/kube-controller-manager.yaml` halts all built-in cluster controllers temporarily. Run this drill only on your local `kind` practice cluster, and restore the file at the end.
 :::
 
+1. **Inspect leader election `Lease`s and launch an `apollo-web` Deployment (`busybox:1.36.1` HTTP server):**
+
 ```bash
-kubectl create deployment loop-demo --image=nginx:1.27-alpine --replicas=2
-kubectl rollout status deploy/loop-demo
-
-# Stop the controller manager (it is a static Pod: move its file away)
-docker exec apollo11-control-plane mv /etc/kubernetes/manifests/kube-controller-manager.yaml /tmp/
-sleep 20
-
-kubectl delete pod -l app=loop-demo --wait=false
-sleep 5
-kubectl get pods -l app=loop-demo        # nothing replaces them
-kubectl get rs -l app=loop-demo          # DESIRED 2, CURRENT stale
-
-# Start it again: the loop sees "want 2, have 0" and acts
-docker exec apollo11-control-plane mv /tmp/kube-controller-manager.yaml /etc/kubernetes/manifests/
-sleep 30
-kubectl get pods -l app=loop-demo        # 2 new Pods
-kubectl delete deployment loop-demo
+kubectl -n kube-system get leases
 ```
 
-- No event was replayed. The controller came back, listed the current state, saw the gap and closed it: level-triggered reconciliation.
+Output (excerpt — holder name and ages vary per run):
+
+```text
+NAME                                         HOLDER                                            AGE
+apiserver-7x4n2p9q8v...                      apiserver-7x4n2p9q8v...                           25m
+kube-controller-manager                      apollo11-control-plane_8e4f1a29-3c10-4b88...      25m
+kube-scheduler                               apollo11-control-plane_19a2d5c4-7f02-4a11...      25m
+```
+
+Create a two-replica `apollo-web` Deployment running the same BusyBox HTTP server used in Ignition:
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apollo-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: apollo-web
+  template:
+    metadata:
+      labels:
+        app: apollo-web
+    spec:
+      containers:
+        - name: apollo-web
+          image: busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "mkdir -p /www && printf 'Apollo11 loop ok\n' > /www/index.html && exec httpd -f -p 8080 -h /www"]
+          ports:
+            - containerPort: 8080
+YAML
+kubectl rollout status deployment/apollo-web
+kubectl get pods -l app=apollo-web
+```
+
+Output (excerpt):
+
+```text
+deployment.apps/apollo-web created
+deployment "apollo-web" successfully rolled out
+NAME                          READY   STATUS    RESTARTS   AGE
+apollo-web-6b9d8f4c7d-9k2mx   1/1     Running   0          7s
+apollo-web-6b9d8f4c7d-p4v8z   1/1     Running   0          7s
+```
+
+2. **Stop `kube-controller-manager` and delete both Pods while it is down:**
+
+```bash
+docker exec apollo11-control-plane mv /etc/kubernetes/manifests/kube-controller-manager.yaml /tmp/
+sleep 12
+kubectl -n kube-system get pods | grep controller-manager || echo "controller-manager stopped"
+kubectl delete pod -l app=apollo-web --wait=true
+kubectl get rs,pods -l app=apollo-web
+```
+
+Output (excerpt):
+
+```text
+controller-manager stopped
+pod "apollo-web-6b9d8f4c7d-9k2mx" deleted
+pod "apollo-web-6b9d8f4c7d-p4v8z" deleted
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-6b9d8f4c7d   2         2         2       45s
+
+No resources found in default namespace.
+```
+
+Look closely at that `ReplicaSet` line: `DESIRED 2`, yet `CURRENT 2` is stale because `kube-controller-manager` is down and nobody is reconciling `ReplicaSet.status` or creating new Pods.
+
+3. **Restore `kube-controller-manager` and prove level-triggered recovery + HTTP behavior:**
+
+```bash
+docker exec apollo11-control-plane mv /tmp/kube-controller-manager.yaml /etc/kubernetes/manifests/
+kubectl -n kube-system wait --for=condition=Ready pod/kube-controller-manager-apollo11-control-plane --timeout=60s
+kubectl rollout status deployment/apollo-web --timeout=60s
+kubectl get rs,pods -l app=apollo-web
+kubectl exec deployment/apollo-web -- wget -qO- http://127.0.0.1:8080/
+kubectl delete deployment apollo-web
+```
+
+Output (excerpt — Pod suffixes vary per run):
+
+```text
+pod/kube-controller-manager-apollo11-control-plane condition met
+deployment "apollo-web" successfully rolled out
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-6b9d8f4c7d   2         2         2       95s
+
+NAME                          READY   STATUS    RESTARTS   AGE
+apollo-web-6b9d8f4c7d-f7n2q   1/1     Running   0          10s
+apollo-web-6b9d8f4c7d-m3x9r   1/1     Running   0          10s
+
+Apollo11 loop ok
+deployment.apps "apollo-web" deleted
+```
+
+No missed `DELETE` event was replayed. On startup, the ReplicaSet controller listed current state from `kube-apiserver`, compared `0` observed Pods against `spec.replicas: 2`, and created two new Pods whose HTTP server responded `Apollo11 loop ok`.
 
 ## Common misconceptions
 
-- **"Reconciliation happens once, at deploy time."** It runs continuously, for as long as the object exists.
-- **"Controllers react to events, so a missed event is lost work."** They compare current state on every pass.
-- **"A controller starts containers."** It writes objects. The scheduler and kubelet turn them into running containers.
-- **"`status` is something I should set."** It belongs to the controller. You set `spec`.
+- **"Controllers run once at `kubectl apply` time."** Every controller runs continuously for as long as its target resource exists in `etcd`.
+- **"If a controller misses a delete event, the cluster stays out of sync forever."** Controllers are level-triggered and build an Informer cache via `List` + `Watch` + periodic resync, so they detect the state discrepancy on restart.
+- **"Controllers start containers directly."** Controllers only write API objects (`Pod`s, `ReplicaSet`s, `status`). `kube-scheduler` assigns nodes and `kubelet` calls `containerd`.
+- **"Multiple `kube-controller-manager` replicas double-create Pods."** Leader election via `Lease` objects in `kube-system` ensures only one replica actively reconciles at a time.
 
 ## Check yourself
 
 <details>
-<summary>In cruise control terms, what are Kubernetes' "target speed", "speedometer" and "throttle"?</summary>
+<summary>What two components of the Informer loop allow a controller to both react immediately and recover if its process crashes?</summary>
 
-The target is the object's `spec` (for example `replicas: 3`). The speedometer is the controller observing the cluster (counting matching Pods). The throttle is the action it takes through the API (creating or deleting Pods).
+A `List` + `Watch` stream anchored on `etcd`'s `resourceVersion` gives real-time event delivery into a local cache and deduplicating workqueue without polling, while re-listing on startup plus periodic resync ensures level-triggered recovery from any missed events.
 </details>
 
 <details>
-<summary>The controller manager is down for a minute and a Pod is deleted meanwhile. What happens when it comes back?</summary>
+<summary>In Stage 1's <code>apollo-airlines</code> namespace, <code>metadata.generation</code> equals <code>status.observedGeneration</code> on the <code>booking</code> ReplicaSet, yet <code>status.readyReplicas</code> is <code>1</code> out of <code>spec.replicas: 2</code>. What does that indicate?</summary>
 
-It lists the current state, sees fewer Pods than wanted, and creates a replacement. Nothing needs to be replayed, because controllers are level-triggered.
+The controller already observed the latest `spec` and acted on it, so the loop itself is not stuck before processing. One of the two Pods is blocked downstream (unscheduled, image pulling, crashing, or failing `/readyz`). Inspect `kubectl get pods -n apollo-airlines -l app=booking` and `kubectl describe pod`.
 </details>
 
 <details>
-<summary><code>spec.replicas</code> is 3 but <code>status.readyReplicas</code> is 2 for ten minutes. What does that tell you?</summary>
+<summary>Why does <code>kube-system</code> contain <code>Lease</code> objects for <code>kube-controller-manager</code> and <code>kube-scheduler</code>?</summary>
 
-The loop cannot close the gap. Something is blocking it: the third Pod cannot be scheduled, cannot pull its image, keeps crashing, or never becomes ready. Read the Pods' status and events.
+To coordinate leader election across multiple control-plane replicas so only one active leader reconciles objects or binds Pods at any given moment.
 </details>
 
 ## Where this leads
 
-The simplest useful controller keeps a number of identical Pods alive. [ReplicaSets](./replicasets) shows exactly how it counts, what it creates, and how it decides which Pods are "its own".
+The first concrete controller you will examine is the one responsible for keeping `N` identical Pods alive. [ReplicaSets: keeping N Pods alive](./replicasets) inspects how `selector`, `template`, and `ownerReferences` operate, followed by [Deployments: changing versions safely](./deployments) for versioned rollouts.

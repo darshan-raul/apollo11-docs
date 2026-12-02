@@ -7,189 +7,355 @@ description: "How a Deployment manages one ReplicaSet per version, performs a ro
 
 *Ignition*
 
-**You will be able to:** explain why a Deployment sits on top of ReplicaSets, walk through a rolling update step by step, predict how `maxSurge` and `maxUnavailable` pace it, and say what `kubectl rollout undo` actually changes.
+:::info[What you will learn]
+- Read a complete `Deployment` manifest (`stages/stage1/k8s/apps/booking/booking-dep.yaml`) and inspect `spec.strategy` defaults via `kubectl explain` and `--dry-run=client -o yaml`.
+- Trace the `Deployment -> ReplicaSet (pod-template-hash) -> Pod` ownership chain and compute `maxSurge` / `maxUnavailable` steps for `replicas: 3` and Stage 1's `replicas: 2`.
+- Explain how `readinessProbe`, `minReadySeconds`, `progressDeadlineSeconds`, and Deployment `conditions` (`Available`, `Progressing`, `ReplicaFailure`) stall broken rollouts before old Pods are retired.
+- Execute a full `apollo-web` rollout, deliberately break it with an invalid image tag while proving old Pods still serve HTTP, then recover with `kubectl rollout undo`.
+:::
 
-A ReplicaSet keeps a count, but it cannot move Pods from one version to another. A **Deployment** adds that: you change the Pod template, and it replaces Pods gradually, checking each new one is ready before retiring an old one. It is the object you will write for almost every long-running service.
+A `ReplicaSet` keeps `N` identical Pods running, but editing its `spec.template` leaves running Pods untouched. A **Deployment** solves version transitions by owning **one `ReplicaSet` per template revision** and shifting `spec.replicas` from the old ReplicaSet to the new ReplicaSet only as new Pods pass readiness checks.
 
-## A Deployment manages ReplicaSets
+## How a Deployment orchestrates ReplicaSets
 
-A Deployment looks almost exactly like a ReplicaSet: replicas, selector, template. The difference is what it does with them. Instead of creating Pods, it creates **one ReplicaSet per version of the template** and decides how many replicas each should have.
+Here is Stage 1's actual `booking` Deployment (`stages/stage1/k8s/apps/booking/booking-dep.yaml`):
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking
+  namespace: apollo-airlines
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: booking
+  template:
+    metadata:
+      labels:
+        app: booking
+    spec:
+      serviceAccountName: booking
+      containers:
+        - name: booking
+          image: apollo11/booking:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8082
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: apollo-airlines-secrets
+                  key: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: "postgresql://postgres:$(POSTGRES_PASSWORD)@booking-db:5432/booking?sslmode=disable"
+            # ... FLIGHT_SERVICE_URL, IDENTITY_SERVICE_URL, NOTIFICATION_SERVICE_URL, JWT_SECRET, PORT
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 5
+```
+
+Notice `spec.strategy` is omitted in `booking-dep.yaml`, so `kube-apiserver` mutating admission defaults it to `RollingUpdate` (`maxSurge: 25%`, `maxUnavailable: 25%`). You can scaffold a Deployment locally and inspect strategy fields with:
+
+```bash
+kubectl create deployment apollo-web --image=busybox:1.36.1 --replicas=3 --port=8080 --dry-run=client -o yaml
+kubectl explain deployment.spec.strategy
+```
+
+When the Deployment controller creates a `ReplicaSet` from `spec.template`, it hashes the template into a **`pod-template-hash`** label and appends that hash to the ReplicaSet name (`<deployment>-<hash>`), which the ReplicaSet then prefixes onto every Pod (`<deployment>-<hash>-<random>`):
 
 ```mermaid
 flowchart TB
-  D["Deployment 'web'<br/>replicas: 3<br/>template: nginx:1.28"]
-  D -->|"owns"| RS1["ReplicaSet web-6d4f8b<br/>template: nginx:1.27<br/>replicas: 0"]
-  D -->|"owns"| RS2["ReplicaSet web-79c5d9<br/>template: nginx:1.28<br/>replicas: 3"]
-  RS2 -->|"owns"| P1["Pod web-79c5d9-abcde"]
-  RS2 --> P2["Pod web-79c5d9-fghij"]
-  RS2 --> P3["Pod web-79c5d9-klmno"]
+  D["Deployment: apollo-web<br/>replicas: 3 · current template: v2"]
+  D -->|"owns (revision 1, scaled to 0)"| RS1["ReplicaSet apollo-web-6d4f8b9c<br/>pod-template-hash=6d4f8b9c<br/>replicas: 0"]
+  D -->|"owns (revision 2, active)"| RS2["ReplicaSet apollo-web-79c5d9a1<br/>pod-template-hash=79c5d9a1<br/>replicas: 3"]
+  RS2 -->|"owns"| P1["Pod apollo-web-79c5d9a1-abcde"]
+  RS2 -->|"owns"| P2["Pod apollo-web-79c5d9a1-fghij"]
+  RS2 -->|"owns"| P3["Pod apollo-web-79c5d9a1-klmno"]
 ```
 
-- Each ReplicaSet's name ends in a **`pod-template-hash`**, computed from its template. The same hash is added as a label to its Pods, so two versions' Pods never get mixed up in each other's counts.
-- Old ReplicaSets are kept at 0 replicas. They are the Deployment's **revision history**, and what makes rollback quick.
-- Pod names follow the chain: `<deployment>-<hash>-<random>`.
+Keeping `pod-template-hash` in each ReplicaSet's selector guarantees that `v1` and `v2` ReplicaSets never count each other's Pods. Deleting the parent Deployment triggers cascading garbage collection through the ReplicaSets down to all Pods.
 
-The full chain, with who does what:
+## Stepping through a `RollingUpdate` (`maxSurge` and `maxUnavailable`)
 
-| Object | Created by | Its controller makes sure that… |
+Editing any field inside `spec.template` (image tag, container command, environment variable, probe path, or label) causes the Deployment controller to create a new ReplicaSet (or scale an existing matching one) and pace the transition using two fields under `spec.strategy.rollingUpdate`:
+
+| Parameter | Default | Rule |
 |---|---|---|
-| Deployment | You | The right ReplicaSet exists and the rollout progresses |
-| ReplicaSet | Deployment controller | It has the right number of Pods |
-| Pod | ReplicaSet controller | (The kubelet makes sure its containers run) |
+| `maxSurge` | `25%` (rounded **up**) | Maximum Pods permitted **above** `spec.replicas` during the rollout |
+| `maxUnavailable` | `25%` (rounded **down**) | Maximum Pods permitted **unavailable** below `spec.replicas` during the rollout |
+| `minReadySeconds` | `0` | Seconds a new Pod must remain `Ready` without crashing before being counted `Available` |
+| `progressDeadlineSeconds` | `600` (10 min) | Max seconds without progress before `Progressing` condition transitions to `False` (`ProgressDeadlineExceeded`) |
 
-Delete the Deployment and the garbage collector removes its ReplicaSets, and with them their Pods.
+Two concrete calculations show how these defaults work in practice:
 
-## A rolling update, step by step
-
-Change anything in the Pod template (image, environment, probes, labels) and the Deployment creates a new ReplicaSet, then shifts replicas across. With `replicas: 3`, `maxSurge: 1` and `maxUnavailable: 0`:
+- **With `replicas: 3`, `maxSurge: 1`, `maxUnavailable: 0`:** Total Pods may surge to `4`, while at least `3` must remain available throughout:
 
 ```mermaid
 sequenceDiagram
-  participant D as Deployment
-  participant Old as Old RS (1.27)
-  participant New as New RS (1.28)
-  Note over Old,New: start: old 3, new 0
-  D->>New: scale to 1 (surge: 4 Pods total)
-  Note over New: new Pod becomes Ready
-  D->>Old: scale to 2
-  D->>New: scale to 2
-  Note over New: second new Pod Ready
-  D->>Old: scale to 1
-  D->>New: scale to 3
-  Note over New: third new Pod Ready
-  D->>Old: scale to 0
-  Note over Old,New: done: old 0 (kept as history), new 3
+  participant D as Deployment controller
+  participant Old as Old RS (v1)
+  participant New as New RS (v2)
+  Note over Old,New: Initial state: Old=3, New=0 (3 Ready)
+  D->>New: Scale New to 1 (4 Pods total: 3 old + 1 starting)
+  Note over New: New Pod passes readinessProbe
+  D->>Old: Scale Old down to 2 (2 old Ready + 1 new Ready)
+  D->>New: Scale New to 2
+  Note over New: Second new Pod passes readinessProbe
+  D->>Old: Scale Old down to 1
+  D->>New: Scale New to 3
+  Note over New: Third new Pod passes readinessProbe
+  D->>Old: Scale Old to 0 (retained for rollback history)
 ```
 
-| Step | Old ReplicaSet | New ReplicaSet | Ready Pods serving |
-|---|---|---|---|
-| Start | 3 | 0 | 3 old |
-| Surge one new | 3 | 1 | 3 old (+1 starting) |
-| New one Ready, retire one old | 2 | 1 → 2 | 2 old + 1 new |
-| Repeat | 1 | 2 → 3 | 1 old + 2 new |
-| Finish | 0 | 3 | 3 new |
+- **With Stage 1's `booking` (`replicas: 2`, default `25%` / `25%`):** `25%` of `2` is `0.5`: `maxSurge` rounds **up** to `1` (max `3` Pods total), while `maxUnavailable` rounds **down** to `0` (at least `2` Pods must stay ready). That gives zero-downtime replacement even at `replicas: 2`. *(Note: at `replicas: 1`, `maxUnavailable: 25%` rounds down to `0` and `maxSurge` rounds up to `1`, so Kubernetes creates the replacement Pod before deleting the single old Pod.)*
 
-At no point do fewer than 3 ready Pods serve traffic. Two fields set that pace:
+## Readiness gating and stalled rollouts
 
-| Field | Default | Meaning |
-|---|---|---|
-| `maxSurge` | 25%, rounded up | How many Pods may exist **above** `replicas` during the update |
-| `maxUnavailable` | 25%, rounded down | How many of `replicas` may be **unavailable** during the update |
-
-Higher values make rollouts faster; `maxUnavailable: 0` keeps full capacity throughout, at the cost of needing room for extra Pods.
-
-## Readiness is the gate
-
-The Deployment only retires an old Pod when a new one is **Ready**. That makes a broken release fail safe:
+The Deployment controller never scales down the old ReplicaSet until new Pods transition to `Ready=True` (and stay ready for `minReadySeconds`). If a release ships a bad image tag, crashes on startup, or fails its `/readyz` probe, the rollout stalls automatically:
 
 ```mermaid
 flowchart LR
-  new["New Pod starts"] --> q{"Becomes Ready?"}
-  q -->|yes| next["Retire one old Pod,<br/>continue the rollout"]
-  q -->|"no: bad image, crash,<br/>failing readiness check"| stall["Rollout stalls.<br/>Old Pods keep serving."]
+  new["New RS creates v2 Pod"] --> chk{"Becomes Ready<br/>for minReadySeconds?"}
+  chk -->|Yes| shift["Deployment scales Old RS down<br/>and advances rollout"]
+  chk -->|"No (ImagePullBackOff,<br/>CrashLoopBackOff, /readyz 503)"| stall["Rollout pauses at maxSurge ceiling<br/>Old RS Pods remain Ready & serving"]
 ```
 
-A stalled rollout is not an outage: users are still served by the old version while you investigate. After `progressDeadlineSeconds` (10 minutes by default) the Deployment marks itself as not progressing, so tools and people can notice. Stage 1's [Rollouts and rollback](../workloads/rollouts-and-rollback) explores stalls and what readiness should check.
+Inspecting `kubectl describe deployment <name>` exposes three standard `status.conditions`:
+- **`Available`:** `True` when at least `replicas - maxUnavailable` Pods are available.
+- **`Progressing`:** `True` while scaling or finished (`NewReplicaSetAvailable`); becomes `False` (`ProgressDeadlineExceeded`) if stalled past `progressDeadlineSeconds`.
+- **`ReplicaFailure`:** `True` if a ReplicaSet fails to create Pods (e.g., quota or admission rejection).
 
-## History and rollback
+Stage 1's [Rollouts and rollback](../workloads/rollouts-and-rollback) examines readiness-gated stalls across multi-service dependencies in `apollo-airlines`.
 
-Because each version has its own ReplicaSet, going back is just another rollout, towards an old ReplicaSet:
+## Revision history, pause/resume, and rollback
 
-```mermaid
-flowchart TB
-  subgraph Before["After a bad release"]
-    direction TB
-    a1["RS v1: 0"]
-    a2["RS v2: 3 (broken)"]
-  end
-  subgraph After["After rollout undo"]
-    direction TB
-    b1["RS v1: 3"]
-    b2["RS v2: 0"]
-  end
-  Before -->|"kubectl rollout undo"| After
-```
-
-- `kubectl rollout history deploy/web` lists revisions; `revisionHistoryLimit` (default 10) is how many old ReplicaSets are kept.
-- `kubectl rollout undo deploy/web` copies the previous ReplicaSet's template back into the Deployment, and the normal rolling update runs in reverse.
-
-Rollback restores the **Pod template**, nothing more. Anything the bad version wrote to a database or sent to the outside world stays done. Stage 1 covers what that means in practice.
-
-## Two strategies
-
-| `strategy.type` | What it does | Use when |
-|---|---|---|
-| `RollingUpdate` (default) | Gradual handover, as above. Old and new versions run side by side for a while. | Almost always |
-| `Recreate` | Scale old to 0, *then* create new. A gap with no Pods. | Two versions must never run at once (for example, an incompatible data format) |
-
-A rolling update means both versions serve traffic at the same time for a while, so each release must be able to coexist with the previous one.
-
-## When a Deployment is the wrong tool
-
-Deployments are for **stateless, long-running** Pods where any copy is as good as another. Other controllers cover the other shapes:
-
-- **Job / CronJob:** work that should finish (Stage 1).
-- **StatefulSet:** Pods that need stable names and their own disks, such as databases (Stage 3).
-- **DaemonSet:** exactly one Pod per node, such as log collectors.
-
-## Try it
+Old ReplicaSets remain at `replicas: 0` (up to `spec.revisionHistoryLimit`, default `10`), storing each prior template revision so rollback is just a rollout back to an earlier template:
 
 ```bash
-kubectl create deployment web --image=nginx:1.27-alpine --replicas=3
-kubectl rollout status deploy/web
-kubectl get rs -l app=web                       # one ReplicaSet
-
-# Roll out a new version and watch two ReplicaSets trade replicas
-kubectl set image deploy/web nginx=nginx:1.28-alpine
-kubectl get rs -l app=web -w                    # Ctrl-C when the new one shows 3/3/3
-
-kubectl rollout history deploy/web              # two revisions
-
-# A broken release: the image does not exist
-kubectl set image deploy/web nginx=nginx:does-not-exist
-sleep 20
-kubectl get rs,pods -l app=web                  # new Pod stuck; old Pods still Running
-
-kubectl rollout undo deploy/web
-kubectl rollout status deploy/web
-kubectl delete deploy web
+kubectl rollout history deployment/apollo-web
+kubectl rollout undo deployment/apollo-web                  # revert to previous revision
+kubectl rollout undo deployment/apollo-web --to-revision=1  # revert to explicit revision
+kubectl rollout pause deployment/apollo-web                 # freeze rollout mid-flight (batch edits)
+kubectl rollout resume deployment/apollo-web                # apply batched edits as one new RS
 ```
 
-- During the broken release, the old ReplicaSet still has its ready Pods: the gate held.
+To document why a revision changed, annotate the Deployment (`kubernetes.io/change-cause`):
+
+```bash
+kubectl annotate deployment/apollo-web kubernetes.io/change-cause="Update banner to v2"
+```
+
+:::note[`kubectl v1.37+` `last-applied-configuration` warning on `rollout undo`]
+As documented in `stages/stage1/README.md`, running `kubectl rollout undo` updates the live Deployment `spec` directly and prints a warning that it does not update the `kubectl.kubernetes.io/last-applied-configuration` annotation. That behavior is expected: the cluster rolled back cleanly, and running `kubectl apply -f` later with the reverted manifest brings the annotation back in sync.
+:::
+
+| What a Deployment and rollback do | What a Deployment and rollback do NOT do |
+|---|---|
+| Creates a new ReplicaSet when `spec.template` changes | Does **not** create a new revision when you only change `spec.replicas` |
+| Keeps old Pods serving when a new revision fails `ImagePullBackOff` or `readinessProbe` | Does **not** revert database schemas or rows written by a bad version that passed probes |
+| Restores the Pod template via `kubectl rollout undo` | Does **not** automatically reload `env` values inside running Pods when a `ConfigMap`/`Secret` is edited (`kubectl rollout restart` is required) |
+
+## `RollingUpdate` vs. `Recreate` (and when not to use a Deployment)
+
+| `spec.strategy.type` | Behavior | Tradeoff |
+|---|---|---|
+| `RollingUpdate` (default) | Runs old and new Pods concurrently during handover | Zero downtime when capacity allows; both versions must tolerate shared DB schema/API contracts |
+| `Recreate` | Scales old ReplicaSet to `0` *before* starting new ReplicaSet | Guaranteed single active version at a time, at the cost of explicit downtime |
+
+Deployments assume **stateless, interchangeable Pods**. Choose a different controller when workloads violate that assumption:
+- **`Job` / `CronJob`:** Bounded tasks that exit `0` (`stages/stage1/k8s/jobs/init-booking-db.yaml`).
+- **`StatefulSet`:** Ordered Pods needing stable hostnames and per-Pod `PersistentVolumeClaim`s (`booking-db` in Stage 3).
+- **`DaemonSet`:** Exactly one Pod per node (`kindnet`, `kube-proxy`).
+
+## Lab: roll out a change, stall on a bad image, prove old Pods still serve, and roll back
+
+Run this complete lifecycle on `kind-apollo11` using an `apollo-web` Deployment (`busybox:1.36.1` HTTP server with a `readinessProbe`) and prove HTTP continuity at every step.
+
+1. **Create `apollo-web` (`replicas: 2`) and prove `v1` HTTP response:**
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apollo-web
+  annotations:
+    kubernetes.io/change-cause: "Initial v1 BusyBox HTTP server"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: apollo-web
+  template:
+    metadata:
+      labels:
+        app: apollo-web
+    spec:
+      containers:
+        - name: apollo-web
+          image: busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "mkdir -p /www && printf 'Apollo11 web v1\n' > /www/index.html && exec httpd -f -p 8080 -h /www"]
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 3
+YAML
+kubectl rollout status deployment/apollo-web
+kubectl get rs,pods -l app=apollo-web
+kubectl exec deployment/apollo-web -- wget -qO- http://127.0.0.1:8080/
+```
+
+Output (excerpt — ReplicaSet hashes and Pod suffixes vary per run):
+
+```text
+deployment.apps/apollo-web created
+deployment "apollo-web" successfully rolled out
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-6b9c8d7f5a   2         2         2       9s
+
+NAME                              READY   STATUS    RESTARTS   AGE
+pod/apollo-web-6b9c8d7f5a-4k9mw   1/1     Running   0          9s
+pod/apollo-web-6b9c8d7f5a-n2p7x   1/1     Running   0          9s
+
+Apollo11 web v1
+```
+
+2. **Roll out a valid `v2` template change and inspect two ReplicaSets + revision history:**
+
+```bash
+kubectl patch deployment apollo-web --type=json \
+  -p='[{"op":"replace","path":"/spec/template/spec/containers/0/command/2","value":"mkdir -p /www && printf \"Apollo11 web v2\\n\" > /www/index.html && exec httpd -f -p 8080 -h /www"}]'
+kubectl annotate deployment/apollo-web kubernetes.io/change-cause="Serve Apollo11 web v2" --overwrite
+kubectl rollout status deployment/apollo-web
+kubectl get rs -l app=apollo-web
+kubectl rollout history deployment/apollo-web
+kubectl exec deployment/apollo-web -- wget -qO- http://127.0.0.1:8080/
+```
+
+Output (excerpt):
+
+```text
+deployment.apps/apollo-web patched
+deployment.apps/apollo-web annotated
+deployment "apollo-web" successfully rolled out
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-6b9c8d7f5a   0         0         0       34s
+replicaset.apps/apollo-web-8d4e2a1b3c   2         2         2       10s
+
+REVISION  CHANGE-CAUSE
+1         Initial v1 BusyBox HTTP server
+2         Serve Apollo11 web v2
+
+Apollo11 web v2
+```
+
+3. **Ship a broken image tag (`busybox:missing-rollout-demo`), prove the rollout stalls while `v2` still serves HTTP:**
+
+```bash
+kubectl set image deployment/apollo-web apollo-web=busybox:missing-rollout-demo
+kubectl rollout status deployment/apollo-web --timeout=20s || true
+kubectl get rs,pods -l app=apollo-web
+```
+
+Output (excerpt):
+
+```text
+deployment.apps/apollo-web image updated
+error: timed out waiting for the condition
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-5f1c9e7d2b   1         1         0       22s
+replicaset.apps/apollo-web-6b9c8d7f5a   0         0         0       65s
+replicaset.apps/apollo-web-8d4e2a1b3c   2         2         2       41s
+
+NAME                              READY   STATUS             RESTARTS   AGE
+pod/apollo-web-5f1c9e7d2b-z8q3r   0/1     ImagePullBackOff   0          22s
+pod/apollo-web-8d4e2a1b3c-b5t2v   1/1     Running            0          41s
+pod/apollo-web-8d4e2a1b3c-m9k4p   1/1     Running            0          41s
+```
+
+The new ReplicaSet surged 1 broken Pod (`0/1 ImagePullBackOff`), and because `maxUnavailable: 0` (25% of `2` rounded down), both `v2` Pods stayed `2/2 Ready`. Prove HTTP traffic still succeeds through a temporary `port-forward` targeting the healthy Pods (or `kubectl exec` into `apollo-web-8d4e2a1b3c`):
+
+```bash
+kubectl port-forward rs/apollo-web-8d4e2a1b3c 18080:8080 >/tmp/pf-web.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl --fail http://127.0.0.1:18080/
+kill "${PF_PID}"
+```
+
+Output:
+
+```text
+Apollo11 web v2
+```
+
+4. **Roll back with `kubectl rollout undo`, prove `v2` returns cleanly, and clean up:**
+
+```bash
+kubectl rollout undo deployment/apollo-web
+kubectl rollout status deployment/apollo-web
+kubectl get rs,pods -l app=apollo-web
+kubectl exec deployment/apollo-web -- wget -qO- http://127.0.0.1:8080/
+kubectl delete deployment apollo-web
+```
+
+Output (excerpt):
+
+```text
+deployment.apps/apollo-web rolled back
+deployment "apollo-web" successfully rolled out
+NAME                                    DESIRED   CURRENT   READY   AGE
+replicaset.apps/apollo-web-5f1c9e7d2b   0         0         0       55s
+replicaset.apps/apollo-web-6b9c8d7f5a   0         0         0       98s
+replicaset.apps/apollo-web-8d4e2a1b3c   2         2         2       74s
+Apollo11 web v2
+deployment.apps "apollo-web" deleted
+```
 
 ## Common misconceptions
 
-- **"A Deployment runs my Pods directly."** It manages ReplicaSets; they manage Pods. A Pod's owner is a ReplicaSet.
-- **"Rollback undoes the release."** It restores the template, not data or side effects.
-- **"A stalled rollout means an outage."** Old Pods keep serving until new ones are Ready.
-- **"Changing `replicas` creates a new revision."** Only template changes do. Scaling just resizes the current ReplicaSet.
+- **"A Deployment creates and owns Pods directly."** A Deployment creates and scales `ReplicaSet`s; each `ReplicaSet` creates and owns its Pods (`ownerReferences` on a Pod points to its ReplicaSet).
+- **"Scaling `replicas` creates a new revision in `rollout history`."** Only changes inside `spec.template` create a new `pod-template-hash` and ReplicaSet revision. Scaling resizes the active ReplicaSet in place.
+- **"If a rollout stalls with `ImagePullBackOff`, the application is down."** As long as the new Pod never becomes `Ready`, `maxUnavailable` prevents the Deployment from terminating healthy old Pods.
+- **"`kubectl rollout undo` reverts everything the release touched."** It only restores the Deployment's Pod template. Database writes or ConfigMap changes are outside `Deployment` history.
 
 ## Check yourself
 
 <details>
-<summary>Which object directly owns a Pod created by a Deployment?</summary>
+<summary>Stage 1's <code>booking-dep.yaml</code> sets <code>replicas: 2</code> and omits <code>spec.strategy</code>. During an image update, how many total <code>booking</code> Pods can exist at once, and how many must remain ready?</summary>
 
-A ReplicaSet. The Deployment owns the ReplicaSet.
+Default `RollingUpdate` sets `maxSurge: 25%` (rounded up: `ceil(0.5) = 1`) and `maxUnavailable: 25%` (rounded down: `floor(0.5) = 0`). Up to `3` `booking` Pods may exist simultaneously, and at least `2` must stay ready before an old Pod is retired.
 </details>
 
 <details>
-<summary>With <code>replicas: 4</code> and the defaults, what are <code>maxSurge</code> and <code>maxUnavailable</code> in Pods?</summary>
+<summary>Which controller sets <code>pod-template-hash</code>, and why is it added to both the ReplicaSet selector and Pod labels?</summary>
 
-25% of 4 is 1 for both: up to 5 Pods may exist, and at least 3 must be available, during the update.
+The Deployment controller computes `pod-template-hash` from `spec.template` and injects it into each generated ReplicaSet's `spec.selector` and `spec.template.metadata.labels` so different template versions' ReplicaSets never count each other's Pods.
 </details>
 
 <details>
-<summary>A new version's Pods never become Ready. What do users see?</summary>
+<summary>Why does <code>kubectl rollout undo deployment/search</code> in Stage 1 emit a warning about <code>last-applied-configuration</code>?</summary>
 
-Usually nothing: the old Pods are never retired, so they keep serving. The rollout stalls and eventually reports that it is not progressing.
-</details>
-
-<details>
-<summary>You scale a Deployment from 3 to 5. Does a new ReplicaSet appear?</summary>
-
-No. The template did not change, so the current ReplicaSet is simply scaled to 5.
+`rollout undo` patches the live Deployment spec directly without updating the client-side `kubectl.kubernetes.io/last-applied-configuration` annotation. The rollback still succeeded; re-running `kubectl apply` on the Deployment manifest reconciles the annotation.
 </details>
 
 ## Where this leads
 
-You have now met the core of Kubernetes: the architecture, Pods, the controller loop, and the Deployment → ReplicaSet → Pod chain. One layer has been glossed over: what exactly happens when the API server "checks and stores" a request. [Objects and the API server](./objects-and-api) opens that up.
+You have now traced the full cluster execution chain—from [Objects and the API server](./objects-and-api) through Pods, controllers, ReplicaSets, and Deployments. Apply these mechanisms end-to-end in the [Ignition walkthrough](../../ignition), then advance to Stage 1's multi-service `apollo-airlines` deployment and [Rollouts and rollback](../workloads/rollouts-and-rollback).

@@ -7,100 +7,279 @@ description: "Instrumentation in Apollo's code, and the three ways a signal leav
 
 *Stage 6 · Mission Operations*
 
-**You will be able to:** say which code produces each of Apollo's three signals, how each one leaves the Pod, and which component you'd check when one of them goes quiet.
+:::info[What you will learn]
+- Trace the three independent transport pipelines out of an Apollo Airlines Pod: **HTTP pull** (metrics), **OTLP gRPC push** (traces), and **stdout → Kubernetes API tailing** (logs).
+- Identify the exact Go (`prometheus/client_golang`, `otelgin`, `otlptracegrpc`, `logContext`) and Python (`prometheus_client`, `FastAPIInstrumentor`, `Psycopg2Instrumentor`) instrumentation libraries used in Stage 6.
+- Explain why telemetry runs **out of band** from request handling and why intermediary agents (OpenTelemetry Collector and Grafana Alloy) decouple application code from storage backends.
+- Verify each signal path independently and pinpoint which pipeline failed when one signal disappears.
+:::
 
-Stage 5 delivered Apollo reliably, yet booking's `/metrics` returned a small JSON object nothing could read, logs existed only inside each container, and nothing recorded how a request moved between services. No dashboard or tool installed *around* the app can fix that. **Observability starts in the code.** The app has to produce the data, and then the data has to get out of the Pod, and each signal gets out a different way.
+## Why installing Prometheus, Loki, and Tempo collects nothing on its own
 
-## Three signals, three delivery styles
+Installing Prometheus, Loki, Tempo, and Grafana in `apollo-observability` does not make Apollo Airlines observable. In Stage 5, `booking` served bookings reliably, yet:
 
-Think of a hospital patient with three kinds of record:
+- No service exported Prometheus-format histograms with bounded route templates.
+- Container logs lived only on the worker node until the Pod was evicted or recreated.
+- Nothing injected or propagated a distributed trace ID across `booking → identity → flight → notification`.
 
-- A **bedside monitor** shows readings, and a nurse walks round every few minutes to write them down. The patient does nothing; the nurse *pulls*. That's **metrics**.
-- A **referral letter** goes with the patient to every department, and each department adds a note and sends a copy to records. The patient *pushes* it along. That's **traces**.
-- The patient **talks**, and a ward clerk writes down what was said. That's **logs**: the app only speaks (writes to stdout), and something else collects it.
+Observability begins inside application code, and once emitted, the three signals leave the Pod through **three completely separate transport mechanisms** with separate failure domains. Treating them as one monolithic "monitoring pipe" causes operators to debug the wrong component during an outage.
 
-The analogy ends there. In software these three paths are separate pipelines with separate failure modes, and each one is fixed in a different place.
-
-## The paths out of a Pod
+## Three egress paths out of an Apollo Pod
 
 ```mermaid
 flowchart LR
-  subgraph Pod[booking Pod]
-    C[app code]
+  subgraph Pod["booking Pod (apollo-airlines-apps)"]
+    App["Go/Gin process<br/>prometheus/client_golang<br/>OTel SDK + logContext()"]
   end
-  C -- "/metrics (text)" --> P[Prometheus pulls every 30s]
-  C -- "OTLP gRPC :4317" --> O[OTel Collector] --> T[Tempo]
-  C -- "JSON to stdout" --> N[node log file] --> A[Alloy on the node] --> L[Loki]
+
+  App -- "1. HTTP GET :8082/metrics<br/>(Pull every 30s)" --> Prom["Prometheus<br/>(apollo-observability)"]
+  App -- "2. OTLP gRPC :4317<br/>(Async BatchSpanProcessor push)" --> OTel["OTel Collector DaemonSet<br/>(memory_limiter + batch)"]
+  OTel -- "OTLP gRPC :4317" --> Tempo["Tempo<br/>(trace storage)"]
+  App -- "3. JSON lines to stdout" --> CRI["containerd log file<br/>(/var/log/pods/...)"]
+  CRI -- "kubelet / apiserver<br/>pods/log stream" --> Alloy["Grafana Alloy DaemonSet<br/>(loki.source.kubernetes)"]
+  Alloy -- "HTTP POST /loki/api/v1/push" --> Loki["Loki<br/>(log storage)"]
 ```
 
-| Signal | Produced by (in Apollo's Go services) | Leaves the Pod by | Collected by | If it's broken, check |
-|---|---|---|---|---|
-| **Metrics** | `prometheus/client_golang`: a counter `http_requests_total`, a histogram `http_request_duration_ms`, updated by middleware on every request | **Pull**: Prometheus GETs `/metrics` | Prometheus, told where to look by a ServiceMonitor | `curl /metrics`, then the Prometheus targets page |
-| **Traces** | OpenTelemetry SDK: `otelgin` middleware starts a span per request; `callService` starts a child span per outgoing call and injects `traceparent` | **Push**: OTLP to `OTEL_EXPORTER_OTLP_ENDPOINT` | OTel Collector, which batches and forwards to Tempo | Collector logs, then whether *every* hop forwards `traceparent` |
-| **Logs** | `logJSON(...)`: one JSON line per event with `level`, `service`, `trace_id`, `span_id`, `message` | **Stdout**: the container runtime writes it to a file on the node | Alloy (a DaemonSet) reads those files and pushes to Loki | A request made *now* appears in Loki, not just old lines |
+| Signal | In-process library (Go / Python) | Egress direction | Intermediary | Storage backend | Primary health check |
+|---|---|---|---|---|---|
+| **Metrics** | `prometheus/client_golang` / `prometheus_client` | **Pull** — Prometheus scrapes `GET /metrics` every 30s | `ServiceMonitor` (discovery config only) | Prometheus TSDB | `curl /metrics` + Prometheus `/api/v1/targets` (`up == 1`) |
+| **Traces** | `go.opentelemetry.io/otel` + `otelgin` / `opentelemetry-instrumentation-{fastapi,psycopg2,requests}` | **Push** — OTLP gRPC to `OTEL_EXPORTER_OTLP_ENDPOINT` (`:4317`) | OpenTelemetry Collector (`DaemonSet`) | Tempo | Collector logs + `trace-test.sh` querying Tempo `/api/traces/<id>` |
+| **Logs** | `logContext()` / `log_json()` writing single-line JSON to `stdout` | **Stdout** — container runtime writes node log file; Alloy tails via `loki.source.kubernetes` | Grafana Alloy (`DaemonSet`, scoped by `NODE_NAME`) | Loki | Send fresh `X-Request-ID`, verify it appears in Loki |
 
-Identity is in Python and uses the matching OpenTelemetry packages for FastAPI, `requests` and `psycopg2`, so the same three paths apply.
+### Why each signal uses a different transport model
 
-### Why three different paths
+1. **Metrics use pull (HTTP scrape):** Counters and gauges live in process memory as compact numeric state. Letting Prometheus control the scrape interval (`30s`) prevents thundering herds, requires zero client-side retry queues, and gives Prometheus a built-in liveness signal: if a scrape fails, Prometheus records `up == 0`.
+2. **Traces use push (OTLP gRPC):** Spans are discrete, one-time events created per request. Holding millions of completed spans in application RAM waiting for a scrape would exhaust Pod memory (especially in Guaranteed QoS containers like `booking` at `256Mi`). Instead, the SDK's `BatchSpanProcessor` buffers finished spans briefly in memory and pushes batches asynchronously over gRPC to the Collector.
+3. **Logs use stdout + node-level collection:** Twelve-factor containers never open network sockets to a log server or manage log rotation on disk. The process writes JSON lines to `stdout`, `containerd` persists and rotates the log file on the node, and the **Grafana Alloy** DaemonSet tails logs for Pods scheduled on its node (`field = "spec.nodeName=" + sys.env("NODE_NAME")`), attaches Kubernetes metadata (`namespace`, `service`, `pod`, `container`), and pushes batches to Loki.
 
-- **Metrics are pulled** because they're cheap running totals. Prometheus decides how often to read them, and a missed scrape just means one missing point. It also tells you if a target is *down* (`up == 0`), which a push model can't.
-- **Traces are pushed** because spans are events that happen once. If nobody receives them, they're gone, so the app sends them as soon as they finish, to a nearby Collector.
-- **Logs go to stdout** because the app shouldn't need to know where logs are stored. The platform picks them up from the node, and they survive the Pod being deleted.
+### Why intermediaries (Collector and Alloy) sit in the middle
 
-### Why a Collector and an agent in the middle
+Application code never addresses Tempo or Loki directly:
 
-The app talks to one local endpoint (the Collector) or to nothing at all (stdout). It doesn't know that Tempo or Loki exist. Changing a backend, adding batching or capping memory is then a change to one config, not to six services.
+- Each Deployment receives `OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector.apollo-observability.svc.cluster.local:4317` and `OTEL_SERVICE_NAME=<app>`.
+- The **OTel Collector** applies `memory_limiter` (`limit_percentage: 75`) and `batch` (`timeout: 2s`) before forwarding to `tempo.apollo-observability.svc.cluster.local:4317`. Swapping Tempo for another OTLP backend, adding tail sampling, or adjusting batch sizes changes one ConfigMap (`otel-collector-config`) instead of rebuilding and redeploying six microservices.
+- **Grafana Alloy** decouples log enrichment and routing from the app. Application code emits JSON; Alloy adds cluster topology labels (`namespace`, `pod`, `container`) that the app does not need to know.
 
-### The join between signals
+### Out-of-band telemetry and failure isolation
 
-Each signal answers a different question ([Signals and metrics](./signals-and-metrics)). To move from one to another you need something they share:
+In `stages/stage6/code/booking/main.go`, `initOTEL` is explicitly non-fatal: if OTel initialization fails, `booking` logs a warning and starts serving HTTP traffic anyway. Similarly, if Tempo crashes or the Collector drops spans, `BatchSpanProcessor` drops queued spans after its buffer fills — it **never blocks** `POST /api/bookings`.
 
-- **Time:** a metric spike tells you *when* to look.
-- **`trace_id`:** request handlers pass the current trace ID to `logJSON`, so the log lines a request produces carry it, and a trace in Tempo leads straight to them in Loki. A line logged outside a request (start-up, for example) has an empty `trace_id`.
-- **Labels:** `service` and `namespace` mean the same thing in Prometheus and Loki because both are taken from the same Pod and Service labels.
+:::warning[Out-of-band means silent telemetry failure]
+Because observability failures are deliberately isolated from passenger traffic, a broken trace exporter or stopped Alloy DaemonSet will **not** cause readiness probes to fail or bookings to return 500s. Each telemetry pipeline requires its own explicit verification (target `up`, fresh log marker, fresh trace ID).
+:::
 
-What *not* to share: per-request IDs as metric labels. Each new value creates a new time series ([the cardinality rule](./signals-and-metrics#the-cardinality-rule)).
+### Shared join keys across the three paths
 
-### Telemetry is out of band
+Because the three signals travel separately, they must carry consistent correlation fields so an operator can pivot between them:
 
-If Tempo is down, booking keeps taking bookings and the spans are dropped. If Prometheus stops scraping, nothing in the app notices. That's deliberate: a monitoring failure must never become a passenger failure. The cost is that a broken pipeline is silent, so each pipeline needs its own check.
+- **Time:** UTC timestamps align Prometheus rate/latency spikes with Tempo trace searches and Loki query ranges.
+- **`trace_id` and `span_id`:** `logContext()` reads the active OpenTelemetry `SpanContext` from `c.Request.Context()` and writes `trace_id` (32 hex chars) and `span_id` (16 hex chars) into every request-scoped JSON log line. Startup/shutdown logs outside a request have empty `trace_id` and `span_id`.
+- **Topology labels (`service`, `namespace`):** Consistent across Prometheus (`ServiceMonitor`) and Loki (`discovery.relabel` in Alloy).
+- **Never put `trace_id` or `request_id` in Prometheus labels** — that violates [the cardinality rule](./signals-and-metrics#the-cardinality-rule).
 
-## Apollo example
+### What in-process instrumentation and intermediaries do NOT do
 
-- [`stages/stage6/code/booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/code/booking/main.go): metrics vars, `logJSON`, `callService`, `addTraceparent`, OTel set-up.
-- The Helm app templates set `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` on each Deployment.
-- Stage 5's chart and Stage 6's chart deploy the apps the same way. The difference is in the code.
+Separating the **control/configuration plane** (`ServiceMonitor`, `OTEL_EXPORTER_OTLP_ENDPOINT` env vars, `otel-collector-config` ConfigMap) from the **data/telemetry egress path** clarifies where failures stop:
 
-## Try it
+| Component / layer | What it DOES | What it does NOT do |
+|---|---|---|
+| **`otelgin.Middleware` / `FastAPIInstrumentor`** | Extracts incoming W3C `traceparent` and creates a `SERVER` span | Does **not** inject `traceparent` onto outbound HTTP requests (outbound clients like `callService()` or `RequestsInstrumentor` must inject it explicitly) |
+| **`BatchSpanProcessor`** | Buffers completed spans asynchronously in Pod RAM and exports over OTLP gRPC `:4317` | Does **not** block `POST /api/bookings` or fail `/healthz/ready` when Tempo or the Collector is unreachable |
+| **OTel Collector (`DaemonSet`)** | Receives OTLP spans/metrics, applies `memory_limiter` and `batch`, forwards traces to Tempo | Does **not** durably store traces on disk or generate spans for uninstrumented binaries |
+| **Grafana Alloy (`DaemonSet`)** | Streams `stdout` logs via `pods/log` on its node and attaches `namespace`/`service`/`pod`/`container` labels | Does **not** parse business payloads, invent missing JSON keys, or read host `/var/log/pods` directly in Stage 6 |
+
+## Inside Go and Python SDK wiring (booking and identity)
+
+### 1. Go OpenTelemetry + middleware wiring (`booking`)
+
+Notice in `stages/stage6/code/booking/main.go` that `initOTEL` sets up both a `TracerProvider` and a periodic `MeterProvider` (`otlpmetricgrpc` pushing every `15s` to `otel-collector:4317`, where `otel-collector/config.yaml` routes OTLP metrics to its `debug` exporter), while Prometheus scrapes `GET /metrics` via `prometheusHandler()` (`client_golang`):
+
+```go
+// stages/stage6/code/booking/main.go (trimmed)
+func initOTEL(ctx context.Context, serviceName string) (func(context.Context) error, error) {
+    endpoint := getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector:4317")
+    res, _ := resource.New(ctx, resource.WithAttributes(semconv.ServiceName(serviceName)))
+
+    traceExporter, _ := otlptracegrpc.New(ctx,
+        otlptracegrpc.WithEndpoint(endpoint),
+        otlptracegrpc.WithInsecure(), // In-cluster plain gRPC on :4317
+    )
+    tp = sdktrace.NewTracerProvider(
+        sdktrace.WithBatcher(traceExporter),       // Async batching keeps request path fast
+        sdktrace.WithResource(res),                // Stamps service.name="booking" on every span
+        sdktrace.WithSampler(sdktrace.AlwaysSample()), // 100% sampling for Stage 6 lab
+    )
+    otel.SetTracerProvider(tp)
+    // W3C TraceContext propagator extracts/injects the `traceparent` header
+    otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+        propagation.TraceContext{},
+        propagation.Baggage{},
+    ))
+    // ... returns shutdown() which flushes pending spans during graceful SIGTERM
+}
+```
+
+In `main()`, middleware order is critical:
+
+```go
+// stages/stage6/code/booking/main.go (trimmed)
+r.Use(otelgin.Middleware("booking")) // 1. MUST run first: extracts traceparent & starts server span
+r.Use(requestIDMiddleware)           // 2. Ensures X-Request-ID is present on context & response
+r.Use(metricsMiddleware("booking"))  // 3. Measures full handler latency and increments http_requests_total
+```
+
+### 2. Python OpenTelemetry auto-instrumentation (`identity`)
+
+`identity` (FastAPI + `psycopg2`) achieves the exact same three-signal contract in Python:
+
+```python
+# stages/stage6/code/identity/main.py (trimmed)
+otel_resource = Resource.create({"service.name": "identity"})
+otel_provider = TracerProvider(resource=otel_resource)
+otel_exporter = OTLPSpanExporter(endpoint=OTEL_ENDPOINT, insecure=True)
+otel_provider.add_span_processor(BatchSpanProcessor(otel_exporter))
+trace.set_tracer_provider(otel_provider)
+
+Psycopg2Instrumentor().instrument()   # Every SQL query to identity-db becomes a child span
+RequestsInstrumentor().instrument()   # Outbound HTTP calls inject traceparent automatically
+app = FastAPI(title="identity-service", version="1.0.0", lifespan=lifespan)
+FastAPIInstrumentor.instrument_app(app)
+```
+
+### 3. Deployment environment wiring and schema discovery
+
+```yaml
+# stages/stage6/helm/apollo11/templates/apps/booking.yaml (trimmed)
+env:
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    # Cross-namespace DNS name of the Collector Service in apollo-observability
+    value: "otel-collector.{{ .Values.observability.namespace }}.svc.cluster.local:4317"
+  - name: OTEL_SERVICE_NAME
+    value: "booking"
+```
+
+Inspect the container `env` schema on the `Deployment` resource and compare against the live `booking` Deployment:
 
 ```bash
-kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- http://127.0.0.1:8082/metrics | grep '^http_requests_total' | head -3
+kubectl explain deployment.spec.template.spec.containers.env
+kubectl get deploy booking -n apollo-airlines-apps -o yaml | grep -A 8 'OTEL_'
+```
+
+## Lab: Prove out-of-band isolation across pull, push, and stdout
+
+### 1. Inspect all three signal outputs directly at the Pod boundary
+
+```bash
+# Path 1 (Pull): inspect Prometheus exposition text directly on booking:8082
+kubectl exec -n apollo-airlines-apps deploy/booking -- \
+  wget -qO- http://127.0.0.1:8082/metrics | grep '^http_requests_total' | head -4
+
+# Path 2 (Push): verify OTel endpoint env var and Collector health
+kubectl get deploy booking -n apollo-airlines-apps \
+  -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="OTEL_EXPORTER_OTLP_ENDPOINT")]}{.name}={.value}{"\n"}{end}'
+kubectl get pods -n apollo-observability -l app.kubernetes.io/name=otel-collector
+
+# Path 3 (Stdout): inspect raw JSON log lines emitted by booking
 kubectl logs -n apollo-airlines-apps deploy/booking --tail=3
 ```
 
-The first shows the pull endpoint; the second shows the JSON lines that Alloy will ship, each with a `trace_id` field.
+Expected output (Pod hash suffix `7k9x2`, `AGE`, counter totals `18`/`36`, `ref`, `request_id`, `trace_id`, `span_id`, and `timestamp` vary per run):
 
-## Common misconceptions
+```text
+http_requests_total{method="GET",path="/healthz/live",service="booking",status="200"} 18
+http_requests_total{method="GET",path="/healthz/ready",service="booking",status="200"} 36
+OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector.apollo-observability.svc.cluster.local:4317
+NAME                   READY   STATUS    RESTARTS   AGE
+otel-collector-7k9x2   1/1     Running   0          12m
+{"level":"INFO","message":"Booking created","ref":"AA-2026-4F9C1A","request_id":"stage6-9a1b...","service":"booking-service","span_id":"3c8e71a904b2110f","timestamp":"2026-10-24T10:14:22Z","trace_id":"9a1b2c3d4e5f60718293a4b5c6d7e8f9"}
+```
 
-- **"Installing Prometheus gives me metrics."** It gives you a collector. Without instrumented code there's nothing to collect.
-- **"Logs, metrics and traces all travel the same way."** Each has its own path and its own failure point.
-- **"If traces are missing, the request failed."** Tracing is out of band. Bookings can succeed while every span is dropped.
-- **"Auto-instrumentation middleware is enough."** It traces incoming requests. Outgoing calls must carry `traceparent`, or the next service starts a new trace.
+### 2. Break: prove out-of-band isolation by breaking the trace push path
 
-## Check yourself
+Point `otel-collector-config` at a closed port (`:1`) and restart the Collector DaemonSet, then verify that bookings and metrics still work while traces fail to export:
+
+```bash
+kubectl -n apollo-observability get configmap otel-collector-config -o json \
+  | jq '.data |= with_entries(.value |= sub("svc.cluster.local:4317"; "svc.cluster.local:1"))' \
+  | kubectl replace -f -
+kubectl -n apollo-observability rollout restart daemonset/otel-collector
+kubectl -n apollo-observability rollout status daemonset/otel-collector --timeout=120s
+
+# Check Collector logs for connection refused errors while booking /healthz/ready stays 200
+kubectl logs -n apollo-observability daemonset/otel-collector --tail=10
+kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- http://127.0.0.1:8082/healthz/ready
+```
+
+Expected output: Collector logs show `connection refused` on `tempo.apollo-observability.svc.cluster.local:1`, yet `booking` still returns `{"status":"ready"}` and Prometheus continues scraping `/metrics` normally.
+
+### 3. Recover: restore Collector config and prove fresh traces arrive
+
+From `stages/stage6/` (note: `signals-lab.sh` refuses backward substage transitions when `apollo-signal-progress` is already higher than the target argument, so read your current substage first or use `6` when the full Stage 6 stack is active):
+
+```bash
+CURRENT_SUBSTAGE=$(kubectl get cm apollo-signal-progress -n apollo-observability -o jsonpath='{.data.substage}' --ignore-not-found)
+bash scripts/signals-lab.sh apply "${CURRENT_SUBSTAGE:-6}" helm
+kubectl -n apollo-observability rollout restart daemonset/otel-collector
+kubectl -n apollo-observability rollout status daemonset/otel-collector --timeout=120s
+bash scripts/trace-test.sh
+```
+
+Expected output ends with:
+
+```text
+✓ passenger booking and cancellation succeeded; one trace contains booking → identity → flight → notification
+✓ Log/trace correlation proved for <trace_id>; use Grafana's View trace and Logs links
+```
+
+## Diagnosing a silent telemetry pipeline failure
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| `/metrics` returns 404 or JSON instead of Prometheus text | Running Stage 5 image instead of Stage 6 instrumented image | `kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- http://127.0.0.1:8082/metrics \| head -5` | Rebuild and load Stage 6 images (`stages/stage6/scripts/build-images.sh`) |
+| `trace_id` is `""` in request JSON logs | `otelgin.Middleware` registered *after* logging middleware, or handler used `context.Background()` instead of `c.Request.Context()` | `kubectl logs -n apollo-airlines-apps deploy/booking --tail=20 \| jq '{msg:.message,trace:.trace_id}'` | Register `otelgin.Middleware` first and pass `c.Request.Context()` to `logContext()` |
+| Spans missing after Collector restarts | App gRPC exporter reconnecting or Collector pointing at wrong Tempo endpoint | `kubectl logs -n apollo-observability daemonset/otel-collector --tail=30` | Verify `otel-collector-config` exporter endpoint is `tempo.apollo-observability.svc.cluster.local:4317` and retry request |
+| Spans lost on Pod shutdown | `tp.Shutdown(ctx)` not called on `SIGTERM`, or `terminationGracePeriodSeconds` too short | Inspect `booking` shutdown logs during `kubectl rollout restart` | Ensure `defer otelShutdown(shutdownCtx)` runs on graceful exit |
+
+## Instrumentation boundaries and misconceptions
+
+- **"Installing Prometheus and Tempo automatically instruments my services."** Collectors only receive or scrape what application code emits. Without `client_golang`/`prometheus_client` and the OpenTelemetry SDK in the service code, dashboards remain empty.
+- **"All three signals share one pipeline."** Metrics are pulled over HTTP, traces are pushed over OTLP gRPC, and logs are written to `stdout` and tailed by Alloy. One pipeline can break completely while the other two stay healthy.
+- **"Adding `otelgin.Middleware` is enough for distributed tracing."** Server middleware only extracts incoming `traceparent` headers. Every outbound HTTP client (`callService` in Go, `RequestsInstrumentor` in Python) must inject `traceparent` into outgoing headers, or downstream services start disconnected root traces.
+- **"If Tempo stops receiving traces, `booking` must be down."** Telemetry is out of band. Bookings can succeed with HTTP 201 while 100% of spans are being dropped at the Collector.
+
+## Self-check questions
 
 <details>
-<summary>Bookings work and Grafana shows request rates, but Tempo has no new traces. Which path broke, and what's still fine?</summary>
+<summary>1. Bookings are succeeding (HTTP 201) and Prometheus shows rising <code>http_requests_total</code>, but Tempo has zero new traces for the last 10 minutes. Which pipeline broke and what should you inspect first?</summary>
 
-The push path (app → Collector → Tempo). The pull path for metrics is independent and still works. Check that the Collector is running and can reach Tempo.
+The **trace push pipeline** (`app → OTel Collector → Tempo`) broke; the metric pull path is completely independent and healthy. Inspect `kubectl logs -n apollo-observability daemonset/otel-collector` for OTLP export errors, verify `OTEL_EXPORTER_OTLP_ENDPOINT` on the app Deployments, and check Tempo Pod health.
 </details>
 
 <details>
-<summary>Why does Alloy run as a DaemonSet, not as one Deployment replica?</summary>
+<summary>2. Why does <code>booking</code> flush spans via <code>tp.Shutdown(shutdownCtx)</code> during graceful SIGTERM handling?</summary>
 
-Log files live on the node that ran the container. One agent per node can read every Pod's logs on that node, including Pods scheduled later.
+`sdktrace.WithBatcher` buffers completed spans in memory and exports them periodically rather than synchronously on every request. If the process exited immediately on `SIGTERM` without calling `tp.Shutdown()`, the final batch of in-memory spans — often including the exact spans from a crashing or draining request — would be discarded.
+</details>
+
+<details>
+<summary>3. Why does <code>identity</code> log <code>"trace_id": ""</code> on its startup message (<code>"Service starting"</code>) even though OpenTelemetry is initialized?</summary>
+
+OpenTelemetry spans are scoped to active request contexts. Startup and shutdown lifespan hooks execute outside any HTTP request, so `trace.get_current_span().get_span_context().is_valid` is `False`, and `log_json()` emits an empty `trace_id`.
+</details>
+
+<details>
+<summary>4. Why run the OpenTelemetry Collector and Grafana Alloy as intermediaries instead of having all six Apollo services write directly to Tempo and Loki?</summary>
+
+Intermediaries decouple application binaries from backend topology and operational tuning. Batching, memory limiting (`memory_limiter`), label relabeling (`namespace`, `pod`, `container`), retries, and backend URLs are managed centrally in Kubernetes ConfigMaps rather than duplicated across Go and Python codebases.
 </details>
 
 ## Where this leads
 
-Now the signals reach the cluster. The next chapters follow each one: [Discovery and collection](./discovery-and-collection) for how Prometheus finds targets, then [Logs](./logs) and [Traces](./traces).
+Now that you know how signals leave a Pod, the next three chapters trace each pipeline end-to-end: [Discovery and collection](./discovery-and-collection) for Prometheus scraping, [Queries, alerts, and objectives](./queries-alerts-and-objectives) for PromQL and SLOs, then [Logs](./logs) and [Traces](./traces).
+
+## References
+
+- [OpenTelemetry Go SDK Documentation](https://opentelemetry.io/docs/languages/go/)
+- [OpenTelemetry Python FastAPI Instrumentation](https://opentelemetry-python-contrib.readthedocs.io/en/latest/instrumentation/fastapi/fastapi.html)
+- [OpenTelemetry Collector Architecture](https://opentelemetry.io/docs/collector/architecture/)
+- [Prometheus Go Client (`client_golang`)](https://github.com/prometheus/client_golang)

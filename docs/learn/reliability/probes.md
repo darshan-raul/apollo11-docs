@@ -7,87 +7,298 @@ description: "What each probe asks, what the kubelet does on failure, and how th
 
 *Stage 4 · Flight Control*
 
-**You will be able to:** pick the right probe for a question, size a startup budget, and predict what the kubelet does when each probe fails.
+:::info[What you will learn]
+- Distinguish the exact control-plane and kubelet actions triggered by `startupProbe`, `livenessProbe`, and `readinessProbe`.
+- Calculate a startup probe budget (`initialDelaySeconds + periodSeconds × failureThreshold`) so slow cold starts never trigger `CrashLoopBackOff`.
+- Design dependency-aware readiness endpoints without introducing cascading restart storms into liveness endpoints.
+- Inspect, break, and verify probe behavior live on Apollo Airlines' `booking` Deployment and `booking-db` StatefulSet.
+:::
 
-A container that has started is not automatically able to serve. Booking might still be connecting to its database. Later it might hang without crashing. And at any moment its database might vanish while the process itself is fine. Kubernetes sees only "process running" unless you tell it how to ask better questions, and a single yes/no cannot answer all three situations because they need **different reactions**: wait, restart, or stop sending traffic.
+## Why Running containers still fail requests
 
-## Three questions, three probes
+Container process status (`Running`) only proves that PID 1 has not exited. In Apollo Airlines, three distinct failure states occur while PID 1 is still alive:
 
-Think of a new employee: **Has the employee finished arriving and setting up?** (startup) **Are they conscious and responsive, or frozen?** (liveness) **Are they at their desk with everything they need, ready for the next customer?** (readiness). You react differently to each answer: wait, send them home to reset, or just stop routing customers to them for a while.
+1. **Cold-start latency:** When `booking` boots, `initDB()` in `stages/stage4/code/booking/main.go` opens a PostgreSQL connection pool and retries `db.PingContext()` inside a 15-second timeout loop before binding port `8082`. If the kubelet starts killing the container after 10 seconds because port `8082` is not listening yet, the Pod enters `CrashLoopBackOff` even though the binary is healthy.
+2. **Process deadlock / livelock:** A Go or Python worker can remain in the kernel process table while its event loop is blocked or deadlocked. No exit code is produced, so the container runtime never restarts it on its own.
+3. **Downstream dependency outage:** If `booking-db` restarts or becomes unreachable, the `booking` process itself is healthy, but any `POST /api/bookings` request routed to it will fail. Restarting `booking` will not fix `booking-db`—and if all replicas restart simultaneously, the cluster experiences a restart storm.
 
-The **kubelet**, the agent on each node, runs these checks. It issues a small request (an HTTP call, a command, or a TCP connect) repeatedly and applies thresholds to the results. No controller interprets the probe.
+Kubernetes solves these three problems with three separate probe loops executed directly by the **kubelet** on the node hosting the Pod.
 
-| Probe | Question | On failure | Apollo path |
-|---|---|---|---|
-| **startup** | Has it finished starting? | Waits. If the budget runs out, **restarts**. Holds off liveness and readiness until it passes | `/healthz/startup` |
-| **liveness** | Should this container be restarted? | **Restarts** the container | `/healthz/live` |
-| **readiness** | Should it receive new traffic now? | **Removes** the Pod from Service endpoints; no restart | `/healthz/ready` |
+## How the kubelet executes startup, liveness, and readiness loops
 
-## Probe timing
+No control-plane controller executes probes. When the kubelet starts a container, it spawns independent probe worker goroutines for each configured probe (`startupProbe`, `livenessProbe`, `readinessProbe`). Each worker invokes one of four handlers:
 
-Each probe is a sampling loop, and a single failure is not a verdict. These fields shape the loop:
-
-| Field | Meaning |
-|---|---|
-| `initialDelaySeconds` | Wait before the first sample |
-| `periodSeconds` | Time between samples |
-| `timeoutSeconds` | How long a single sample may take |
-| `failureThreshold` | **Consecutive** failures before the kubelet acts |
-| `successThreshold` | Consecutive successes needed to become ready again |
+- `httpGet` — opens a TCP connection from the node to the Pod IP and container port; status codes `200–399` succeed, anything else or a timeout fails.
+- `exec` — runs a command inside the container's namespaces via the container runtime (CRI `ExecSync`); exit code `0` succeeds.
+- `tcpSocket` — attempts a TCP 3-way handshake; an accepted connection succeeds.
+- `grpc` — calls the standard gRPC Health Checking Protocol (`grpc.health.v1.Health/Check`).
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Starting
-  Starting --> Running: startup succeeds
-  Starting --> Restarting: startup budget exhausted
-  Running --> NotReady: readiness fails
-  NotReady --> Ready: readiness succeeds
-  Running --> Restarting: liveness threshold reached
+  [*] --> Starting: "Container started"
+  Starting --> Probing: "startupProbe succeeds (enables live + ready)"
+  Starting --> Restarting: "startupProbe hits failureThreshold"
+  state Probing {
+    [*] --> NotReady: "Initial state before first ready pass"
+    NotReady --> Ready: "readinessProbe hits successThreshold"
+    Ready --> NotReady: "readinessProbe hits failureThreshold (EndpointSlice updated)"
+  }
+  Probing --> Restarting: "livenessProbe hits failureThreshold"
+  Restarting --> Starting: "kubelet kills container (restartPolicy applies)"
 ```
 
-**Startup budget** = `periodSeconds × failureThreshold`. Booking's is 5 s × 6 = 30 s, and it must cover the worst-case start.
+### Action matrix
 
-### Why the startup probe exists
+| Probe | Question asked | Kubelet action on consecutive failure | Effect on `RESTARTS` | Effect on Service traffic | Apollo path / command |
+|---|---|---|---|---|---|
+| `startupProbe` | Has the process finished initializing? | Kills and restarts the container. **Suppresses** liveness and readiness until it passes once. | Increments | Pod stays `NotReady` until startup passes and readiness passes | `GET /healthz/startup` |
+| `livenessProbe` | Is the process stuck in an unrecoverable state? | Sends termination signal (`preStop` + `SIGTERM`, then `SIGKILL`) and restarts the container. | Increments | Pod is removed while restarting | `GET /healthz/live` |
+| `readinessProbe` | Can this container serve requests right now? | Flips Pod condition `Ready=False`; EndpointSlice controller marks the endpoint unready. **No restart.** | Stays `0` | kube-proxy / Envoy Gateway stop routing new traffic to this Pod IP | `GET /healthz/ready` |
 
-Suppose an app needs 45 seconds to start, and liveness starts checking at 15 seconds. At second 15 the check fails, the kubelet decides the app is stuck and kills it. It restarts, fails again at 15 seconds, and enters a `CrashLoopBackOff` even though nothing is wrong. A startup probe fixes this by pausing liveness and readiness until the app has finished starting.
+### Probe timing and budget math
 
-### Readiness means "stop routing", not "repair"
+A single transient failure does not trigger action. The kubelet evaluates consecutive results using five parameters:
 
-If `booking-db` goes down, booking's readiness check fails. Booking is removed from its Service's endpoints and receives no traffic, but its process keeps running. When the database returns and the check passes, traffic resumes with no restart. Restarting booking would not have helped, since the problem is the database. This is why liveness should check only the process itself: a dependency check there creates restart storms during any outage.
+| Field | Default | Engineering meaning |
+|---|---|---|
+| `initialDelaySeconds` | `0` | Seconds after container start before the first probe sample is attempted. |
+| `periodSeconds` | `10` | Interval between probe attempts. |
+| `timeoutSeconds` | `1` | Per-attempt deadline. A slow handler that exceeds this counts as a failure. |
+| `failureThreshold` | `3` | Consecutive failures required to transition from success to failure (or trigger a restart). |
+| `successThreshold` | `1` | Consecutive successes required to transition back from failure to success (must be `1` for liveness and startup). |
 
-## Apollo example
+The **startup probe budget** is:
+
+```text
+startup budget = initialDelaySeconds + (periodSeconds × failureThreshold)
+```
+
+For `booking` in Stage 4: `0 + (5s × 6) = 30s`. That 30-second budget safely exceeds `initDB()`'s 15-second database retry timeout plus HTTP server initialization.
+
+:::warning[Liveness vs. readiness: never put external dependencies in liveness]
+If `livenessProbe` queries `booking-db` and `booking-db` drops for 35 seconds, every `booking` replica fails liveness and restarts in lockstep. When `booking-db` recovers, it is immediately hammered by a cold-start connection storm from restarting Pods. Keep `livenessProbe` strictly process-local (`/healthz/live`) and put dependency checks in `readinessProbe` (`/healthz/ready`).
+:::
+
+### What each probe does NOT do
+
+| Probe | What it does | What it does NOT do |
+|---|---|---|
+| `startupProbe` | Gates liveness and readiness checks during container boot and restarts the container if `failureThreshold` is exceeded. | Does **not** keep running once it succeeds once; does **not** mark the Pod `Ready` on its own. |
+| `livenessProbe` | Restarts a wedged container via CRI kill (`preStop` + `SIGTERM`, then `SIGKILL`) after consecutive failures. | Does **not** fix upstream database or network outages—probing external dependencies here causes synchronized restart storms. |
+| `readinessProbe` | Toggles `Ready=False` so the EndpointSlice controller removes the Pod IP from Service routing. | Does **not** restart the container, and does **not** terminate already-established long-lived connections by itself. |
+
+## Stage 4 manifests and handlers: booking vs. booking-db
+
+### 1. Application HTTP probes (`booking`)
 
 *Source: `stages/stage4/k8s/apps/booking/booking-dep.yaml`*
 
-`/healthz/startup` always returns OK once the server is listening; `/healthz/live` returns OK if the process responds; `/healthz/ready` pings the booking database and returns `503` if it fails. The older `/readyz` also checks identity, flight and notification, which is why Stage 4 prefers the narrower `/healthz/ready` for readiness.
-
-## Try it
-
-```bash
-kubectl get deploy booking -n apollo-airlines-apps -o jsonpath='{.spec.template.spec.containers[0].startupProbe}{"\n"}'
-kubectl describe pod -n apollo-airlines-apps -l app=booking | grep -E 'Liveness|Readiness|Startup|Restart Count'
+```yaml
+          ports:
+            - containerPort: 8082
+          startupProbe:
+            httpGet:
+              path: /healthz/startup
+              port: 8082
+            initialDelaySeconds: 0   # Start polling immediately on container boot
+            periodSeconds: 5         # Poll every 5s
+            failureThreshold: 6      # 5s * 6 = 30s worst-case startup budget
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: 8082
+            initialDelaySeconds: 15  # Only starts counting after startupProbe passes
+            periodSeconds: 10
+            failureThreshold: 3      # 3 consecutive failures (~30s) before container kill
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: 8082
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3      # 3 consecutive failures (~15s) -> Ready=False
 ```
 
-## Common misconceptions
+In `stages/stage4/code/booking/main.go`, the three paths are intentionally decoupled:
 
-- **"Readiness fails, so Kubernetes will restart it."** That is liveness. Readiness only withholds traffic.
-- **"One failed sample triggers action."** Only `failureThreshold` consecutive failures do.
-- **"A green readiness check means everything works."** It is true for that check at that moment only.
+```go
+// /healthz/startup and /healthz/live only verify the HTTP server loop responds.
+r.GET("/healthz/startup", func(c *gin.Context) {
+    c.JSON(http.StatusOK, gin.H{"status": "starting"})
+})
 
-## Check yourself
+r.GET("/healthz/live", func(c *gin.Context) {
+    c.JSON(http.StatusOK, gin.H{"status": "alive"})
+})
+
+// /healthz/ready verifies the direct database dependency, returning 503 if down.
+r.GET("/healthz/ready", func(c *gin.Context) {
+    if db == nil {
+        c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "detail": "DB not initialized"})
+        return
+    }
+    if err := db.Ping(); err != nil {
+        c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "detail": "DB not reachable"})
+        return
+    }
+    c.JSON(http.StatusOK, gin.H{"status": "ready"})
+})
+```
+
+Notice how Stage 4 evolved from Stage 1–3: in `stages/stage3/code/booking/main.go`, `/readyz` probed downstream `identity`, `flight`, and `notification` in addition to `booking-db`, which could pull `booking` out of rotation even for read-only endpoints when an unrelated downstream service blipped. In Stage 4 (`stages/stage4/code/booking/main.go`), both `/healthz/ready` and its `/readyz` backward-compatibility alias were narrowed to direct dependencies only—`booking-db` for `booking`, `identity-db` for `identity`, `flight-db` for `flight`, `redis` for `notification`, and unconditional `200` on `search` and `frontend` (`stages/stage4/k8s/apps/frontend/frontend-dep.yaml`).
+
+### 2. Stateful infrastructure `exec` probes (`booking-db` and `redis`)
+
+Databases do not speak HTTP. Stage 4 uses `exec` probes in `stages/stage4/k8s/apps/booking-db/booking-db-sts.yaml` and `stages/stage4/k8s/apps/redis/redis-sts.yaml`:
+
+```yaml
+# stages/stage4/k8s/apps/booking-db/booking-db-sts.yaml
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "booking"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "booking"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+```
+
+Redis uses `command: ["redis-cli", "ping"]` (`initialDelaySeconds: 5` for liveness, `3` for readiness).
+
+### 3. Discover probe schemas with `kubectl explain` and `--dry-run`
+
+Before writing or editing probes in `learner-work/stage4/work/booking-dep.yaml`, inspect the cluster's OpenAPI schema directly and validate your manifest server-side:
+
+```bash
+kubectl explain pod.spec.containers.startupProbe
+kubectl explain pod.spec.containers.livenessProbe.httpGet
+kubectl explain pod.spec.containers.readinessProbe
+kubectl apply -f stages/stage4/k8s/apps/booking/booking-dep.yaml --dry-run=server
+```
+
+## Lab: decouple readiness from liveness on booking
+
+### 1. Inspect active probe definitions and ready endpoints
+
+```bash
+kubectl describe pod -n apollo-airlines-apps -l app=booking | grep -E 'Name:|Liveness:|Readiness:|Startup:|Restart Count:'
+kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking
+```
+
+Expected output:
+
+```text
+Name:             booking-6d8f9c7b4-k2p9x
+    Restart Count:  0
+    Liveness:       http-get http://:8082/healthz/live delay=15s timeout=1s period=10s #success=1 #failure=3
+    Readiness:      http-get http://:8082/healthz/ready delay=5s timeout=1s period=5s #success=1 #failure=3
+    Startup:        http-get http://:8082/healthz/startup delay=0s timeout=1s period=5s #success=1 #failure=6
+...
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS                 AGE
+booking-9x4k2   IPv4          8082    10.244.1.14,10.244.2.19   12m
+```
+
+### 2. Break: stop `booking-db` and observe readiness vs. liveness
+
+Scale `booking-db` to `0` so `booking`'s `/healthz/ready` begins returning HTTP `503`, while `/healthz/live` keeps returning `200`:
+
+```bash
+kubectl scale statefulset booking-db -n apollo-airlines-apps --replicas=0
+# Wait ~20 seconds (3 readiness failures × 5s period)
+kubectl get pods -n apollo-airlines-apps -l app=booking
+kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking
+```
+
+Expected output:
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE
+booking-6d8f9c7b4-k2p9x    0/1     Running   0          14m
+booking-6d8f9c7b4-m8q3z    0/1     Running   0          14m
+
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS   AGE
+booking-9x4k2   IPv4          8082    <none>      14m
+```
+
+Verify the kubelet recorded `Unhealthy` events for readiness without restarting the containers:
+
+```bash
+kubectl get events -n apollo-airlines-apps --field-selector reason=Unhealthy --sort-by='.lastTimestamp' | tail -n 4
+```
+
+```text
+12s   Warning   Unhealthy   pod/booking-6d8f9c7b4-k2p9x   Readiness probe failed: HTTP probe failed with statuscode: 503
+```
+
+### 3. Recover: restore `booking-db` and confirm zero-restart healing
+
+```bash
+kubectl scale statefulset booking-db -n apollo-airlines-apps --replicas=1
+kubectl rollout status statefulset/booking-db -n apollo-airlines-apps
+kubectl get pods -n apollo-airlines-apps -l app=booking
+```
+
+Expected output:
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE
+booking-6d8f9c7b4-k2p9x    1/1     Running   0          16m
+booking-6d8f9c7b4-m8q3z    1/1     Running   0          16m
+```
+
+Both Pods return to `1/1 Running` with `RESTARTS: 0`, and their IPs reappear in the `booking` EndpointSlice automatically.
+
+To practice writing these probes before bootstrapping, upgrade `learner-work/stage4/starter/booking-dep.yaml` in `learner-work/stage4/` and verify with `bash learner-work/stage4/check.sh`. For live automated and blind drills, see `stages/stage4/scripts/verify.sh` (section 17 `stage4-probe-lab`) and `./stages/stage4/scripts/fault-drill.sh --inject-id bad-readiness-path` (plus `bad-liveness-path` and `missing-redis-url`).
+
+## Diagnosing probe failures and CrashLoopBackOff
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| Pod cycles in `CrashLoopBackOff` right after deploy | App initialization exceeds `startupProbe` budget, or no `startupProbe` is configured and `livenessProbe` kills it early | `kubectl describe pod <pod> -n apollo-airlines-apps` (look for `Startup probe failed` or `Liveness probe failed`) | Increase `startupProbe.failureThreshold` or `periodSeconds` so the budget exceeds worst-case boot time |
+| Pod stays `0/1 Running` with `RESTARTS: 0` | `readinessProbe` is failing (e.g., DB unreachable, wrong port, or `503` response) | `kubectl describe pod <pod>` and `kubectl exec <pod> -- wget -qO- http://127.0.0.1:8082/healthz/ready` (note: `wget` works on Go/Alpine containers like `booking`, whereas `python:3.12-slim` containers like `identity` lack `wget` and use `python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz/ready').read().decode())"` as in `verify.sh`) | Restore the failing dependency or fix the readiness endpoint/port |
+| All replicas restart simultaneously during a DB blip | `livenessProbe` checks the database instead of local process health | `kubectl get deploy <name> -o yaml` (inspect `livenessProbe.httpGet.path`) | Point `livenessProbe` at a process-local endpoint (`/healthz/live`) |
+| Intermittent probe timeouts under CPU load | Default `timeoutSeconds: 1` is too tight when container hits its CPU limit (CFS throttling) | `kubectl get events --field-selector reason=Unhealthy` (`context deadline exceeded`) | Raise `timeoutSeconds` (e.g., `3–5s`) or increase CPU limit |
+
+## When probes mislead: four operational traps
+
+- **"A failing readiness probe restarts the container."** False. Only `livenessProbe` and an exhausted `startupProbe` trigger container restarts. `readinessProbe` solely controls the `Ready` Pod condition and Service EndpointSlice membership.
+- **"A single failed probe immediately pulls the Pod or kills it."** False. Action occurs only after `failureThreshold` **consecutive** failures. A single success resets the failure counter to zero.
+- **"`initialDelaySeconds` on `livenessProbe` counts from container start even when `startupProbe` exists."** False. Kubelet holds liveness and readiness probes completely idle until `startupProbe` succeeds at least once.
+- **"A passing `/healthz/ready` guarantees every downstream API call will succeed."** False. It only proves the specific check inside `/healthz/ready` succeeded at the last sample timestamp (`periodSeconds` ago).
+
+## Check your understanding
 
 <details>
-<summary>Readiness fails and <code>RESTARTS</code> stays 0. Is that a bug?</summary>
+<summary>1. A service takes up to 45 seconds to warm caches on cold start. Its <code>startupProbe</code> has <code>initialDelaySeconds: 0</code>, <code>periodSeconds: 5</code>, <code>failureThreshold: 6</code>. What happens on every boot?</summary>
 
-No. Readiness failure only removes the Pod from endpoints.
+The startup budget is `0 + (5 × 6) = 30s`, which is shorter than the 45-second cold start. At ~30 seconds, the kubelet kills and restarts the container before initialization finishes, trapping the Pod in `CrashLoopBackOff`. Raising `failureThreshold` to at least `12` (60s budget) fixes it.
 </details>
 
 <details>
-<summary>5 s period, failureThreshold 6: how long may startup take?</summary>
+<summary>2. During a 2-minute <code>booking-db</code> maintenance restart, <code>booking</code> Pods show <code>0/1 Running</code> and <code>RESTARTS: 0</code>. Is Kubernetes failing to self-heal?</summary>
 
-About 30 s before the kubelet restarts the container.
+No—this is the exact intended behavior. `/healthz/ready` failed and removed `booking` from the EndpointSlice so Envoy Gateway stopped routing requests to it, while `/healthz/live` stayed `200` so the kubelet did not wastefully restart healthy Go processes. Once `booking-db` returns, `booking` becomes `1/1 Ready` automatically.
+</details>
+
+<details>
+<summary>3. Why does <code>booking-db</code> use <code>exec: ["pg_isready", ...]</code> instead of <code>tcpSocket</code> on port 5432?</summary>
+
+A `tcpSocket` probe succeeds as soon as the kernel accepts a TCP handshake on port `5432`, even while PostgreSQL is still in crash-recovery mode and rejecting SQL connections. `pg_isready` verifies that the PostgreSQL postmaster is actually accepting database connections.
+</details>
+
+<details>
+<summary>4. You deploy a new version of <code>booking</code> with a bug in <code>/healthz/ready</code> that always returns <code>503</code>. What happens during the Deployment rolling update?</summary>
+
+The new ReplicaSet creates a Pod that passes `startupProbe` and `livenessProbe` (`Running`), but never becomes `Ready` (`0/1`). Because the Deployment controller waits for the new Pod to be `Ready` before scaling down the old ReplicaSet, the rollout stalls while the existing healthy Pods continue serving traffic.
 </details>
 
 ## Where this leads
 
-Probes govern starting and serving. The next chapter covers the end of a Pod's life: shutting down without dropping requests.
+Probes govern startup, liveness, and traffic eligibility while a Pod is alive. Next, [Termination and draining](./termination-and-draining) examines what happens in parallel across the API server, EndpointSlice controller, kube-proxy/Envoy, and kubelet when a Pod is deleted or replaced. To run the full Stage 4 verification suite, see the [Stage 4 lab guide](../../stage-4).
+
+### References
+
+- [Kubernetes Docs: Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)
+- [Kubernetes Docs: Pod Lifecycle — Container Probes](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-probes)

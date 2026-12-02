@@ -14,7 +14,7 @@ sidebar_label: "kubectl: zero to hero"
 
 **You will be able to:** find any object in a cluster without memorising its fields, get exactly the column you need out of it, and check a change before it reaches the cluster.
 
-So far, `kubectl` commands have been handed to you one by one. This page explains the tool itself, so you can write your own commands. Every example runs against the Stage 1 airline. Everything up to the [preview section](#7-preview-a-change-before-making-it) only reads from the cluster.
+So far, `kubectl` commands have been handed to you one by one. This page explains the tool itself, so you can write your own commands. Every example runs against the Stage 1 airline. Sections 1–6 only read from the cluster; the final reversible drill creates and deletes its own isolated `kubectl-lab` namespace so `apollo-airlines` stays untouched.
 
 ## 1. What kubectl actually is
 
@@ -32,7 +32,19 @@ GET https://127.0.0.1:6443/api/v1/namespaces/apollo-airlines/pods?limit=500 200 
 
 - **`-v=6`** prints each HTTP request. `-v=8` also prints response bodies. Useful when a command behaves differently than you expect.
 - **One API for everything.** `get pods` is `GET …/pods`. `apply` is a `PATCH` or `POST`. `delete` is a `DELETE`. There is no other back door; [k9s](./k9s) and [Headlamp](./headlamp) make the same calls.
+- **Control path vs. runtime path:** When you run `kubectl apply`, `kubectl` sends the manifest to `kube-apiserver`, which authenticates, authorizes, validates, and writes the desired state to `etcd`, then returns `200`/`201` immediately. `kubectl` does **not** wait for the `Deployment` controller, `ReplicaSet` controller, `kube-scheduler`, `kubelet`, or `containerd` to start the containers.
+- **Streaming tunnels (`port-forward` and `exec`):** `kubectl port-forward` opens a SPDY/WebSocket stream `kubectl -> kube-apiserver -> kubelet -> single Pod targetPort`, bypassing `kube-proxy` iptables/IPVS Service VIP load balancing. `kubectl exec` (and `kubectl debug`) similarly streams `kubectl -> kube-apiserver -> kubelet -> containerd` into one container's Linux namespaces.
 - **Which cluster and user** come from the current context. The [next page](./contexts-and-clusters) is about switching it safely.
+
+### What `kubectl` does NOT do
+
+| Action | What `kubectl` actually does | What it does NOT do |
+|---|---|---|
+| `kubectl apply -f ...` | Persists desired spec to `etcd` via `kube-apiserver` | Does **not** wait for Pods to become `Ready` (use `kubectl rollout status` or `kubectl wait`) |
+| `--dry-run=client` | Parses YAML and runs client-side schema checks locally | Does **not** contact `kube-apiserver`, test RBAC, or run admission webhooks |
+| `--dry-run=server` | Runs `kube-apiserver` validation, defaulting, and admission | Does **not** persist the object to `etcd` or trigger controllers |
+| `kubectl port-forward svc/...` | Resolves one Ready endpoint Pod and tunnels directly via `kubelet` | Does **not** load-balance across multiple Pods via `kube-proxy` |
+| `kubectl get all` | Queries a built-in subset (`pods`, `svc`, `deploy`, `rs`, `jobs`, ...) | Does **not** list `ConfigMap`, `Secret`, `ServiceAccount`, `EndpointSlice`, `Ingress`, or `HTTPRoute` |
 
 ## 2. Command grammar
 
@@ -66,16 +78,82 @@ The rest of this page assumes you did this. Undo it with `--namespace=default` w
 You don't need to memorise the API. The cluster describes itself.
 
 ```bash
-kubectl api-resources --namespaced=true | head        # every type, short name, API group, kind
+kubectl api-resources --namespaced=true | head -n 12   # every type, short name, API group, kind
 kubectl api-resources | grep -i endpoint              # endpointslices  discovery.k8s.io/v1  true  EndpointSlice
-kubectl explain deployment.spec.strategy              # field docs, straight from the API server
-kubectl explain deployment.spec.strategy.rollingUpdate.maxUnavailable
-kubectl explain pod.spec.containers.readinessProbe --recursive | head -20
+kubectl explain deployment.spec.strategy.rollingUpdate
+kubectl explain pod.spec.containers.readinessProbe --recursive | head -n 20
 ```
 
-- **`api-resources`** answers "what's the short name?" and "is it namespaced?". `NAMESPACED=false` objects (Nodes, Namespaces, ClusterRoles) ignore `-n`.
-- **`explain`** answers "what is this field and what type does it take?". It reads the schema from *your* cluster's version, so it is never out of date the way a blog post can be.
-- **`get all` is not all.** It covers a fixed set (Pods, Services, Deployments, ReplicaSets, Jobs …). ConfigMaps, Secrets, ServiceAccounts and EndpointSlices are not in it.
+```text
+# kubectl api-resources --namespaced=true | head -n 12 (excerpt; version columns vary by cluster)
+NAME                              SHORTNAMES   APIVERSION                        NAMESPACED   KIND
+bindings                                       v1                                true         Binding
+configmaps                        cm           v1                                true         ConfigMap
+endpoints                         ep           v1                                true         Endpoints
+events                            ev           v1                                true         Event
+limitranges                       lr           v1                                true         LimitRange
+persistentvolumeclaims            pvc          v1                                true         PersistentVolumeClaim
+pods                              po           v1                                true         Pod
+podtemplates                                   v1                                true         PodTemplate
+replicationcontrollers            rc           v1                                true         ReplicationController
+resourcequotas                    quota        v1                                true         ResourceQuota
+secrets                                        v1                                true         Secret
+```
+
+```text
+# kubectl explain deployment.spec.strategy.rollingUpdate (excerpt)
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+FIELD: rollingUpdate <RollingUpdateDeployment>
+
+DESCRIPTION:
+    Rolling update config params. Present only if DeploymentStrategyType =
+    RollingUpdate.
+
+FIELDS:
+  maxSurge       <IntOrString>
+    The maximum number of pods that can be scheduled above the desired number
+    of pods. ...
+  maxUnavailable <IntOrString>
+    The maximum number of pods that can be unavailable during the update. ...
+```
+
+- **`api-resources`** answers "what's the short name?" and "is it namespaced?". `NAMESPACED=false` objects (`Node`, `Namespace`, `ClusterRole`) ignore `-n`.
+- **`explain`** answers "what is this field and what type does it take?". It reads the OpenAPI schema from *your* cluster's API server, so it matches your exact Kubernetes version.
+- **`--dry-run=client -o yaml` generates valid manifest skeletons** so you never write boilerplate from scratch:
+
+```bash
+kubectl create deployment probe-demo --image=busybox:1.36.1 --dry-run=client -o yaml
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: probe-demo
+  name: probe-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: probe-demo
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: probe-demo
+    spec:
+      containers:
+      - image: busybox:1.36.1
+        name: busybox
+        resources: {}
+```
+
+To practice writing Stage 1's `booking` `ConfigMap`, `Deployment`, and `ClusterIP` `Service` from starter skeletons using `kubectl explain` and `--dry-run=client`, see `Apollo11/learner-work/stage1/` (`bash learner-work/stage1/check.sh`).
+- **`get all` is not all.** It covers a fixed set (`Pod`, `Service`, `Deployment`, `ReplicaSet`, `Job`, ...). `ConfigMap`, `Secret`, `ServiceAccount`, and `EndpointSlice` are not in it.
 
 ## 4. Read: get, describe, and shaping output
 
@@ -113,11 +191,20 @@ kubectl get pods -o custom-columns='POD:.metadata.name,OWNER:.metadata.ownerRefe
 # Every image running in the namespace
 kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[*].image}{"\n"}{end}'
 
-# Restart counts above zero
-kubectl get pods -o json | jq -r '.items[] | select(.status.containerStatuses[0].restartCount > 0) | "\(.metadata.name) \(.status.containerStatuses[0].restartCount)"'
+# Restart counts above zero (// 0 prevents jq error if a Pending Pod lacks containerStatuses)
+kubectl get pods -o json | jq -r '.items[] | select((.status.containerStatuses[0].restartCount // 0) > 0) | "\(.metadata.name) \(.status.containerStatuses[0].restartCount)"'
 
 # The Secret Stage 1 says is "only base64"
 kubectl get secret apollo-airlines-secrets -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d; echo
+```
+
+```text
+# custom-columns output excerpt (Pod hashes, worker names, and Pod IPs vary per run)
+POD                          OWNER                 NODE              IP
+booking-6c9f7d8b5c-2xk4q     booking-6c9f7d8b5c    apollo11-worker   10.244.1.12
+booking-6c9f7d8b5c-9lm7p     booking-6c9f7d8b5c    apollo11-worker2  10.244.2.19
+booking-db-5f8d9c4b7f-4qv8n  booking-db-5f8d9c4b7f apollo11-worker   10.244.1.7
+...
 ```
 
 - **JSONPath** basics: `.items[*]` loops a list, `{range …}{end}` repeats a template per item, `[?(@.type=="Ready")]` filters a list, `{"\n"}` adds a newline.
@@ -145,6 +232,22 @@ kubectl wait --for=condition=complete job/init-booking-db --timeout=60s
 kubectl wait --for=jsonpath='{.status.readyReplicas}'=2 deploy/booking --timeout=60s
 ```
 
+```text
+# kubectl get pods -l app=booking -w --output-watch-events (Pod hashes, ages, and IPs vary)
+EVENT      NAME                       READY   STATUS    RESTARTS   AGE
+ADDED      booking-6c9f7d8b5c-2xk4q   1/1     Running   0          4m
+ADDED      booking-6c9f7d8b5c-9lm7p   1/1     Running   0          4m
+MODIFIED   booking-6c9f7d8b5c-2xk4q   1/1     Terminating   0      5m
+ADDED      booking-6c9f7d8b5c-r4v2n   0/1     Pending       0      0s
+ADDED      booking-6c9f7d8b5c-r4v2n   0/1     ContainerCreating   0   1s
+MODIFIED   booking-6c9f7d8b5c-r4v2n   1/1     Running             0   7s
+DELETED    booking-6c9f7d8b5c-2xk4q   1/1     Terminating         0   5m
+
+# kubectl events --for deploy/booking (excerpt)
+LAST SEEN   TYPE     REASON              OBJECT               MESSAGE
+4m20s       Normal   ScalingReplicaSet   Deployment/booking   Scaled up replica set booking-6c9f7d8b5c to 2 from 0
+```
+
 - **`-w`** keeps one connection open and prints every change. `--output-watch-events` shows *why* a line appeared: it is the cleanest way to see Stage 1's self-healing (`DELETED` one Pod, `ADDED` another).
 - **`kubectl events`** is the newer, friendlier form of `get events`: sorted, filterable by object (`--for`) and type.
 - **`wait`** is for scripts. It is how `apply.sh` knows a phase has finished before starting the next.
@@ -168,25 +271,42 @@ curl -s localhost:18082/readyz
 - **`deploy/booking` instead of a Pod name:** `logs`, `exec` and `port-forward` accept a workload and pick one of its Pods. You stop copy-pasting hash suffixes.
 - **`exec … env`** is the last word on configuration: the Deployment says what *should* be injected, the process environment says what *was*.
 - **`port-forward svc/…`** goes to one Pod behind the Service, chosen once. It is a check, not load balancing.
-- **No shell in the image?** `kubectl debug -it <pod> --image=busybox:1.36.1 --target=<container>` adds a temporary debug container that shares the Pod's process namespace.
+- **Need a shell or network tool that isn't in the image?** Stage 1 containers (`alpine:3.19` for the Go services, `python:3.12-slim` for `identity`, `nginx:alpine` for `frontend`) include `sh`, but omit tools such as `curl`, `nslookup`, and `ss`—and later hardened or distroless images omit even `sh`. Attach an ephemeral container that shares the target container's process namespace without restarting the Pod:
+
+```bash
+BOOKING_POD=$(kubectl get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
+kubectl debug -it "$BOOKING_POD" --image=busybox:1.36.1 --target=booking -- sh
+```
 
 ## 7. Preview a change before making it
 
 These commands are the "measure twice" half of changing a cluster. None of them change anything.
 
 ```bash
-kubectl diff -k stages/stage1/k8s                       # live objects vs the files
-kubectl apply -k stages/stage1/k8s --dry-run=server     # what the API server would accept
+kubectl diff -f stages/stage1/k8s/apps/booking/booking-dep.yaml   # clean single-object diff
+kubectl diff -k stages/stage1/k8s                                 # full kustomization diff
+kubectl apply -k stages/stage1/k8s --dry-run=server               # what the API server would accept
 kubectl set image deploy/search search=apollo11/search:v2 --dry-run=server -o yaml | grep image:
 kubectl scale deploy/booking --replicas=3 --dry-run=server -o jsonpath='{.spec.replicas}{"\n"}'
-kubectl auth can-i delete deployments                   # yes: the kind admin can do anything
-kubectl auth can-i --list --as=system:serviceaccount:apollo-airlines:booking | head
-kubectl auth whoami                                     # which user the API server thinks you are
+kubectl auth can-i delete deployments                             # yes: the kind admin can do anything
+kubectl auth can-i --list --as=system:serviceaccount:apollo-airlines:booking | head -n 10
+kubectl auth whoami                                               # which user the API server thinks you are
 ```
 
-- **`diff`** compares the live objects with what `apply` would produce. Empty output means "the cluster matches the files". Any output is a difference to read: a field someone changed by hand (Stage 1 Step 8 changed `search`), or a value the files set differently. Exit code `1` means differences were found, not that the command failed.
+```text
+# kubectl auth can-i --list --as=system:serviceaccount:apollo-airlines:booking | head -n 10
+Resources                                       Non-Resource URLs                     Resource Names   Verbs
+selfsubjectreviews.authentication.k8s.io        []                                    []               [create]
+selfsubjectaccessreviews.authorization.k8s.io   []                                    []               [create]
+selfsubjectrulesreviews.authorization.k8s.io    []                                    []               [create]
+                                                [/api/*]                              []               [get]
+                                                [/api]                                []               [get]
+...
+```
+
+- **`diff`** compares the live objects with what `apply` would produce. Exit code `0` means identical, `1` means differences were found (not a command failure), and `>1` means an error. On a live Stage 1 cluster, `kubectl diff -f stages/stage1/k8s/apps/booking/booking-dep.yaml` returns empty output (`0`) when `booking` matches disk, whereas `kubectl diff -k stages/stage1/k8s` can also surface controller-injected fields (`spec.selector` and `batch.kubernetes.io/controller-uid`) on the completed `init-*-db` Jobs—or any hand-edited field (as during Stage 1's failed-rollout drill on `search`).
 - **`--dry-run=server`** runs the request through validation, defaults and admission, then throws it away. `--dry-run=client` only checks the YAML locally.
-- **`auth can-i`** asks the API server whether a request would be allowed. With `--as` you can ask on behalf of a ServiceAccount, as in Stage 1 Step 5.
+- **`auth can-i`** asks the API server whether a request would be allowed. With `--as` you can ask on behalf of a ServiceAccount, as in Stage 1's ServiceAccount check (Stage 1 defines zero `Role` or `RoleBinding` objects, so `booking` has only Kubernetes' built-in self-subject and discovery endpoints).
 
 The commands that *do* change things, for reference. You have used all of them already; practise them on the [sandbox cluster](./contexts-and-clusters), not on Apollo.
 
@@ -240,6 +360,88 @@ Plus the Service wiring, which is the most common silent failure:
 kubectl get svc booking -o jsonpath='{.spec.selector}{"\n"}'
 kubectl get endpointslice -l kubernetes.io/service-name=booking \
   -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
+```
+
+```text
+# Selector and EndpointSlice output (Pod IPs vary per cluster run)
+{"app":"booking"}
+10.244.1.12 ready=true
+10.244.2.19 ready=true
+```
+
+### Symptom-to-first-command guide
+
+| Observed Pod / Service symptom | Likely cause | First command to run |
+|---|---|---|
+| `ImagePullBackOff` / `ErrImagePull` | Wrong image tag, missing image in kind, or registry auth failure | `kubectl describe pod <pod>` (read `Events:` and image name) |
+| `CrashLoopBackOff` | Container process exits non-zero shortly after start | `kubectl logs <pod> --previous` |
+| `CreateContainerConfigError` | Missing `ConfigMap`, `Secret`, or referenced key before container start | `kubectl events --for pod/<pod>` |
+| `Pending` | Scheduler cannot place Pod (taints, selector, or resource pressure) | `kubectl events --for pod/<pod>` (`FailedScheduling`) |
+| `Running`, `1/1`, but Service fails | Service `spec.selector` mismatch, wrong `targetPort`, or unready Pod | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` then `kubectl describe svc <svc>` |
+
+### Reversible drill: inspect, break, recover, and prove a Service selector
+
+Run this in a disposable `kubectl-lab` namespace so `apollo-airlines` stays untouched.
+
+**1. Inspect (scaffold with `--dry-run=client` and prove HTTP 200):**
+
+```bash
+kubectl create namespace kubectl-lab
+kubectl -n kubectl-lab create deployment web-lab --image=nginx:1.27-alpine --replicas=2 --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n kubectl-lab expose deployment/web-lab --port=80 --target-port=80 --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n kubectl-lab rollout status deployment/web-lab --timeout=60s
+
+kubectl -n kubectl-lab get endpointslice -l kubernetes.io/service-name=web-lab
+kubectl -n kubectl-lab port-forward svc/web-lab 18080:80 >/dev/null 2>&1 &
+PF_PID=$!
+sleep 2
+curl -fsSI http://127.0.0.1:18080/ | head -n 1
+kill "$PF_PID"
+```
+
+```text
+# EndpointSlice and curl output (EndpointSlice suffix and Pod IPs vary)
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS                     AGE
+web-lab-7x4kp   IPv4          80      10.244.1.24,10.244.2.31       12s
+HTTP/1.1 200 OK
+```
+
+**2. Break (mismatch the Service selector) and diagnose along the ladder:**
+
+```bash
+kubectl -n kubectl-lab patch svc web-lab --type=merge -p '{"spec":{"selector":{"app":"wrong-label"}}}'
+kubectl -n kubectl-lab get svc web-lab
+kubectl -n kubectl-lab get endpointslice -l kubernetes.io/service-name=web-lab
+kubectl -n kubectl-lab describe svc web-lab | grep -E 'Selector|Endpoints'
+kubectl -n kubectl-lab get pods --show-labels
+kubectl -n kubectl-lab port-forward svc/web-lab 18080:80
+```
+
+```text
+# Diagnosis: Pods are Running with app=web-lab, but the Service selects app=wrong-label
+Selector:          app=wrong-label
+Endpoints:         <none>
+error: cannot attach to *v1.Pod: Service "web-lab" does not have any active Endpoint
+```
+
+**3. Recover, prove HTTP behavior, and clean up:**
+
+```bash
+kubectl -n kubectl-lab patch svc web-lab --type=merge -p '{"spec":{"selector":{"app":"web-lab"}}}'
+kubectl -n kubectl-lab get endpointslice -l kubernetes.io/service-name=web-lab
+kubectl -n kubectl-lab port-forward svc/web-lab 18080:80 >/dev/null 2>&1 &
+PF_PID=$!
+sleep 2
+curl -fsSI http://127.0.0.1:18080/ | head -n 1
+kill "$PF_PID"
+
+kubectl delete namespace kubectl-lab
+```
+
+```text
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS                     AGE
+web-lab-7x4kp   IPv4          80      10.244.1.24,10.244.2.31       1m
+HTTP/1.1 200 OK
 ```
 
 ## Check yourself

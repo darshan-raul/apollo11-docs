@@ -7,164 +7,392 @@ description: "Every Kubernetes object's shape (identity, spec, status), what hap
 
 *Ignition*
 
-**You will be able to:** read any manifest as identity plus desired state plus reported status, list the checks a request passes before it is stored, use a server-side dry run to see what the cluster adds, and say exactly what "the API accepted it" proves.
+:::info[What you will learn]
+- Read any Kubernetes manifest by its API group/version/kind (GVK), `metadata`, `spec`, and `status`.
+- Trace the six gates inside `kube-apiserver` before an object reaches `etcd`, and map HTTP `401`, `403`, and `422` errors to the gate that rejected them.
+- Discover resource types and field schemas directly from the cluster using `kubectl api-resources`, `kubectl explain`, `--dry-run=client`, `--dry-run=server`, `kubectl diff`, and `kubectl auth can-i`.
+- Distinguish client-side `last-applied-configuration` tracking from Server-Side Apply `managedFields`, and use the four-rung evidence ladder without confusing API acceptance for working behavior.
+:::
 
-Every chapter so far has said "the API server checks the request and stores it". That one sentence hides a pipeline that decides who may do what, fills in defaults you never wrote, and enforces policy. Knowing it explains why a manifest can be rejected, why fields appear that you did not write, and why an accepted object can still do nothing useful.
+Every chapter in Kubernetes refers to `kube-apiserver` checking and storing objects. That single step enforces authentication, authorization, mutating defaults, OpenAPI schema validation, and admission policies before committing a record to `etcd`. Understanding that pipeline explains why `kubectl apply` rejects malformed manifests immediately, why fields appear on live objects that you never wrote in YAML, and why an accepted object can still fail at runtime.
 
-## A manifest is a record, not a script
+## Declarative records stored in `etcd`
 
-A YAML manifest looks like a script you run once. It is not. It is a **form you file** with the cluster's record office. The API server checks the form and stores it as an **object**. Later, controllers, the scheduler and kubelets read stored objects and do their part. Filing the form does not do the work.
+A Kubernetes YAML file is not an imperative shell script executed line by line. It is a serialized state declaration sent over HTTPS to `kube-apiserver`, validated, and persisted as a key-value record in `etcd`. Key order in YAML has no execution significance. Once `kube-apiserver` persists the object, independent controllers and node agents (`kube-scheduler`, `kube-controller-manager`, `kubelet`) receive Watch notifications and act asynchronously.
 
-That is why a change can "apply" and nothing visible happens yet, and why deleting a Pod a Deployment owns does not stick: the record that matters is the Deployment's, and its controller keeps reality matching it.
+Deleting an object managed by a higher-level controller—such as a `booking` Pod in Stage 1—does not permanently remove the workload because the `Deployment` and `ReplicaSet` records remain in `etcd`, and the controller immediately writes a replacement Pod record.
 
-## Every object has the same shape
+## Anatomy of a Kubernetes object: GVK, `metadata`, `spec`, and `status`
+
+Every Kubernetes resource shares the same top-level schema. Here is Stage 1's `booking` Deployment (`stages/stage1/k8s/apps/booking/booking-dep.yaml`) alongside the runtime `status` section populated by the Deployment controller:
 
 ```yaml
-apiVersion: apps/v1             # which API group and version defines this kind
-kind: Deployment                # what sort of object
-metadata:                       # identity
-  name: web
-  namespace: shop
-  labels: {app: web}
-  uid: 4b1c…                    # assigned by the server
-spec:                           # desired state: you write this
-  replicas: 3
-  # ...
-status:                         # observed state: controllers write this
-  readyReplicas: 3
-  conditions: [...]
+apiVersion: apps/v1              # Group (apps) + Version (v1); core resources use "v1"
+kind: Deployment                 # Object schema type (GVK = apps/v1, Deployment)
+metadata:                        # Object identity and cluster indexing fields
+  name: booking                  # Unique per kind within this namespace
+  namespace: apollo-airlines     # Namespaced scope (from stages/stage1/k8s/config/namespace.yaml)
+  uid: 9e4b1c20-7f3a-4d1e-...    # Assigned by kube-apiserver on creation (immutable)
+  resourceVersion: "14829"       # Monotonic etcd MVCC revision used for Watch/optimistic concurrency
+  labels:
+    app: booking                 # Key/value tags queried by selectors
+spec:                            # Desired state written by users or parent controllers
+  replicas: 2
+  selector:
+    matchLabels:
+      app: booking
+  template:
+    metadata:
+      labels:
+        app: booking
+    spec:
+      serviceAccountName: booking
+      containers:
+        - name: booking
+          image: apollo11/booking:latest
+          ports:
+            - containerPort: 8082
+status:                          # Observed state written exclusively by controllers
+  observedGeneration: 1          # Latest metadata.generation processed by the controller
+  replicas: 2
+  readyReplicas: 2
+  availableReplicas: 2
 ```
 
 ```mermaid
 flowchart LR
-  subgraph Obj["One stored object"]
+  subgraph Obj["Stored object in etcd"]
     direction TB
-    m["metadata<br/>who and where"]
-    s["spec<br/>what is wanted"]
-    st["status<br/>what was observed"]
+    gvk["apiVersion + kind (GVK)"]
+    meta["metadata<br/>name, namespace, uid, labels, annotations, ownerReferences"]
+    spec["spec<br/>desired state (user-authored)"]
+    stat["status<br/>observed state (controller-authored)"]
   end
-  you["You"] -->|"write"| s
-  ctrl["Controllers,<br/>kubelet"] -->|"read"| s
-  ctrl -->|"write"| st
-  you -->|"read"| st
+  cli["kubectl apply / patch"] -->|"writes"| spec
+  ctrl["Controllers / kubelet"] -->|"reads"| spec
+  ctrl -->|"writes"| stat
+  cli -->|"reads"| stat
 ```
 
-The identity fields you will use most:
+Key concepts in this structure:
 
-| Field | Purpose |
+- **GVK vs. GVR:** `apiVersion` + `kind` form the **Group-Version-Kind (GVK)** in YAML. When `kubectl` makes an HTTP call, it maps GVK to a **Group-Version-Resource (GVR)** URL path. Core resources (`Pod`, `Service`, `ConfigMap`, `Secret`, `Namespace`, `ServiceAccount`) have an empty group (`apiVersion: v1`) and live under `/api/v1/...` (e.g., `/api/v1/namespaces/apollo-airlines/services/booking`). Grouped resources such as `Deployment` (`apiVersion: apps/v1`) live under `/apis/apps/v1/namespaces/apollo-airlines/deployments/booking`.
+- **`metadata` fields:**
+
+| Field | Role |
 |---|---|
-| `kind`, `name`, `namespace` | What it is and where it lives. A name is unique per kind within a namespace. |
-| `uid` | A unique ID assigned by the server. It tells a *new* Pod from an old one with the same name. |
-| `labels` | Short tags used for **selecting** groups (ReplicaSets, Services). |
-| `annotations` | Extra information for tools and people, not used for selection. |
-| `ownerReferences` | Who created this object and cleans it up. |
+| `name`, `namespace` | Identity within a namespace (cluster-scoped objects like `Node` or `Namespace` omit `namespace`). |
+| `uid` | Server-generated UUID distinguishing two objects that share a name across delete/recreate cycles. |
+| `resourceVersion` | `etcd` MVCC revision string used by Watch streams and optimistic locking on concurrent updates. |
+| `labels` | Indexed key/value pairs queried by `selector` (`ReplicaSet`, `Deployment`, `Service`). |
+| `annotations` | Arbitrary metadata for tooling (such as `kubectl.kubernetes.io/last-applied-configuration` or `kubernetes.io/config.source: file`), never used by label selectors. |
+| `ownerReferences` | Links child objects (such as a `ReplicaSet` or `Pod`) to their parent controller for garbage collection. |
 
-A few kinds, such as ConfigMaps and Secrets, hold plain `data` instead of a `spec` and `status`. Everything that drives behaviour follows the same model: what you ask for, and what the system reports.
+- **The `data` exception:** Configuration-only kinds such as `ConfigMap` (`stages/stage1/k8s/config/configmap.yaml`) and `Secret` (`stages/stage1/k8s/config/secrets.yaml`) hold `data` or `stringData` maps instead of `spec` and `status` because no controller reconciles runtime state inside them.
 
-## What happens to a request
+## Inside `kube-apiserver`: the 6-stage admission and persistence pipeline
 
-Every `kubectl apply`, and every write by a controller, is an HTTP request to the API server. It passes the same gates, in order, before anything is stored:
+Every `kubectl apply`, controller write, or `kubelet` status update enters `kube-apiserver` over HTTPS and passes six sequential gates before `etcd` commits the change:
 
 ```mermaid
 flowchart TB
-  req["kubectl apply"] --> authn["Authentication<br/>who is asking?"]
-  authn --> authz["Authorization<br/>may they do this?"]
-  authz --> mut["Mutating admission<br/>fill in defaults,<br/>adjust"]
-  mut --> val["Schema validation<br/>is it well-formed?"]
-  val --> vadm["Validating admission<br/>do policies allow it?"]
-  vadm --> store[("Store in etcd")]
-  store --> watch["Notify every watcher"]
-  authn -.->|"reject: 401"| x1["✗"]
-  authz -.->|"reject: 403"| x2["✗"]
-  val -.->|"reject: invalid"| x3["✗"]
-  vadm -.->|"reject: denied"| x4["✗"]
+  req["HTTPS Request (kubectl apply / controller)"] --> s1["1. Authentication<br/>client cert, OIDC, or SA token"]
+  s1 --> s2["2. Authorization (RBAC)<br/>verb + resource + namespace allowed?"]
+  s2 --> s3["3. Mutating Admission<br/>inject defaults & webhook patches"]
+  s3 --> s4["4. OpenAPI Schema Validation<br/>field types, required keys, selector match"]
+  s4 --> s5["5. Validating Admission<br/>PSA / policy checks (read-only)"]
+  s5 --> s6[("6. etcd MVCC Write + Watch Stream<br/>increment resourceVersion, notify watchers")]
+  s1 -.->|"HTTP 401 Unauthorized"| r1["Rejected"]:::bad
+  s2 -.->|"HTTP 403 Forbidden"| r2["Rejected"]:::bad
+  s4 -.->|"HTTP 422 Invalid"| r3["Rejected"]:::bad
+  s5 -.->|"HTTP 403 / 422 Denied"| r4["Rejected"]:::bad
+  classDef bad stroke:#c62828,stroke-width:2px;
 ```
 
-1. **Authentication:** who is this? A certificate from your kubeconfig, or a ServiceAccount token for a Pod.
-2. **Authorization:** may this identity perform this verb on this resource in this namespace? Usually decided by **RBAC** rules (Stage 8).
-3. **Mutating admission:** plugins and webhooks that may change the object. This is where **defaults** appear: `schedulerName`, `dnsPolicy`, `serviceAccountName: default`, tolerations for not-ready nodes, and so on.
-4. **Schema validation:** is the object well-formed for its kind? (Wrong types, missing required fields, a selector that does not match its template.)
-5. **Validating admission:** policies that can only accept or reject, such as Pod Security standards or a policy engine like Kyverno (Stage 8).
-6. **Store and notify:** the object is written to etcd, and every component watching that kind is told.
+1. **Authentication (`401`):** Verifies caller identity via client TLS certificates (such as your `kind-apollo11` kubeconfig user) or projected ServiceAccount tokens (`automountServiceAccountToken: false` in `stages/stage1/k8s/config/serviceaccounts.yaml` deliberately removes Pod API tokens from Apollo11 workloads that do not call the API).
+2. **Authorization (`403 Forbidden`):** Evaluates whether the authenticated identity may perform the requested verb (`get`, `list`, `create`, `patch`, `delete`) on that GVR in that namespace via RBAC rules.
+3. **Mutating Admission:** Runs built-in plugins and mutating webhooks that modify the incoming object before validation. This is why a minimal Pod manifest acquires fields you never wrote (`dnsPolicy: ClusterFirst`, `schedulerName: default-scheduler`, `serviceAccountName: default`, and `node.kubernetes.io/not-ready` tolerations).
+4. **OpenAPI Schema Validation (`422 Invalid`):** Validates field names, types, enums, and structural invariants (for example, rejecting `replicas: "two"` or a Deployment whose `spec.selector.matchLabels` does not match `spec.template.metadata.labels`).
+5. **Validating Admission (`403` / `422`):** Enforces read-only cluster policies such as Pod Security Admission or policy engines like Kyverno (introduced in Stage 8).
+6. **Persistence & Watch Fan-Out:** Writes the object to `etcd`, assigns a new `resourceVersion`, and pushes an event onto active Watch streams. Only at this point do controllers, `kube-scheduler`, and `kubelet` observe the object.
 
-Only step 6 makes anything happen, and even then indirectly: the scheduler, controllers and kubelets react to the stored object.
+### Client-side `last-applied-configuration` vs. Server-Side Apply
 
-### Seeing the defaults: dry runs
+Standard `kubectl apply` operates **client-side**: it stores a JSON copy of your submitted YAML inside the `metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]` field so future `kubectl apply` calls can compute a three-way merge patch (removing fields you deleted from YAML).
+
+Imperative commands like `kubectl set image` or `kubectl rollout undo` modify the live object spec directly without updating that annotation. In `stages/stage1/README.md`, running `kubectl rollout undo deployment/search -n apollo-airlines` after a broken rollout triggers a warning on `kubectl v1.37+` stating that `last-applied-configuration` was not updated—the live Deployment spec rolled back cleanly, and re-running `kubectl apply -f` later restores annotation alignment. Modern **Server-Side Apply** (`kubectl apply --server-side`, required for large Stage 2 manifests like Envoy Gateway and MetalLB) shifts field-ownership tracking onto `kube-apiserver` itself via `metadata.managedFields`.
+
+## Discovering schemas and defaults with `kubectl`
+
+Rather than memorizing API versions or copying unverified snippets, query the live cluster's OpenAPI schema directly:
 
 ```bash
-kubectl apply --dry-run=client -f pod.yaml               # checks the YAML locally only
-kubectl apply --dry-run=server -f pod.yaml -o yaml       # runs steps 1–5, shows the result, stores nothing
+# 1. List available resource types, short names, API groups, and namespace scope
+kubectl api-resources | head -n 16
 ```
 
-A server-side dry run is the easiest way to see what the cluster will actually store, including every default it adds.
+Output (excerpt):
 
-## Read any object in three passes
+```text
+NAME               SHORTNAMES   APIVERSION   NAMESPACED   KIND
+bindings                        v1           true         Binding
+configmaps         cm           v1           true         ConfigMap
+endpoints          ep           v1           true         Endpoints
+events             ev           v1           true         Event
+namespaces         ns           v1           false        Namespace
+nodes              no           v1           false        Node
+pods               po           v1           true         Pod
+secrets                         v1           true         Secret
+serviceaccounts    sa           v1           true         ServiceAccount
+services           svc          v1           true         Service
+deployments        deploy       apps/v1      true         Deployment
+replicasets        rs           apps/v1      true         ReplicaSet
+```
 
-1. **Identity:** what is it called, and where does it live?
-2. **Spec:** what result does it ask for?
-3. **Status and events:** which controller should report progress, and what does it say?
+Inspect field definitions and nested schemas before writing manifests:
 
-This works for Services, Jobs, claims, routes and autoscalers alike. The kinds change; the stored-request model does not.
+```bash
+# 2. Read the OpenAPI documentation for specific fields
+kubectl explain deployment.spec.strategy.rollingUpdate
+```
+
+Output (excerpt):
+
+```text
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
+
+FIELD: rollingUpdate <RollingUpdateDeployment>
+
+DESCRIPTION:
+    Rolling update config params. Present only if DeploymentStrategyType =
+    RollingUpdate.
+
+FIELDS:
+  maxSurge      <IntOrString>
+    The maximum number of pods that can be scheduled above the desired number
+    of pods. ... Defaults to 25%.
+
+  maxUnavailable        <IntOrString>
+    The maximum number of pods that can be unavailable during the update. ...
+    Defaults to 25%.
+```
+
+Validate manifests locally, inspect server-side admission defaults without writing to `etcd`, preview diffs, and verify RBAC permissions:
+
+```bash
+# Client-side dry run (skips persistence; still reads OpenAPI/discovery from the cluster unless --validate=false)
+kubectl apply --dry-run=client -f stages/ignition/pod.yaml
+
+# Server-side dry run (runs stages 1-5, returns mutated YAML without storing in etcd)
+kubectl apply --dry-run=server -f stages/ignition/pod.yaml -o yaml
+
+# Preview changes between local Stage 1 manifests and live cluster objects
+kubectl diff -k stages/stage1/k8s
+
+# Check authorization directly (Stage 1 ServiceAccount has no cluster permissions)
+kubectl auth can-i create deployments
+kubectl auth can-i get pods --as=system:serviceaccount:apollo-airlines:booking -n apollo-airlines
+```
 
 ## What each kind of evidence proves
 
 ```mermaid
 flowchart LR
-  e1["The manifest exists"] -->|"proves only"| p1["someone's intent"]
-  e2["apply succeeded"] -->|"proves only"| p2["the API accepted and stored it"]
-  e3["status / conditions"] -->|"proves only"| p3["a controller progressed it"]
-  e4["a real request works"] -->|"proves"| p4["the application is useful"]
+  e1["1. Manifest YAML on disk"] -->|"proves only"| p1["Declared intent"]
+  e2["2. kubectl apply exits 0"] -->|"proves only"| p2["API accepted & stored in etcd"]
+  e3["3. status / conditions / Events"] -->|"proves only"| p3["Controller or kubelet acted"]
+  e4["4. HTTP / functional check passes"] -->|"proves"| p4["Workload serves real behavior"]
 ```
 
-| Evidence | It proves |
-|---|---|
-| The manifest | Someone's intent |
-| `apply` succeeded | The API accepted the object |
-| `status` and conditions | A controller observed or progressed it |
-| A real request works | The application is useful |
+| Evidence | What it proves | What it does NOT prove |
+|---|---|---|
+| **YAML file passes `--dry-run=client`** | Valid YAML syntax and basic client schema structure | Does **not** prove you have RBAC permission, valid cluster admission, or runnable images |
+| **`kubectl apply` exits `0`** | `kube-apiserver` authenticated, authorized, validated, and wrote the object to `etcd` | Does **not** prove a node exists, an image tag resolves, a referenced `Secret` exists, or containers started |
+| **`status.readyReplicas` / `Ready=True`** | Controllers reconciled the object and `kubelet` probes currently pass | Does **not** prove downstream dependencies or business paths work end-to-end |
+| **Live request (`curl` / API test)** | Full data path (DNS, `Service`, `EndpointSlice`, process, DB/downstream) works | Does **not** guarantee survival across Pod replacement unless tested after disruption |
 
-No field in a manifest serves traffic or starts a process by its own power. Climb this ladder until the question you care about is answered.
+## Lab: inspect server defaults, reject invalid YAML, and catch a broken reference
 
-## Try it
+Use your `kind-apollo11` cluster to prove each stage of the API pipeline on `stages/ignition/pod.yaml`.
+
+1. **Inspect mutating admission defaults with `--dry-run=server`:**
 
 ```bash
 kubectl apply --dry-run=server -f stages/ignition/pod.yaml -o yaml \
-  | grep -E 'dnsPolicy|schedulerName|serviceAccountName|tolerations'
-kubectl explain pod.spec.restartPolicy
-kubectl auth can-i create deployments            # authorization, asked directly
-kubectl get pod apollo-shell -o yaml | grep -E '^(  uid|  name|spec:|status:)'
+  | grep -E 'dnsPolicy|schedulerName|serviceAccountName|tolerationSeconds'
 ```
 
-- The dry run shows fields you never wrote: mutating admission at work.
-- `kubectl explain` documents any field; `kubectl auth can-i` asks the authorization step a question.
+Output (excerpt):
+
+```text
+  dnsPolicy: ClusterFirst
+  schedulerName: default-scheduler
+  serviceAccountName: default
+      tolerationSeconds: 300
+      tolerationSeconds: 300
+```
+
+None of those four keys appear in `stages/ignition/pod.yaml`. Mutating admission injected them during step 3, and `--dry-run=server` stopped before step 6—`kubectl get pod apollo-shell` confirms nothing was persisted.
+
+2. **Break Step 4 (OpenAPI Schema Validation — HTTP `422`):**
+
+Submit a Deployment manifest with a string where an integer is required:
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apollo-schema-test
+spec:
+  replicas: "two"
+  selector:
+    matchLabels: {app: apollo-schema-test}
+  template:
+    metadata:
+      labels: {app: apollo-schema-test}
+    spec:
+      containers:
+        - name: shell
+          image: busybox:1.36.1
+YAML
+```
+
+Output (excerpt):
+
+```text
+Error from server (BadRequest): error when creating "STDIN": Deployment in version "v1" cannot be handled as a Deployment: json: cannot unmarshal string into Go struct field DeploymentSpec.spec.replicas of type int32
+```
+
+The API server rejected the request before touching `etcd`.
+
+3. **Pass Step 6, fail at runtime, then recover and prove HTTP behavior:**
+
+Apply a syntactically valid Pod referencing a nonexistent image tag (keeping the same HTTP `command` and `ports` from `stages/ignition/pod.yaml` so you can patch `spec.containers[0].image` in place):
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: apollo-bad-ref
+spec:
+  containers:
+    - name: shell
+      image: busybox:missing-api-demo
+      command:
+        - sh
+        - -c
+        - |
+          mkdir -p /www
+          printf 'Apollo11 Ignition ready\n' > /www/index.html
+          httpd -f -p 8080 -h /www
+      ports:
+        - containerPort: 8080
+YAML
+kubectl get pod apollo-bad-ref
+kubectl get events --field-selector involvedObject.name=apollo-bad-ref --sort-by=.lastTimestamp
+```
+
+Output (excerpt — node and pull latency vary per run):
+
+```text
+pod/apollo-bad-ref created
+NAME             READY   STATUS             RESTARTS   AGE
+apollo-bad-ref   0/1     ImagePullBackOff   0          18s
+
+LAST SEEN   TYPE      REASON      OBJECT               MESSAGE
+18s         Normal    Scheduled   pod/apollo-bad-ref   Successfully assigned default/apollo-bad-ref to apollo11-worker
+16s         Normal    Pulling     pod/apollo-bad-ref   Pulling image "busybox:missing-api-demo"
+13s         Warning   Failed      pod/apollo-bad-ref   Failed to pull image "busybox:missing-api-demo": ... not found
+13s         Warning   Failed      pod/apollo-bad-ref   Error: ErrImagePull
+1s          Normal    BackOff     pod/apollo-bad-ref   Back-off pulling image "busybox:missing-api-demo"
+```
+
+`kube-apiserver` accepted the Pod (`pod/apollo-bad-ref created`) because `"busybox:missing-api-demo"` is a valid string. Failure only appeared asynchronously when `kubelet` asked `containerd` to pull the tag.
+
+Now **recover** by fixing `spec.containers[0].image` to `busybox:1.36.1` (one of the few mutable fields on an existing Pod `spec`), wait for `Ready`, and prove live HTTP `200` behavior before deleting the test Pod:
+
+```bash
+kubectl set image pod/apollo-bad-ref shell=busybox:1.36.1
+kubectl wait --for=condition=Ready pod/apollo-bad-ref --timeout=90s
+kubectl port-forward pod/apollo-bad-ref 18080:8080 >/tmp/pf-api-lab.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl --fail http://127.0.0.1:18080/
+kill "${PF_PID}"
+kubectl delete pod apollo-bad-ref
+```
+
+Output (excerpt):
+
+```text
+pod/apollo-bad-ref image updated
+pod/apollo-bad-ref condition met
+Apollo11 Ignition ready
+pod "apollo-bad-ref" deleted
+```
+
+4. **Confirm RBAC check (`kubectl auth can-i`), offline Kustomize ordering, and `--dry-run` behavior:**
+
+`kubectl kustomize` renders and sorts Stage 1's manifests by Kubernetes `Kind` and `metadata.name` completely offline (`Namespace`, then `ServiceAccount` objects alphabetically, before `ConfigMap`s, `Secret`s, `Service`s, and `Deployment`s). By contrast, `kubectl apply --dry-run=client` skips `etcd` persistence and server validation, **but still queries API discovery against your active cluster context** (if no cluster is reachable, `kubectl apply --dry-run=client` fails with `connection refused`, even with `--validate=false`). On your running `kind-apollo11` cluster:
+
+```bash
+kubectl auth can-i create deployments
+kubectl kustomize /path/to/Apollo11/stages/stage1/k8s | kubectl apply --dry-run=client -f - | head -n 8
+```
+
+Output (excerpt — exact Kind-sorted order):
+
+```text
+yes
+namespace/apollo-airlines created (dry run)
+serviceaccount/booking created (dry run)
+serviceaccount/booking-db created (dry run)
+serviceaccount/flight created (dry run)
+serviceaccount/flight-db created (dry run)
+serviceaccount/frontend created (dry run)
+serviceaccount/identity created (dry run)
+serviceaccount/identity-db created (dry run)
+```
+
+To inspect rendered objects without any cluster connection at all, pipe `kubectl kustomize` into `yq`:
+
+```bash
+kubectl kustomize /path/to/Apollo11/stages/stage1/k8s | yq -r '.kind + "/" + .metadata.name' | head -n 8
+```
+
+And to validate schemas, RBAC, and mutating defaults through `kube-apiserver` gates 1–5 without writing to `etcd`, pass `--dry-run=server` instead of `--dry-run=client`.
 
 ## Common misconceptions
 
-- **"If the API accepted it, it will work."** It can still reference an image, Secret or node label that does not exist.
-- **"`status` is something I should set."** It belongs to controllers.
-- **"Labels and ownership are the same."** Labels select groups; `ownerReferences` records responsibility.
-- **"Admission is only for security tools."** Every request passes through it, and it is where defaults are filled in.
+- **"If `kubectl apply` succeeds, the workload is healthy."** It only proves the API pipeline accepted the object and wrote it to `etcd`. Image pulls, scheduling constraints, missing Secrets, and failing probes are only revealed afterwards by `status`, `Events`, and behavioral checks.
+- **"`status` is a field I can edit to mark a Pod Ready."** `kube-apiserver` exposes `/status` as a separate subresource written by controllers and `kubelet`. Editing `status` in your manifest is ignored on apply.
+- **"Labels and `ownerReferences` are interchangeable."** Labels select sets of objects (`selector.matchLabels`); `ownerReferences` tracks parent-child ownership for garbage collection.
+- **"`--dry-run=client` checks cluster policies and defaults."** Client dry run skips submitting the object through server admission, RBAC, and `etcd` persistence (though `kubectl apply` still reads API discovery/OpenAPI from the active cluster). Use `--dry-run=server` to run authentication, RBAC, mutating admission defaults, and validating admission.
 
 ## Check yourself
 
 <details>
-<summary>The API server accepts a Deployment. What has <em>not</em> yet been shown?</summary>
+<summary><code>kubectl apply</code> returns <code>Error from server (Forbidden)</code>. Which stage of the API pipeline stopped the request?</summary>
 
-That Pods were created, scheduled, started, ready, or useful to anyone.
+Stage 2 (Authorization / RBAC) or Stage 5 (Validating Admission, such as a Pod Security standard). Authentication succeeded—`kube-apiserver` knows who you are—but policy or RBAC denied the action. Check permissions directly with `kubectl auth can-i`.
 </details>
 
 <details>
-<summary>A request is rejected with "forbidden". Which gate stopped it?</summary>
+<summary>Why does <code>kubectl apply --dry-run=server -f stages/ignition/pod.yaml -o yaml</code> output <code>dnsPolicy: ClusterFirst</code> and <code>serviceAccountName: default</code> when neither line exists in the file?</summary>
 
-Authorization: the identity is known but lacks permission for that verb on that resource.
+Built-in mutating admission plugins ran during Stage 3 inside `kube-apiserver` and populated cluster defaults before Stage 4 schema validation. Because `--dry-run=server` stops before Stage 6, nothing was written to `etcd`.
 </details>
 
 <details>
-<summary>Your Pod has <code>dnsPolicy: ClusterFirst</code> but you never wrote it. Where did it come from?</summary>
+<summary>Stage 1 uses <code>kubectl kustomize stages/stage1/k8s</code> and later runs <code>kubectl rollout undo deployment/search</code>. Why does <code>kubectl</code> warn about <code>last-applied-configuration</code>?</summary>
 
-Defaulting during mutating admission, before the object was stored.
+Client-side `kubectl apply` stores your last submitted YAML in the `kubectl.kubernetes.io/last-applied-configuration` annotation. Imperative rollback (`rollout undo`) updates the live `spec` without rewriting that annotation; re-applying the corrected Deployment manifest restores sync.
 </details>
 
-## Where this leads
+## Next
 
-That completes Ignition's ideas. The [Ignition walkthrough](../../ignition) builds a real cluster and shows each of them: the components, a Pod's journey, a container restart, a stuck Pod, and a bare Pod that stays deleted. Stage 1 then puts the airline on the cluster with Deployments, and adds the stable names, configuration and rollouts that real services need.
+With the object contract and API pipeline clear, you can read any Kubernetes resource systematically. Next, examine Kubernetes' smallest schedulable execution unit in [Pods: more than a container](./pods), or jump directly to the hands-on cluster lab in the [Ignition walkthrough](../../ignition).

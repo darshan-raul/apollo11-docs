@@ -1,196 +1,181 @@
 ---
 title: "Headlamp: The Same Checks in a Graphical UI"
-description: "Repeat every inspection from Ignition and Stage 1 in Headlamp: clusters and nodes, control-plane Pods, the ownership chain on the resource map, Service endpoints, config and identity, Jobs, events, logs and rollout history."
+description: "Repeat Stage 1 inspections in Headlamp: desktop vs. in-cluster auth, nodes and control plane, the resource map, ClusterIP Services, ServiceAccount identity, Jobs, logs, and live HTTP recovery."
 sidebar_label: "Headlamp tutorial"
 ---
 
 # Headlamp: the same checks in a graphical UI
 
 :::info[Page type · flight deck tutorial]
-- **Start state:** Stage 1 running on `kind-apollo11`. Optional: the `apollo11-sandbox` cluster from [Contexts and a second cluster](./contexts-and-clusters).
-- **Scope:** only the *checks* from [Ignition](../ignition) and [Stage 1](../stage-1). Headlamp shows Edit, Scale, Restart and Delete buttons; this page never uses them.
-- **Builds on:** [kubectl: zero to hero](./kubectl-zero-to-hero) and [k9s](./k9s). Each section names the kubectl command and the k9s key it matches.
+- **Start state:** Stage 1 running on `kind-apollo11` (or `kind-apollo11-dev`). Optional: `apollo11-sandbox` from [Contexts and a second cluster](./contexts-and-clusters).
+- **Scope:** repeats the inspections from [Ignition](../ignition) and [Stage 1](../stage-1) without using Edit, Scale, or Delete buttons in the UI (only a terminal `kubectl delete pod` drill proves live self-healing and `/readyz` recovery).
+- **Builds on:** [kubectl: zero to hero](./kubectl-zero-to-hero) and [k9s](./k9s).
 :::
 
-:::caution[Unverified]
-Install commands are from the Headlamp documentation. Menu names and page layouts follow recent Headlamp releases and were not recorded against the pinned commit; labels move between versions. If a section isn't where this page says, use the search box at the top of Headlamp.
+:::caution[UI label note]
+Install commands follow Headlamp documentation, and menu labels follow recent Headlamp releases (Headlamp is not managed by `Apollo11/mise.toml`). If a section moves in your release, use Headlamp's top search box.
 :::
 
-**You will be able to:** open any kubeconfig context in Headlamp, find each Stage 1 object, and use the resource map to see how Deployments, ReplicaSets, Pods, Services and config connect.
+**You will be able to:** inspect Stage 1 clusters without mutating `current-context`, trace Deployment/Service topology on the Map view, verify tokenless ServiceAccounts, and prove recovery over `ClusterIP`.
 
-## Why a graphical UI
+## Desktop vs. in-cluster control path — and what Headlamp does NOT do
 
-| | kubectl | k9s | Headlamp |
-|---|---|---|---|
-| Where it runs | Terminal | Terminal | Desktop app, or a web app inside the cluster |
-| Strongest at | Precision, scripts, docs | Speed by keyboard, live lists | **Seeing relationships**, browsing, showing others |
-| Relationships | One query per hop | `Shift-J`, `Enter`, `:xray` | **Map view** and links on every details page |
-| Who it suits | Everyone, eventually | People who live in a terminal | Newcomers, demos, reviewing a namespace with a team |
+| | Desktop app (recommended) | In-cluster Helm deployment |
+|---|---|---|
+| API endpoint | `https://127.0.0.1:6443` from `~/.kube/config` | `https://kubernetes.default.svc` inside `kube-system` |
+| Credential mechanism | Your `kubeconfig` client cert / exec plugin | Short-lived bound JWT issued by the **TokenRequest API** (`kubectl -n kube-system create token headlamp`) |
+| Default permissions | Whatever your `kubeconfig` context holds (`cluster-admin` on `kind`) | Chart binds `headlamp` ServiceAccount to `cluster-admin` by default (contrast with Stage 1's 13 tokenless Apollo SAs) |
+| Context switching | Multi-cluster UI state; **never edits `current-context`** | Sees only the single cluster it runs in |
+| Port-forwarding | Built-in port-forward button (`kube-apiserver -> kubelet -> single Pod`) | Use `kubectl port-forward` in a terminal |
 
-Headlamp is a Kubernetes SIG UI project. Like k9s, it only calls the API server with your kubeconfig credentials: it can see and do exactly what `kubectl` can with the same context. On the kind cluster that is *everything*, because kind gives you an admin user. Headlamp has no read-only switch; the buttons are there because your user is allowed to press them.
+| Headlamp feature | What it does | What it does NOT do |
+|---|---|---|
+| **Desktop / In-cluster UI** | Renders Kubernetes objects from `kube-apiserver` | Has **no `--readonly` lock**—Edit/Delete buttons are active whenever RBAC permits |
+| **Secret eye icon** | Masks decoded Secret fields in browser DOM until clicked | Does **not** encrypt Secrets at rest or restrict access via RBAC |
+| **Map view** | Draws static `ownerReferences` (`Deployment -> ReplicaSet -> Pod`) and `Service.spec.selector` links | Does **not** measure live HTTP traffic, latency, or distributed traces (those arrive in Stage 6) |
+| **View YAML** | Displays stored object YAML from `etcd` | Does **not** provide OpenAPI field docs (`kubectl explain`), dry-run diffs, RBAC checks (`kubectl auth can-i`), or `kubectl debug` |
 
 ## Install and launch
 
-Use the desktop app. It reads `~/.kube/config` (and `KUBECONFIG`) directly, so there is nothing to install in the cluster.
+Use the desktop app so nothing is installed inside the cluster:
 
 | OS | Command |
 |---|---|
 | macOS | `brew install --cask headlamp` |
 | Windows | `winget install headlamp` (or `choco install headlamp`) |
-| Linux | `flatpak install io.kinvolk.Headlamp`, then `flatpak run io.kinvolk.Headlamp`; or the AppImage / tarball from the [releases page](https://github.com/kubernetes-sigs/headlamp/releases/latest) |
+| Linux | `flatpak install io.kinvolk.Headlamp`, then `flatpak run io.kinvolk.Headlamp`; or AppImage/tarball from [releases](https://github.com/kubernetes-sigs/headlamp/releases/latest) |
 
-- **WSL2:** the kind cluster and its kubeconfig live inside WSL, while the Windows app reads the Windows kubeconfig. Either run the Linux build inside WSL (WSLg shows the window), or in the Windows app use **Add Cluster → Load from KubeConfig** and pick `\\wsl$\<distro>\home\<you>\.kube\config`. The API server is on `127.0.0.1:6443`, which WSL2 forwards to Windows.
+- **WSL2:** Run the Linux build under WSLg, or in Windows Headlamp select **Add Cluster → Load from KubeConfig** and pick `\\wsl$\<distro>\home\<you>\.kube\config` (`127.0.0.1:6443` forwards from WSL2).
 
 ### Alternative: run Headlamp inside the cluster
 
-Use this only if a desktop app isn't an option. It installs a web UI into `kube-system`, bound to `cluster-admin` by the chart's defaults, so remove it afterwards.
+Install into `kube-system` only if a desktop app is unavailable, and uninstall afterwards because its default Helm chart binds `headlamp` to `cluster-admin`:
 
 ```bash
 helm repo add headlamp https://kubernetes-sigs.github.io/headlamp/
 helm install headlamp headlamp/headlamp --namespace kube-system
 kubectl -n kube-system rollout status deploy/headlamp
-kubectl -n kube-system create token headlamp      # paste this token at the login screen
+kubectl -n kube-system create token headlamp
 kubectl -n kube-system port-forward svc/headlamp 8080:80
-# open http://localhost:8080
-# afterwards: helm uninstall headlamp --namespace kube-system
+# Open http://localhost:8080 and paste the ServiceAccount token
+# Cleanup: helm uninstall headlamp --namespace kube-system
 ```
 
-- **Why the token:** the in-cluster app has no kubeconfig. You log in with a ServiceAccount token, and you get that ServiceAccount's permissions. This is the same identity mechanism Stage 1 gave every workload, used by a person.
-- **Only one cluster:** an in-cluster Headlamp sees only the cluster it runs in. The context-switching section below needs the desktop app.
+### Navigate the layout
 
-### Read the screen
+- **Cluster list:** lists contexts from `~/.kube/config` (`kind-apollo11`, plus `kind-apollo11-sandbox`).
+- **Namespace filter:** top bar; set to `apollo-airlines` for Stage 1 (Stage 2+ splits into `apollo-airlines-apps` and `apollo-airlines-ui`).
+- **Details header:** includes **View YAML** (stored object state; pair with `kubectl explain <field>` for schema definitions).
 
-- **Home / cluster list:** every context in your kubeconfig, by name: `kind-apollo11`, and `kind-apollo11-sandbox` if you created it. Click one to open it. The cluster name stays in the top bar; check it the way you check the k9s header.
-- **Left sidebar:** resources grouped by purpose: **Cluster** (overview, namespaces, nodes), **Workloads** (Pods, Deployments, ReplicaSets, Jobs, DaemonSets, …), **Storage**, **Network** (Services, Endpoints, Ingresses, …), **Security** (ServiceAccounts, Roles, …), **Configuration** (ConfigMaps, Secrets, …), and **Map**.
-- **Namespace filter:** in the top bar. Set it to `apollo-airlines` for Stage 1; clear it to see everything.
-- **Details pages:** click any name. Each details page shows metadata (labels, annotations, owner), the spec and status in readable form, related objects, and an **Events** section at the bottom. The action icons in the page header include **View YAML**.
+## Check 1: cluster and nodes
 
-## Check 1: which cluster, which nodes
+*Ignition cluster check — `kubectl`: `kubectl get nodes -L node-role,workload`. `k9s`: `:ctx`, `:nodes`.*
 
-*From Ignition Step 1. kubectl: `kubectl config get-contexts`, `kubectl get nodes -L node-role,workload`. k9s: `:ctx`, `:nodes`.*
+1. Open `kind-apollo11`.
+2. **Cluster → Overview:** node count, Pod count, capacity, and recent warning events.
+3. **Cluster → Nodes:** `apollo11-control-plane`, `apollo11-worker`, and `apollo11-worker2` (`Ready`). *(On single-node `kind-apollo11-dev`, only `apollo11-dev-control-plane` appears, labeled `node-role=control-plane,workload=app`.)*
+4. Open `apollo11-control-plane`: confirm taint `node-role.kubernetes.io/control-plane:NoSchedule`. Open `apollo11-worker`: confirm labels `node-role: worker`, `workload: app`.
 
-1. On the cluster list, open `kind-apollo11`.
-2. **Cluster → Overview:** node count, Pod count, CPU and memory capacity, and recent warning events.
-3. **Cluster → Nodes:** `apollo11-control-plane`, `apollo11-worker`, `apollo11-worker2`, all Ready.
-4. Open `apollo11-worker`: its labels include `node-role: worker` and `workload: app`; further down, the Pods running on it.
-5. Open `apollo11-control-plane`: under taints, `node-role.kubernetes.io/control-plane:NoSchedule`. That taint is why Ignition's Pods only ever landed on workers.
+## Check 2: control-plane static Pods and DaemonSets
 
-## Check 2: the control-plane components
+*Ignition architecture check — `kubectl`: `kubectl -n kube-system get pods -o wide`, `get ds`. `k9s`: `:pods kube-system`, `:ds`.*
 
-*From Ignition Step 2. kubectl: `kubectl -n kube-system get pods -o wide`, `get daemonsets`. k9s: `:pods kube-system`, `:ds`.*
+1. Filter namespace `kube-system` → **Workloads → Pods**: inspect the four static Pods (`-apollo11-control-plane`); `kube-apiserver-…` shows **Node** ownership rather than a ReplicaSet.
+2. **Workloads → DaemonSets:** `kube-proxy` and `kindnet`, one Pod per node.
 
-1. Set the namespace filter to `kube-system`. **Workloads → Pods.**
-2. The four static Pods end in `-apollo11-control-plane`. Open `kube-apiserver-apollo11-control-plane`: its owner is the **Node**, not a controller.
-3. **Workloads → DaemonSets:** `kube-proxy` and `kindnet`, three Pods each, one per node.
+## Check 3: Deployment → ReplicaSet → Pod ownership and Map view
 
-## Check 3: the ownership chain, drawn
+*Stage 1 ownership check — `kubectl`: `kubectl get deploy,rs,pods -l app=booking`. `k9s`: `Enter`, `Shift-J`, `:xray deploy`.*
 
-*From Stage 1 Step 3. kubectl: `kubectl get deploy,rs,pods -l app=booking` + the `ownerReferences` query. k9s: `Enter`, `Shift-J`, `:xray deploy`.*
+1. Filter namespace `apollo-airlines` → **Workloads → Deployments**: 10 Deployments (6 apps at `2/2`, 3 Postgres + Redis at `1/1`).
+2. Walk `Deployment/booking` → `ReplicaSet/booking-<hash>` → `Pod/booking-...` via owner links.
+3. Open **Map** grouped by namespace: Headlamp draws `Deployment -> ReplicaSet -> Pod` alongside the `Service -> Pod` selector edges. A Service drawn isolated from Pods indicates a selector mismatch or unready endpoints.
 
-1. Namespace filter `apollo-airlines`. **Workloads → Deployments:** ten Deployments (six apps, three Postgres, Redis), each `2/2` or `1/1`.
-2. Open `booking`: replicas desired, updated, ready and available, the selector `app=booking`, the strategy (`RollingUpdate`), and the Pod template's container, env sources and readiness probe.
-3. **Workloads → ReplicaSets**, open `booking-<hash>`: its owner links back to the Deployment `booking`; its Pods are listed below.
-4. Open one of those Pods: the owner link points to the ReplicaSet. Click it to walk back up.
-5. Open **Map**. Each Deployment is drawn with its ReplicaSets and Pods, and Services are drawn next to the Pods they select. Click a node in the map to see a summary; click through to its details page. Grouping by namespace keeps the Stage 1 objects together.
+## Check 4: Stage 1 `ClusterIP` Services and endpoints
 
-- **What the map adds:** kubectl gives you the chain one hop per command; k9s's `:xray` draws it as a text tree; the map draws every chain in the namespace at once, including the *Service* side, which neither ownership query shows. A Service drawn with no Pods next to it is the "selector doesn't match" bug, visible without reading anything.
+*Stage 1 Service & EndpointSlice check — `kubectl`: `get svc`, `get endpointslice -l kubernetes.io/service-name=booking`. `k9s`: `:svc` + `d`, `:endpointslices`.*
 
-### Optional: watch self-healing live
+1. **Network → Services**, open `booking`: all **10 Stage 1 Services** are **`type: ClusterIP`**. `booking` shows its cluster IP, port `8082 → targetPort 8082`, **no node port**, and selector `app=booking` (`NodePort 30080–30084` begins in Stage 2 Substage 2).
+2. Confirm its two endpoints on port `8082` (**Network → Endpoints** or **EndpointSlices**) match the `booking` Pod IPs under **Workloads → Pods**.
+3. Open `notification` (`8084`) and `frontend` (`3000`): likewise `type: ClusterIP`, no node port.
 
-Keep **Workloads → Pods** open, filtered to `apollo-airlines`. In a terminal, run the Stage 1 Step 8 delete once more:
+## Check 5: configuration, secrets, and tokenless ServiceAccounts
+
+*Stage 1 config & identity check — `kubectl`: `get sa`, `auth can-i`, `exec ... test ! -e ...`. `k9s`: `d`, `:cm`, `:secrets` + `x`, `:sa` + `y`.*
+
+1. Open a `booking` Pod: environment variables reference `ConfigMap/apollo-airlines-config` and `Secret/apollo-airlines-secrets`, `Service Account` is `booking`, and no `kube-api-access-*` token volume is mounted.
+2. **Configuration → Config Maps** / **Secrets**: clicking the reveal icon on `apollo-airlines-secrets` displays decoded base64 plaintext (proving RBAC, not UI masking, protects Secrets).
+3. **Security → Service Accounts**: 13 Apollo ServiceAccounts plus `default`. Open `booking` → **View YAML** to verify **`automountServiceAccountToken: false`**. **Security → Roles** and **Role Bindings** in `apollo-airlines` are empty in Stage 1 (RBAC arrives in planned Stage 8). Confirm API denial and token absence in a terminal:
 
 ```bash
-kubectl delete -n apollo-airlines --wait=false \
-  $(kubectl get pod -n apollo-airlines -l app=booking -o name | head -1)
+kubectl auth can-i get pods --as=system:serviceaccount:apollo-airlines:booking -n apollo-airlines
+BOOKING_POD=$(kubectl -n apollo-airlines get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
+kubectl -n apollo-airlines exec "$BOOKING_POD" -- sh -c 'test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token && echo "no mounted API token"'
 ```
 
-Headlamp watches the API, so the table updates without a refresh: one booking Pod goes to `Terminating`, a new name appears, and it turns Ready. On the map, the ReplicaSet briefly has three Pods drawn, then two.
+```text
+no
+no mounted API token
+```
 
-## Check 4: how the Service finds Pods
+## Check 6 & 7: Jobs, rollout history, and the 5-rung ladder
 
-*From Stage 1 Step 4. kubectl: `get svc`, `get endpointslice -l kubernetes.io/service-name=booking`, `get pods -o wide`. k9s: `:svc` + `d`, `:endpointslices`.*
+- **Workloads → Jobs:** `init-identity-db`, `init-flight-db`, `init-booking-db` (`1/1` Complete, `backoffLimit: 3`); view Pod logs for `pg_isready` + `psql`.
+- **Workloads → ReplicaSets** (after Stage 1's failed-rollout drill on `search`): the original ReplicaSet holds the highest `deployment.kubernetes.io/revision` annotation at `2/2`, while `search:missing-stage1-demo` sits at `0`.
 
-1. **Network → Services**, open `booking`: type `NodePort`, the cluster IP, port `8082` → target `8082`, node port `30082`, and the selector `app=booking`.
-2. The Service page lists its endpoints: two Pod addresses on port `8082`. (Or **Network → Endpoints**, open `booking`.)
-3. Compare those IPs with **Workloads → Pods** (the IP column), filtered to booking.
-4. Open `notification`: type `ClusterIP`, no node port.
-
-## Check 5: configuration and identity
-
-*From Stage 1 Step 5. kubectl: the env JSONPath query, `serviceAccountName`. k9s: `d` on the Pod, `:cm`, `:secrets` + `x`, `u`.*
-
-1. Open a booking Pod. In the container section, each environment variable shows where it comes from: `FLIGHT_SERVICE_URL` from ConfigMap `apollo-airlines-config`, `JWT_SECRET` from Secret `apollo-airlines-secrets`. The Pod's ServiceAccount is `booking`.
-2. **Configuration → Config Maps**, open `apollo-airlines-config`: every key and value as a table.
-3. **Configuration → Secrets**, open `apollo-airlines-secrets`: values are hidden until you click the reveal (eye) icon, then shown decoded.
-4. **Security → Service Accounts:** thirteen Apollo ServiceAccounts plus `default`.
-
-- **What step 3 proves:** hiding values on screen is a UI courtesy, not protection. Anyone whose user may read Secrets sees the password, here, in k9s, or with `kubectl get secret -o jsonpath`. Stage 8 fixes this at the source.
-- **Still a kubectl job:** "may this ServiceAccount do X?" is `kubectl auth can-i --as=…`. Headlamp shows Roles and RoleBindings, but doesn't answer the question for you.
-
-## Check 6: the seed Jobs
-
-*From Stage 1 Step 6. kubectl: `get jobs`, `logs job/init-booking-db`. k9s: `:jobs`, `Enter`, `l`.*
-
-1. **Workloads → Jobs:** `init-booking-db`, `init-flight-db`, `init-identity-db`, each with completions `1/1`.
-2. Open `init-booking-db`: status `Complete`, backoff limit `3`, and its Pod.
-3. Open that Pod and open its logs: the `pg_isready` waits, then the `psql` output.
-
-## Check 7: the evidence ladder on one Pod
-
-*From Ignition Step 6.*
-
-| Rung | kubectl | k9s | Headlamp |
+| Rung | `kubectl` | `k9s` | Headlamp |
 |---|---|---|---|
-| 1. Snapshot | `get pod -o wide` | `:pods` row | **Pods** table: Ready, Status, Restarts, IP, Node |
-| 2. Events | `kubectl events --for pod/<pod>` | `d` → `Events:` · `:events` | **Events** section at the bottom of the Pod page · warnings on **Cluster → Overview** |
-| 3. Spec and conditions | `describe` · `get -o yaml` | `d` · `y` | The Pod page (conditions, containers, probes, mounts) · **View YAML** |
-| 4. Logs | `logs` · `logs --previous` | `l` · `p` | **Logs** icon on the Pod page: pick the container, follow, timestamps, and an option for the previous container |
-| 5. Live endpoint | `port-forward` + `curl` | `Shift-F` | Desktop app: the port-forward button next to a container port on the Pod or Service page, then `curl` the local port |
+| 1. Snapshot | `get pod -o wide` | `:pods` row | **Pods** table (`Ready`, `Status`, `Restarts`, `IP`, `Node`) |
+| 2. Events | `kubectl events --for pod/<pod>` | `d` → `Events:` · `:events` | Pod **Events** section · **Cluster → Overview** warnings |
+| 3. Spec & conditions | `describe` · `get -o yaml` | `d` · `y` | Pod details page · **View YAML** |
+| 4. Logs | `logs` · `logs --previous` | `l` · `p` | Pod **Logs** panel (container selector, timestamps, previous) |
+| 5. Live endpoint | `kubectl port-forward` + `curl` | `Shift-F` + `curl` | Desktop port-forward button (or `kubectl port-forward` if in-cluster) + `curl` |
 
-- **Same order, any tool.** Status, then events, then spec, then logs, then a real request. The tools only change how many keystrokes each rung costs.
+## Inspect, break, recover, and prove behavior live
 
-## Check 8: rollout history
+Keep **Workloads → Pods** (or **Map**) open on `apollo-airlines`. In a terminal, inspect baseline Pods, delete one `booking` Pod, watch Headlamp update live, and prove `/readyz` recovers over `ClusterIP`:
 
-*From Stage 1 Step 8. kubectl: `get rs -l app=search`, `rollout history deploy/search`. k9s: `:rs` + `/search` + `y`.*
+```bash
+kubectl -n apollo-airlines get pods -l app=booking
+VICTIM=$(kubectl -n apollo-airlines get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
+kubectl -n apollo-airlines delete pod "$VICTIM" --wait=false
+kubectl -n apollo-airlines rollout status deploy/booking --timeout=60s
 
-1. **Workloads → ReplicaSets**, search for `search`: two ReplicaSets, one with 2 Pods and the one for `search:missing-stage1-demo` at 0.
-2. Open each, and in its annotations find `deployment.kubernetes.io/revision`. The original ReplicaSet carries the highest number after the undo: `rollout undo` re-promoted it.
-3. Open the `search` Deployment and scroll to **Events**: the scale-up of the new ReplicaSet, and the scale-back after the undo.
+kubectl -n apollo-airlines port-forward svc/booking 18082:8082 >/dev/null 2>&1 &
+PF_PID=$!
+sleep 2
+curl -fsS http://127.0.0.1:18082/readyz
+echo
+kill "$PF_PID"
+```
 
-## Switch to the sandbox
+```text
+# Headlamp Pods table & Map briefly show the replacement Pod entering Running -> Ready (2/2)
+{"status":"ready"}
+```
 
-With the desktop app and the `apollo11-sandbox` cluster from the [contexts tutorial](./contexts-and-clusters):
+## Switch to the sandbox without mutating `~/.kube/config`
 
-1. Go back to the cluster list (or use the cluster selector in the top bar) and open `kind-apollo11-sandbox`.
-2. **Workloads → Deployments** with no namespace filter: CoreDNS, the local-path provisioner, and whatever you created in `practice`.
-3. Headlamp can show more than one cluster side by side in its cluster list, and opening a cluster in Headlamp does **not** change `current-context` in your kubeconfig. That makes it a safer place to *look* at a second cluster than switching contexts in a terminal. Confirm with `kubectl config current-context`.
+With the desktop app and `apollo11-sandbox`:
 
-When you are done with the flight deck, delete the sandbox as shown in [Contexts: Clean up](./contexts-and-clusters#clean-up).
+1. Use Headlamp's cluster selector to open `kind-apollo11-sandbox`.
+2. View **Workloads → Deployments** across all namespaces to inspect CoreDNS, `local-path-provisioner`, and `practice`.
+3. Run `kubectl config current-context` in your terminal: it stays `kind-apollo11` because desktop Headlamp keeps active-cluster state in memory rather than editing `~/.kube/config`.
 
-## Common misconceptions
-
-| Wrong belief | Correction |
-|---|---|
-| "A UI is less powerful, so it's safer" | It has exactly your user's permissions. On kind, that's admin: the Delete button works |
-| "Hidden Secret values are protected" | They are hidden on screen, not encrypted. One click reveals them |
-| "The map is a separate data source" | It is drawn from the same objects: owner references for Deployment → ReplicaSet → Pod, and label selectors for Service → Pod |
+Remove the sandbox when finished via [Contexts: Clean up](./contexts-and-clusters#clean-up).
 
 ## Check yourself
 
 <details>
-<summary>On the map, a Service is drawn with no Pods next to it, but the Deployment's Pods are all Ready. What's the likely cause, and how do you confirm it in Headlamp?</summary>
+<summary>On Headlamp's Map, a Service is drawn disconnected from Ready Pods. What do you check first?</summary>
 
-The Service's selector doesn't match the Pods' labels (or `targetPort` points to the wrong port). Open the Service: compare its selector with the labels on one of the Pods, and check that its endpoints list is empty.
+Open the Service details page and verify its `Selector` matches the Pod labels and that `Endpoints` / `EndpointSlices` are populated (or check Pod readiness if `0/1`).
 </details>
 
 <details>
-<summary>You switch to `kind-apollo11-sandbox` in Headlamp, then run `bash stages/stage1/scripts/teardown.sh` in a terminal. Which cluster does the script see?</summary>
+<summary>You switch to `kind-apollo11-sandbox` in desktop Headlamp, then run `bash stages/stage1/scripts/teardown.sh` in a terminal. Which cluster does the script target?</summary>
 
-Whatever `current-context` was before, normally `kind-apollo11`: opening a cluster in the Headlamp desktop app doesn't edit your kubeconfig. That is the difference from `kubectl config use-context` (and from k9s's `:ctx`, which can write it). If in doubt, `kubectl config current-context`.
+Whichever `current-context` is set in `~/.kube/config` (`kind-apollo11`), because desktop Headlamp does not mutate `current-context`—unlike `kubectl config use-context` or `k9s` `:ctx`.
 </details>
 
-## Back to the mission
-
-You have now seen Stage 1 three ways. Use whichever tool fits the moment; later stages keep giving kubectl commands, because they are precise and copyable, but every check in them has a k9s and a Headlamp equivalent you can now find yourself.
-
-**Next:** return to [Stage 1: Clean up](../stage-1#clean-up), then on to [Stage 2: Guidance](../stage-2).
+**Next:** return to [Stage 1: Clean up](../stage-1#clean-up), then continue to [Stage 2: Guidance](../stage-2).

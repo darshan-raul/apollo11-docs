@@ -1,42 +1,46 @@
 ---
 title: "Mission Briefing — Before You Board"
 sidebar_label: Before You Board
+description: "Prerequisites, the two-repository layout (apollo11-docs and Apollo11), Docker and mise toolchain boundaries, and verification before starting Launchpad."
 ---
 
 # Before you board
 
-**You will be able to:** decide whether you are ready, and set up the two repositories.
+:::info[What you will learn]
+- Verify whether your terminal and HTTP prerequisites are sufficient to start.
+- Distinguish what `apollo11-docs` contains from what the `Apollo11` lab repository contains (`stages/` and `learner-work/`).
+- Install Docker separately from `mise.toml`, verify all toolchain binaries with `./prep.sh --verify`, and check your host access path before Stage 2.
+:::
 
 ## Assumed knowledge
 
 - Run commands in a terminal; use `cd`, `ls`, `cat`.
 - A browser sends HTTP requests to a server.
-- Nothing else. Containers, YAML, DNS, storage and signals are taught when needed.
+- Nothing else. Containers, YAML, DNS, storage, and signals are taught when needed.
 
 ## Two repositories
 
 | Repo | Contains | Use it to |
 |---|---|---|
 | `apollo11-docs` | This site | Learn the concepts and follow the walkthroughs |
-| `Apollo11` | App source, Dockerfiles, manifests, scripts | The YAML you read and the scripts you run |
+| `Apollo11` | App source, Dockerfiles, `stages/` manifests & scripts, `learner-work/` Author-Before-Bootstrap labs, `prep.sh`, `mise.toml` | Read the real code/YAML, author exercises in `learner-work/`, and run scripts |
 
 ## Setup for the hands-on route
 
 Follow [Prepare your launchpad](../labs/setup#prepare-the-verified-workspace)
 for the canonical clone → pinned checkout → bootstrap → verification sequence.
-The pinned commit contains both `prep.sh` and `mise.toml`. Install Docker with
-Compose v2 first; the script installs the remaining course tools through mise.
 
-- Run every walkthrough from the `Apollo11` repo root.
-- The application revision is pinned; tool versions currently use `latest`.
-- Check the [host access boundary](../labs/local-access) before Stage 2:
-  Docker Desktop needs a different route to the Gateway than native Linux.
+- **Install Docker first:** `mise.toml` explicitly excludes Docker because Docker requires a daemon. Install Docker Engine (Linux) or Docker Desktop (macOS / Windows + WSL2) with Compose v2, and confirm `docker ps` succeeds before running `./prep.sh`.
+- **Toolchain pins in `mise.toml`:** `mise.toml` installs 12 cluster/CLI tools at `latest` (`kubectl`, `kind`, `helm`, `jq`, `kustomize`, `k9s`, `argocd`, `k6`, `trivy`, `task`, `k3d`, `minikube`) and **4 pinned CI/validation tools** (`go = "1.27.3"`, `promtool = "3.15.0"`, `shellcheck = "0.11.0"`, `yq = "4.54.1"`). Optional `awscli` and `terraform` are commented out.
+- **Verify every dependency:** Run `./prep.sh --verify` from the `Apollo11` repo root to check `git`, `curl`, `docker`, `docker compose version`, `docker ps`, and every binary in `mise.toml`.
+- **Working directories:** Run every walkthrough from the `Apollo11` repo root. Stage manifests and scripts live under `stages/`, while hands-on YAML authoring labs (`stage1`, `stage3`–`stage7`) and `EVIDENCE_TEMPLATE.md` live under `learner-work/`.
+- **Host access boundary:** Check the [host access boundary](../labs/local-access) before Stage 2: Docker Desktop needs a different route to the Gateway than native Linux.
 
 ## Learning loop used throughout
 
 ```mermaid
 flowchart LR
-  B[Briefing: what hurts now] --> R[Chapters: the concepts] --> W[Walkthrough: run it, see why] --> N[What's still missing] --> B
+  B["Briefing: what hurts now"] --> R["Chapters: the concepts"] --> W["Walkthrough: run it, see why"] --> N["What is still missing"] --> B
 ```
 
 - Every stage starts from a limit of the previous one, and ends by naming the next one.

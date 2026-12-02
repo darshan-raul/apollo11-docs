@@ -1,227 +1,331 @@
 ---
 title: "State and dependencies"
-description: "Where data survives which event, why start order is not enough, and the difference between a service that is alive and one that is ready."
+description: "Container storage lifetimes, PostgreSQL initdb rules, bounded retries, Compose healthcheck limits, and /healthz vs /readyz failure payloads in Launchpad."
 ---
 
 # State and dependencies
 
 *Launchpad*
 
-**You will be able to:** say which storage location protects a piece of data against which event, explain why a service must cope with dependencies that come and go, and choose between an "is it alive?" check and an "is it ready?" check.
+:::info[What you will learn]
+- Map every Launchpad storage tier (`tmpfs`, OverlayFS `upperdir`, Docker named volumes, host bind mounts, and off-host backups) to the exact events that destroy it.
+- Explain why PostgreSQL `/docker-entrypoint-initdb.d/` runs only on an empty data directory, and why `depends_on: condition: service_healthy` does not protect dependencies after startup.
+- Trace Apollo's `/healthz` (process alive) versus `/readyz` (DB and downstream reachability) Go/Python handlers and predict exact HTTP `503` JSON payloads during a database outage.
+- Run Launchpad's `docker compose stop flight-db` failure drill and named-volume persistence proof.
+:::
 
-Your `api` container is running and its port answers. A user submits an order and it fails. Two separate things can be going on, and they are easy to blur:
+## Where container state lives—and which failure destroys each tier
 
-1. **Dependencies.** The API needs its database (and perhaps a cache or another service). If one of those is down, the API cannot finish the job even though its own process is fine.
-2. **State.** The API writes the order somewhere. If that "somewhere" disappears when a container is replaced, the user loses their order.
-
-Containers make both questions sharper, because containers are meant to be **disposable**: you replace them on every upgrade, every config change, every crash. So you must know exactly what survives a replacement, and every service must expect its neighbours to be replaced too.
-
-## Where does the data live?
-
-Think of the places you could write something down, from a whiteboard to a safe-deposit box. Each survives a different set of events.
+Containers are replaced routinely—on image upgrades, environment edits, or crashes. Treating every path inside a container as equally durable leads to lost database rows whenever `docker compose up -d` swaps a container.
 
 ```mermaid
 flowchart TB
-  e1["Container stops and starts again<br/>loses: process memory, tmpfs"]
-  e2["Container is removed and recreated<br/>also loses: the writable layer"]
-  e3["Volume is deleted, or the disk fails<br/>also loses: the volume's data"]
-  e4["Whole host is lost<br/>only backups on another machine remain"]
-  e1 -->|worse| e2 -->|worse| e3 -->|worse| e4
+  e1["Container stops and starts again<br/>loses: process RAM, tmpfs (/tmp)"]
+  e2["Container is removed and recreated<br/>also loses: OverlayFS upperdir (writable layer)"]
+  e3["Volume deleted (down -v) or disk fails<br/>also loses: Docker named volume data"]
+  e4["Entire host is lost<br/>only off-host tested backups survive"]
+  e1 -->|broader blast radius| e2 -->|broader blast radius| e3 -->|broader blast radius| e4
 ```
 
-Each event further down is more severe and wipes out one more place.
-
-| Location | Survives | Lost when |
-|---|---|---|
-| **Process memory** | Nothing | The process exits or restarts |
-| **`tmpfs`** (a folder backed by RAM) | Nothing past a stop | The container stops |
-| **The container's writable layer** | Stop and start | The container is **removed** (every upgrade) |
-| **A named volume** | Container removal and recreation | The volume is deleted (`docker compose down -v`), or the disk or host is lost |
-| **A backup on another machine** | Host loss, deletion, corruption (if you can restore it) | It was never tested, or it is too old |
-
-Before calling data safe, ask: **which event can happen without these bytes disappearing?** Surviving `docker compose down` proves survival across container removal *on one machine*, and nothing more.
-
-### Volumes, bind mounts and tmpfs
-
-There are three ways to put storage into a container from outside its writable layer. They differ in *who manages the storage* and *how long it lasts*.
+Docker provides three mount mechanisms outside the container's OverlayFS `upperdir`, each managed differently by the host kernel and Docker daemon:
 
 ```mermaid
 flowchart LR
   subgraph Host["Host"]
     direction TB
-    dv[("Docker-managed area<br/>/var/lib/docker/volumes/pgdata")]
-    hd["Your folder<br/>./config"]
-    ram["RAM"]
+    dv[("Docker-managed storage<br/>/var/lib/docker/volumes/")]
+    hd["Repo file on host<br/>./code/flight/init.sql"]
+    ram["Host kernel RAM"]
   end
-  subgraph C["Container"]
+  subgraph C["Container mount namespace"]
     direction TB
     m1["/var/lib/postgresql/data"]
-    m2["/etc/myapp"]
+    m2["/docker-entrypoint-initdb.d/init.sql"]
     m3["/tmp"]
   end
-  dv -->|named volume| m1
-  hd -->|bind mount| m2
-  ram -->|tmpfs| m3
+  dv -->|"named volume"| m1
+  hd -->|"bind mount"| m2
+  ram -->|"tmpfs"| m3
 ```
 
-- A **named volume** is storage Docker creates and manages. It outlives any container that uses it. This is where databases keep their files.
-- A **bind mount** maps a folder you choose on the host into the container. Handy for config files and for editing code live during development; it ties the container to that host's folder layout.
-- A **tmpfs** mount is memory that looks like a folder: fast, private, and gone at stop. Good for scratch files you never want on disk.
+| Storage tier | Backing mechanism | Survives `stop` + `start`? | Survives `rm` / `docker compose down`? | Lost when |
+|---|---|---|---|---|
+| **Process memory** | Host RAM pages | No | No | Process exits or restarts |
+| **`tmpfs` (`/tmp`)** | Kernel RAM-backed `tmpfs` mount | No | No | Container stops |
+| **OverlayFS `upperdir`** | Host disk under `/var/lib/docker/overlay2` | Yes | **No** | Container is removed or recreated |
+| **Named volume** | Docker-managed volume (`/var/lib/docker/volumes/...`) | Yes | **Yes** | `docker compose down -v`, `docker volume rm`, or host disk failure |
+| **Bind mount** | Host path mapped directly into container | Yes | Yes (files stay on host) | Host path is modified, deleted, or host fails |
+| **Off-host backup** | Remote object storage / dump | Yes | Yes | Untested restore procedure or stale snapshot |
+
+## How Launchpad persists PostgreSQL data and initializes schemas once
+
+In `stages/launchpad/docker-compose.yml`, all three PostgreSQL databases mount a **named volume** for table files and a **bind mount** for initial schema SQL:
+
+```yaml
+# stages/launchpad/docker-compose.yml (excerpts)
+services:
+  flight-db:
+    image: postgres:15-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d flight"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Copy .env.example to .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env}
+      POSTGRES_DB: flight
+    volumes:
+      - type: volume
+        source: flight-db-data
+        target: /var/lib/postgresql/data
+      - type: bind
+        source: ./code/flight/init.sql
+        target: /docker-entrypoint-initdb.d/init.sql
+    networks:
+      - apollo-airlines
+
+volumes:
+  identity-db-data:
+  flight-db-data:
+  booking-db-data:
+```
+
+Notice two critical details in Launchpad:
+
+1. **PostgreSQL `/docker-entrypoint-initdb.d/` first-start-only rule:** The official `postgres:15-alpine` entrypoint inspects `/var/lib/postgresql/data`. **Only when that data directory is empty** does it run `initdb` and execute `init.sql` (creating `airports`, `flights`, and seeding 186 rows). On subsequent container recreations where `flight-db-data` already holds `PG_VERSION`, PostgreSQL skips `/docker-entrypoint-initdb.d/` completely. Editing `init.sql` has no effect until you delete the volume (`docker compose down -v`).
+2. **Launchpad `redis` has no named volume:** Look at lines 253–261 of `stages/launchpad/docker-compose.yml`—`redis` runs in memory without a volume in Launchpad. Persistent Redis AOF (`--appendonly yes` on a `1Gi` PVC) arrives in Stage 3.
+
+## Why startup order (`depends_on`) is not runtime resilience
+
+`booking` depends on `booking-db`, `flight`, `identity`, and `notification`. In `stages/launchpad/docker-compose.yml`, Compose declares startup ordering with health checks:
+
+```yaml
+# stages/launchpad/docker-compose.yml (booking excerpt)
+services:
+  booking:
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8082/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      booking-db:
+        condition: service_healthy
+      flight:
+        condition: service_healthy
+      identity:
+        condition: service_healthy
+      notification:
+        condition: service_healthy
+```
+
+Compose waits until `booking-db` passes `pg_isready` and `flight`/`identity`/`notification` pass `/readyz` before starting `booking`. Inside `stages/launchpad/code/booking/main.go`, `initDB()` also enforces a bounded startup timeout (`15s` via `context.WithTimeout` and `db.PingContext`) with explicit `?sslmode=disable` appended by `addSSLMode()`.
+
+### What `depends_on` and Docker Compose `healthcheck` do NOT do
+
+- **`depends_on: condition: service_healthy` is startup-only.** Once `booking` starts, Compose never re-evaluates `depends_on` if `flight-db` or `flight` stops five minutes later.
+- **Docker Compose does NOT stop routing traffic or restart `unhealthy` containers.** If `booking`'s `healthcheck` fails three times, Docker updates `State.Health.Status` to `unhealthy`, yet PID 1 keeps running and host port `8082` keeps accepting connections. Automated traffic removal (`EndpointSlice`) and automated restarts (`kubelet`) require an orchestrator such as Kubernetes (Stages 1 and 4).
 
 ```mermaid
 sequenceDiagram
-  participant You
-  participant C1 as db container v1
-  participant V as volume "pgdata"
-  participant C2 as db container v2
-  C1->>V: writes table files
-  You->>C1: docker compose down (container removed)
-  Note over V: volume kept
-  You->>C2: docker compose up (new container)
-  C2->>V: mounts the same volume, data is there
-  You->>V: docker compose down -v
-  Note over V: volume deleted, data gone
+  participant C as Docker Compose
+  participant DB as flight-db
+  participant F as flight
+  C->>DB: start + poll pg_isready
+  DB-->>C: healthy
+  C->>F: start (depends_on satisfied)
+  Note over DB: Later: flight-db stops
+  Note over C: depends_on is NOT checked again
+  F->>F: healthcheck /readyz fails -> status: unhealthy (still running)
 ```
 
-## Dependencies come and go
+## Liveness (`/healthz`) versus readiness (`/readyz`) in Apollo's handlers
 
-Your API depends on its database. The obvious fix is to "start the database first". Compose supports this with `depends_on`, and with a health check it can even wait until the database is healthy before starting the API.
+Because dependencies can disappear after startup, Apollo services separate **liveness** (is this process alive and responsive?) from **readiness** (can this process serve requests right now?):
 
-That fixes one moment: **startup**. It does nothing afterwards.
+```go
+// stages/launchpad/code/flight/main.go (lines 170-180)
+	r.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
 
-```mermaid
-sequenceDiagram
-  participant Compose
-  participant db
-  participant api
-  Compose->>db: start
-  db-->>Compose: healthy
-  Compose->>api: start (depends_on satisfied)
-  api->>db: query ✓
-  Note over db: 10 minutes later: db restarts for an upgrade
-  api->>db: query ✗ connection refused
-  Note over Compose: depends_on is not checked again
-  api->>db: retry after 1s ✗
-  api->>db: retry after 2s ✓
+	r.GET("/readyz", func(c *gin.Context) {
+		if err := db.Ping(); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "detail": "DB not reachable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
 ```
 
-A dependency can disappear at any time: a restart, an upgrade, a network blip. So a well-behaved service:
+`booking` checks both its own `booking-db` (`db.Ping()`) and downstream `/readyz` on `identity`, `flight`, and `notification` (`stages/launchpad/code/booking/main.go:190-210`), while `search` checks `flight /readyz` (`stages/launchpad/code/search/main.go:103-113`):
 
-- **retries** failed connections with a growing delay (*backoff*) instead of crashing on the first error;
-- **keeps running** while a dependency is away, and says honestly that it cannot serve right now;
-- treats start order as a convenience, not a guarantee.
-
-That "say honestly that it cannot serve right now" needs a vocabulary, which brings us to health checks.
-
-## Alive versus ready
-
-Picture a restaurant. A cook who has arrived is **alive**. A kitchen with the stove lit, ingredients delivered and the cook at the station is **ready** to take orders. A restaurant can have a perfectly healthy cook and still be unable to serve because the supplier has not delivered.
-
-Services usually expose two checks, often as HTTP endpoints, so that tools outside the process can ask:
-
-| Check | Question it answers | Typical endpoint | If it fails, the right action is |
-|---|---|---|---|
-| **Liveness** | Is the process itself working, or is it stuck? | `/healthz` or `/livez` | Restart it. A restart may fix a deadlock or a leak. |
-| **Readiness** | Can it handle the next request right now, including reaching what it needs? | `/readyz` | Stop sending it traffic until it recovers. **A restart will not help.** |
-
-```mermaid
-flowchart TB
-  start["a check runs against the api"] --> live{"Liveness:<br/>is the process responsive?"}
-  live -->|no| restart["Restart the container"]
-  live -->|yes| ready{"Readiness:<br/>are db and cache reachable?"}
-  ready -->|yes| serve["Send it traffic"]
-  ready -->|no| hold["Keep it running,<br/>send no traffic,<br/>check again shortly"]
-  hold --> ready
+```go
+// stages/launchpad/code/booking/main.go (lines 190-210)
+	r.GET("/readyz", func(c *gin.Context) {
+		if err := db.Ping(); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "detail": "DB not reachable"})
+			return
+		}
+		dependencies := []struct {
+			name    string
+			baseURL string
+		}{
+			{name: "identity", baseURL: identityServiceURL},
+			{name: "flight", baseURL: flightServiceURL},
+			{name: "notification", baseURL: notificationSvcURL},
+		}
+		for _, dependency := range dependencies {
+			if err := checkServiceReady(dependency.name, dependency.baseURL); err != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "detail": err.Error()})
+				return
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
 ```
-
-If the database is down, the API is alive but not ready. Restarting the API would not repair the database, and if the liveness check *also* tested the database, every API container would be restarted over and over during a database outage, making things worse. Keep **liveness about the process itself** and **readiness about whether it can do its job**.
-
-### Readiness spreads along dependencies
-
-If each service's readiness includes the services it calls, one failure ripples upward:
 
 ```mermaid
 flowchart RL
-  cache["cache ✗ down"]:::bad
-  db["db ✓"]
-  worker["worker<br/>not ready"]:::warn
-  api["api<br/>not ready"]:::warn
-  web["web<br/>not ready"]:::warn
-  worker -->|needs| cache
-  api -->|needs| db
-  api -->|needs| worker
-  web -->|needs| api
+  fdb["flight-db (stopped)"]:::bad
+  flight["flight<br/>/healthz: 200<br/>/readyz: 503"]:::warn
+  search["search<br/>/readyz: 503"]:::warn
+  booking["booking<br/>/readyz: 503"]:::warn
+  flight -->|db.Ping| fdb
+  search -->|flight /readyz| flight
+  booking -->|flight /readyz| flight
   classDef bad stroke:#c62828,stroke-width:2px;
   classDef warn stroke:#ef6c00,stroke-width:2px,stroke-dasharray:4 3;
 ```
 
-Maybe the API only needs the worker for an optional step it could do later. Then including it in readiness takes the whole API out of service for nothing. A readiness check should be **bounded and relevant**: cover what the request path truly needs, answer within a short time, and leave optional dependencies out.
+**Why never put `db.Ping()` inside `/healthz`:** Restarting `flight` or `booking` cannot repair a stopped `flight-db`. If liveness checked the database, an orchestrator would restart-loop healthy application processes during every database maintenance window.
 
-Readiness is a signal for routing traffic, not a promise. A dependency can still fail a moment after the check passed, which is why retries are still needed.
+*(Probe evolution in Apollo11: Launchpad through Stage 3 expose `/healthz` and `/readyz`; Stage 4 onward adds `/healthz/startup`, `/healthz/live`, and `/healthz/ready` while keeping `/healthz` and `/readyz` compatible.)*
 
-## Try it
+## Inspect, break, and recover: dependency outage and volume persistence
 
-Part 1: what survives a container's removal.
+From `Apollo11/stages/launchpad/` with the Launchpad stack running:
 
-```bash
-docker volume create demo-data
-docker run --rm -v demo-data:/data alpine:3.20 sh -c 'echo "kept" > /data/a.txt; echo "lost" > /b.txt'
-docker run --rm -v demo-data:/data alpine:3.20 sh -c 'cat /data/a.txt; cat /b.txt'
-# kept
-# cat: can't open '/b.txt': No such file or directory
-docker volume rm demo-data
-```
+### Part A: Break readiness without crashing the process
 
-Part 2: a health check is just a command run from outside, again and again.
+1. **Inspect baseline health and volumes:**
 
 ```bash
-docker run -d --name hc \
-  --health-cmd 'test -f /tmp/ready' --health-interval 2s --health-retries 1 \
-  alpine:3.20 sleep 600
-sleep 5; docker inspect -f '{{.State.Health.Status}}' hc    # unhealthy
-docker exec hc touch /tmp/ready
-sleep 3; docker inspect -f '{{.State.Health.Status}}' hc    # healthy
-docker exec hc rm /tmp/ready
-sleep 3; docker inspect -f '{{.State.Health.Status}}' hc    # unhealthy again, still running
-docker rm -f hc
+docker volume ls --filter name=launchpad
+docker compose ps flight flight-db search booking
+curl -i http://localhost:8081/readyz
 ```
 
-- In part 1, two containers came and went; only the file in the volume remained.
-- In part 2, the container was running the whole time. "Running" and "healthy" are separate facts, and plain Docker does not restart a container just because it is unhealthy. Orchestrators like Kubernetes act on these signals, as later stages show.
+2. **Break `flight-db` and observe cascading `503` payloads:**
+
+```bash
+docker compose stop flight-db
+curl -i http://localhost:8081/healthz
+curl -i http://localhost:8081/readyz
+curl -i http://localhost:8083/readyz
+curl -i http://localhost:8082/readyz
+```
+
+Exact responses returned by Launchpad's Go services:
+
+```text
+# GET http://localhost:8081/healthz (flight process is alive)
+HTTP/1.1 200 OK
+{"status":"ok"}
+
+# GET http://localhost:8081/readyz (flight)
+HTTP/1.1 503 Service Unavailable
+{"detail":"DB not reachable","status":"error"}
+
+# GET http://localhost:8083/readyz (search)
+HTTP/1.1 503 Service Unavailable
+{"detail":"Flight service not ready","status":"error"}
+
+# GET http://localhost:8082/readyz (booking)
+HTTP/1.1 503 Service Unavailable
+{"detail":"flight readiness returned HTTP 503","status":"error"}
+```
+
+Inspect logs and Compose health status—notice `flight` transitions to `(unhealthy)` after failing retries, **without** restarting:
+
+```bash
+docker compose ps flight search booking
+docker compose logs --tail=30 flight flight-db
+```
+
+3. **Recover `flight-db` and prove readiness returns to `200`:**
+
+```bash
+docker compose start flight-db
+curl -i --retry 15 --retry-delay 2 --retry-all-errors http://localhost:8081/readyz
+curl -i http://localhost:8083/readyz
+curl -i http://localhost:8082/readyz
+```
+
+```text
+HTTP/1.1 200 OK
+{"status":"ok"}
+```
+
+### Part B: Prove named volumes survive container removal (`identity-db`)
+
+```bash
+docker compose exec identity-db \
+  sh -c 'psql -U "$POSTGRES_USER" -d identity -c "SELECT count(*) FROM users;"'
+docker compose stop identity-db
+docker compose rm -f identity-db
+docker compose up -d --wait identity-db
+docker compose exec identity-db \
+  sh -c 'psql -U "$POSTGRES_USER" -d identity -c "SELECT count(*) FROM users;"'
+```
+
+Both queries return `count = 2`: removing and replacing the `identity-db` container destroys its OverlayFS `upperdir`, while `identity-db-data` reattaches to `/var/lib/postgresql/data`. (Running `docker compose down -v`, by contrast, deletes all three named volumes and triggers fresh `init.sql` seeding on the next `up`.)
+
+## Troubleshooting storage and readiness failures
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| `init.sql` edits ignored on `docker compose up` | `/var/lib/postgresql/data` in named volume already initialized | `docker volume ls --filter name=launchpad` | Run `docker compose down -v` when re-seeding dev data intentionally |
+| `booking /readyz` returns `503` while `booking` is `Up` | `booking-db`, `identity`, `flight`, or `notification` is unready | `curl -s http://localhost:8082/readyz` (read JSON `"detail"`) | Inspect the named downstream dependency's `/readyz` and logs |
+| Database rows vanish after `docker compose down` | DB data path was not mounted to a named volume or `-v` was passed | `docker inspect -f '{{json .Mounts}}' <db-container>` | Mount `/var/lib/postgresql/data` to a named volume; avoid `-v` unless resetting |
+| `flight` stays `unhealthy` indefinitely in Compose | Docker Compose does not restart `unhealthy` containers | `docker compose ps` + `docker inspect -f '{{json .State.Health}}' <c>` | Diagnose root cause in logs; Kubernetes handles automated actions in Stage 4 |
 
 ## Common misconceptions
 
-- **"An open port means the service works."** It proves the first hop only.
-- **"`depends_on` keeps dependencies healthy."** It orders *startup*. It does not watch them afterwards.
-- **"My data is in a volume, so it is backed up."** A volume survives container removal. It does not survive the disk, the host, or `down -v`.
-- **"Readiness guarantees the next call succeeds."** It reduces misrouted traffic; a dependency can still fail a moment later.
+- **"`depends_on: condition: service_healthy` keeps dependencies healthy after boot."** Compose evaluates `depends_on` only before starting the dependent container.
+- **"Putting data in a Docker named volume is a backup."** Named volumes survive container replacement on one host; they do not survive `down -v`, disk corruption, or host loss.
+- **"An `unhealthy` container stops receiving requests in Docker Compose."** Compose updates `State.Health.Status` only; traffic continues hitting published ports until an orchestrator or proxy acts on readiness.
+- **"Database connectivity should be tested in `/healthz`."** Failing liveness on a database outage triggers useless container restarts instead of waiting for dependency recovery.
 
-## Check yourself
+## Check your understanding
 
 <details>
-<summary>The database is down but the API's liveness endpoint answers. Should the API be restarted?</summary>
+<summary>When <code>docker compose stop flight-db</code> runs, why does <code>flight /healthz</code> return <code>200</code> while <code>booking /readyz</code> returns <code>503</code>?</summary>
 
-No. A restart does not repair the database. Readiness should fail so traffic is held back until the database recovers.
+`flight`'s process is still alive and responsive (`/healthz` returns `200 {"status":"ok"}`), so restarting `flight` would not fix anything. Meanwhile `flight /readyz` fails `db.Ping()` (`503`), and `booking /readyz` calls `flight /readyz` via `checkServiceReady` and returns `503` with `"detail":"flight readiness returned HTTP 503"`.
 </details>
 
 <details>
-<summary>A record survives <code>docker compose down</code> and <code>up</code>. Is it safe from losing the host?</summary>
+<summary>You modify <code>stages/launchpad/code/flight/init.sql</code> and run <code>docker compose up -d --force-recreate flight-db</code>. Why didn't your schema change apply?</summary>
 
-No. You only proved survival across container removal on one host. That needs a backup somewhere else, and a tested restore.
+`flight-db-data` already exists and is non-empty, so `postgres:15-alpine`'s `/docker-entrypoint-initdb.d/` hook skips `init.sql`. In production, schema evolution uses database migrations rather than `initdb` re-runs.
 </details>
 
 <details>
-<summary>Where should a database keep its files, and why not in the container's writable layer?</summary>
+<summary>What is the difference between <code>docker compose down</code> and <code>docker compose down -v</code> for Apollo's PostgreSQL containers?</summary>
 
-In a named volume. The writable layer is deleted whenever the container is removed, which happens on every upgrade.
+`docker compose down` stops and removes containers and the bridge network while keeping `identity-db-data`, `flight-db-data`, and `booking-db-data`. Adding `-v` deletes those named volumes as well.
 </details>
 
 <details>
-<summary>The API starts after the database thanks to <code>depends_on</code>. Why should it still retry its connection?</summary>
+<summary>What happens in plain Docker Compose when <code>flight</code> becomes <code>unhealthy</code>?</summary>
 
-Start order covers one moment. The database can restart or blip at any time afterwards, and the API should recover without being restarted itself.
+Docker records the failing status in `State.Health.Status` and `docker compose ps`, but does not stop traffic or restart the container. Automated EndpointSlice removal and kubelet restarts arrive in Kubernetes.
 </details>
 
 ## Where this leads
 
-One more idea completes the single-machine picture: not what a container can *reach* or *keep*, but what it is *allowed to do* if something goes wrong. That is [Least privilege for containers](./least-privilege).
+The final single-host question is not what a container can reach or store, but what privileges its process holds inside the shared Linux kernel if compromised. Next, [Least privilege for containers](./least-privilege) inspects Launchpad's non-root users, `read_only: true`, `tmpfs`, `cap_drop: [ALL]`, and `no-new-privileges`. Later stages move these primitives to Kubernetes: [Volume lifetimes](../storage/volume-lifetimes) (Stage 3 PVCs and StatefulSets), [Services and readiness](../workloads/services-and-readiness) (Stage 1), and [Probes: startup, liveness, and readiness](../reliability/probes) (Stage 4).

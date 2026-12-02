@@ -5,25 +5,79 @@ sidebar_label: "Mission briefing"
 
 # Stage 6 · Mission Operations: observability
 
-**Problem:** "booking is slow". Pick the signal that answers it.
+:::info[Module overview]
+- **Status:** Runnable local lab (`Apollo11/stages/stage6` — Helm/dev 212/212, Kustomize/dev 201/201)
+- **Prerequisites:** [Stage 5 · Payload Integration](./payload-integration) (Helm/Kustomize packaging, Envoy Gateway)
+- **Estimated study time:** 4.5–5.5 hours (7 chapters + Stage 6 walkthrough)
+- **Architectural shift:** Uninstrumented services debugged via manual `kubectl logs` → full-stack telemetry in `apollo-observability`: Prometheus + Alertmanager + Blackbox Exporter, Grafana dashboards, OpenTelemetry Collector + Tempo traces, and Alloy + Loki structured logs
+:::
 
-## Chapters
+## The mission problem
 
-1. [Signals and metrics](../learn/observability/signals-and-metrics)
-2. [How signals leave a service](../learn/observability/instrumenting-services)
-3. [Discovery and collection](../learn/observability/discovery-and-collection)
-4. [Queries, alerts and objectives](../learn/observability/queries-alerts-and-objectives)
-5. [Logs](../learn/observability/logs)
-6. [Traces](../learn/observability/traces)
-7. [Correlating a booking](../learn/observability/correlating-a-booking)
+A passenger reports *"booking is slow."* With six microservices and four datastores running across namespaces, tailing one Pod's stdout with `kubectl logs` cannot tell you whether latency spiked across all bookings, whether `booking` itself is CPU-starved, or whether a single downstream call to `identity` or `flight` stalled.
 
-## Ready for the walkthrough when you can answer
+Stage 6 instruments all five backend services without changing their public API: they emit real Prometheus counters and histograms at `/metrics`, propagate W3C `traceparent` headers across service boundaries, export OTLP spans to an OpenTelemetry Collector, and embed `request_id`, `trace_id`, and `span_id` into structured JSON logs. Grafana unifies metrics, logs, and traces behind `grafana.apollo.local` so you can jump directly from a latency spike to the exact slow span and log line.
 
-- Rate/latency vs one event vs one request's route: metric, log or trace?
-- ServiceMonitor vs Prometheus: which one scrapes?
-- Does an alert fix anything?
-- What breaks a trace in the middle of a call chain?
+## What changes in this module
 
-## Walkthrough
+```mermaid
+flowchart LR
+  subgraph APPS["ns: apollo-airlines-apps (5 instrumented backends)"]
+    SVC["identity · flight · booking<br/>search · notification<br/>/metrics · OTLP · JSON logs"]
+  end
+  subgraph OBS["ns: apollo-observability"]
+    PROM["Prometheus + Operator<br/>5 ServiceMonitors + Alerts"]
+    AM["Alertmanager + Blackbox"]
+    OTEL["OTel Collector (:4317)"] --> TEMPO["Tempo (Traces)"]
+    ALLOY["Grafana Alloy (DaemonSet)"] --> LOKI["Loki (Logs)"]
+    GRAF["Grafana<br/>grafana.apollo.local"]
+    PROM --> AM
+    PROM --> GRAF
+    TEMPO --> GRAF
+    LOKI --> GRAF
+  end
+  PROM -->|"scrapes /metrics"| SVC
+  SVC -->|"OTLP gRPC spans"| OTEL
+  ALLOY -->|"streams pods/log API"| SVC
+```
 
-- [Stage 6 walkthrough](../stage-6)
+### Observability stack in `apollo-observability`
+
+| Signal | Collection & storage | Role in Apollo Airlines |
+|---|---|---|
+| **Metrics** | Prometheus Operator v0.93.0 + Prometheus + Alertmanager + Blackbox Exporter | Scrapes 5 `ServiceMonitor`s, evaluates alert rules, and probes internal + Envoy HTTPS endpoints |
+| **Traces** | OpenTelemetry Collector (`:4317`) + Grafana Tempo | Captures end-to-end distributed traces spanning `booking` → `identity`, `flight`, and `notification` |
+| **Logs** | Grafana Alloy DaemonSet + Grafana Loki | Streams structured JSON logs via `loki.source.kubernetes` (`pods/log` API) carrying `request_id`, `trace_id`, and `span_id` |
+| **Correlation UI** | Grafana (`grafana.apollo.local` via Envoy Gateway) | 5 provisioned dashboards linking PromQL panels directly to Tempo traces and Loki logs (`1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki in `values.yaml`) |
+
+## Chapter roadmap
+
+| # | Chapter | Focus | Est. Time |
+|---|---|---|---|
+| 1 | [Signals and metrics](../learn/observability/signals-and-metrics) | Choosing between metrics, logs, and traces; counters, gauges, and histograms (RED/USE) | 30 min |
+| 2 | [How signals leave a service](../learn/observability/instrumenting-services) | Real `http_requests_total`, duration histograms, OpenTelemetry SDKs, and W3C `traceparent` propagation | 35 min |
+| 3 | [Discovery and collection](../learn/observability/discovery-and-collection) | Prometheus Operator CRDs, `ServiceMonitor` discovery vs Prometheus scraping, OTel Collector, and Alloy | 35 min |
+| 4 | [Queries, alerts and objectives](../learn/observability/queries-alerts-and-objectives) | PromQL `rate()` and `histogram_quantile()`, Alertmanager routing/silences, Blackbox probes, and SLOs | 40 min |
+| 5 | [Logs](../learn/observability/logs) | Structured JSON logging, Grafana Alloy DaemonSet collection, Loki label cardinality, and LogQL | 30 min |
+| 6 | [Traces](../learn/observability/traces) | Spans, parent-child context propagation across `booking` → `identity`/`flight`/`notification`, and Tempo | 35 min |
+| 7 | [Correlating a booking](../learn/observability/correlating-a-booking) | Pivoting from a Prometheus latency spike → Tempo trace → Loki JSON logs via shared `trace_id` | 35 min |
+
+## Hands-on walkthrough & lab track
+
+Follow the [Stage 6 walkthrough](../stage-6) from `Apollo11/stages/stage6`.
+
+In the walkthrough you will:
+- **Author first (optional offline lab):** Write a `ServiceMonitor` and `PrometheusRule` in `Apollo11/learner-work/stage6/` and validate them with `promtool test rules` and `bash learner-work/stage6/check.sh`.
+- **Build & deploy** the instrumented Apollo services plus the `apollo-observability` stack (Prometheus Operator v0.93.0, Prometheus, Alertmanager, Blackbox Exporter, Grafana, OTel Collector, Tempo, Loki, and Alloy) via Helm (212 checks) or Kustomize (201 checks).
+- **Inspect** live Prometheus targets discovered by `ServiceMonitor`s, 5 provisioned Grafana dashboards at `grafana.apollo.local`, and the ordered signal path in `stages/stage6/SIGNALS.md` via `scripts/signals-lab.sh` (`34/35` checks verified live on 2026-10-24, noting that the very first trace after Collector startup can need a warm-up rerun).
+- **Break & recover** using the blind drill in `scripts/fault-drill.sh` (`servicemonitor-namespace-selector`, `notification-bad-redis-url`, `prometheusrule-label`, `otel-collector-endpoint`) or triggering a real alert condition, tracing the incident from alert → PromQL → Tempo span → correlated Loki log entries and verifying recovery.
+
+## Readiness gate: before you move on
+
+You are ready for Stage 7 when you can answer these without checking notes:
+
+1. You need (a) the 95th-percentile booking latency over 5 minutes, (b) the exact SQL error message from one failed request, and (c) which downstream hop consumed 80% of a single request's time. Which signal answers each?
+2. Between a `ServiceMonitor` and `Prometheus`, which object actually sends the HTTP `GET /metrics` scrape request, and what does the other one do?
+3. When a Prometheus alert fires and reaches Alertmanager, does Alertmanager remediate the cluster? What is its actual job?
+4. What happens to a distributed trace if `booking` opens a new outbound HTTP request to `flight` without forwarding the incoming `traceparent` header?
+5. Why does Stage 6 install Prometheus Operator CRDs from a bundle outside the Helm chart rather than embedding them inside the chart?

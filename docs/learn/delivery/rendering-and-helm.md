@@ -1,104 +1,84 @@
 ---
 title: "Rendering and Helm"
-description: "Why one parameterised description beats three copies, how Helm turns templates and layered values into plain YAML, what a release record is, and how to review a change by rendering it first."
+description: "Why parameterized rendering replaces per-environment YAML copies, how Helm 4 validates values and stores release Secrets, what Helm does not control, and how to test and roll back a release."
 ---
 
 # Rendering and Helm
 
 *Stage 5 · Payload Integration*
 
-**You will be able to:**
+:::info[What you will learn]
+- How Helm separates offline **rendering** (`helm template`) from cluster **release management** (`helm upgrade --install`), and what each step touches in the control plane and on nodes.
+- How `values.yaml`, environment files, `--set` overrides, and `values.schema.json` merge and validate before any Go template runs.
+- Why `stages/stage5/helm/apollo11/` isolates immutable `spec.selector.matchLabels` from `app.kubernetes.io/version`, pre-installs CRDs before custom resources, and runs `templates/tests/smoke-test.yaml`.
+- How to inspect Helm release Secrets, trigger a failing `ImagePullBackOff` upgrade, roll back cleanly, and prove recovery with `helm test`.
+:::
 
-- explain the two separate things Helm does (render, then release) and which of them touches the cluster;
-- read an Apollo template line by line and predict the YAML it produces for dev and for prod;
-- say which value wins when `values.yaml`, an environment file and `--set` disagree;
-- review a change by rendering and diffing it before anything is applied, and recover a bad release from its history.
+## Eliminating 53-file drift: rendering vs. releasing
 
-By the end of Stage 4, Apollo is about sixty Kubernetes objects spread over dozens of YAML files. Now it needs three environments:
+By the end of Stage 4, Apollo Airlines consists of roughly sixty Kubernetes objects across dozens of YAML files. Deploying across three environments introduces deliberate differences:
 
-| | dev | staging | prod |
+| Setting | `dev` (`values-dev.yaml`) | `staging` (`values-staging.yaml`) | `prod` (`values-prod.yaml`) |
 |---|---|---|---|
-| Replicas per service | 1 | 2 | 3 |
-| Image | `apollo11/*:latest`, built on your machine | `apollo11/*:latest` | `ghcr.io/darshan-raul/apollo11/stage5/*:v1.0.0` |
-| PodDisruptionBudgets | off | off | on, `minAvailable: 2` |
+| Replicas per service | `1` | `2` | `3` |
+| Image reference | `apollo11/*:latest` (`IfNotPresent`) | `apollo11/*:latest` (`IfNotPresent`) | `ghcr.io/darshan-raul/apollo11/stage5/*:v1.0.0` (`Always`) |
+| `PodDisruptionBudget` | Disabled (`pdb.enabled: false`) | Disabled (`pdb.enabled: false`) | Enabled (`minAvailable: 2` on `booking`, `frontend`) |
 
-The obvious answer is three copies of every file. It fails within a week. Someone fixes a readiness probe in the prod copy and forgets dev; someone raises booking's memory in dev and it never reaches prod. The copies **drift**, and nobody can say which differences are deliberate.
+Maintaining three separate copies of every manifest breaks immediately: a readiness-probe fix in `prod` never reaches `dev`, or a resource-tier bump in `dev` silently diverges from `staging`. You need a single parameterized definition of Apollo's architecture paired with small environment override files that state only what differs.
 
-What we want is one description of the *shape* of Apollo and a short, readable list of what differs per environment. Producing the final YAML from those two inputs is called **rendering**.
+**Rendering** is the process of combining templates and values into plain Kubernetes YAML. Helm performs two distinct operations that operators often conflate:
 
-## Templates plus values
-
-Think of a mail-merge letter: one template with blanks (`Dear {{name}}`) and a list of values that fills the blanks differently for each recipient.
-
-A Helm **chart** works that way:
-
-- **Templates** are Kubernetes YAML with blanks in them.
-- **Values** are the data that fills the blanks: defaults in `values.yaml`, plus one small file per environment.
-- **Rendering** combines the two into ordinary Kubernetes YAML.
-
-The cluster never knows Helm was involved. The API server receives normal Deployments and Services, exactly as if you had written them by hand.
-
-Helm also does a second, separate job, and learners often blur the two together:
-
-| Operation | Command | What happens | Touches the cluster? |
+| Operation | Command | Control-plane / cluster action | Cluster state created? |
 |---|---|---|---|
-| **Render** | `helm template` | Templates + values → YAML, printed on your machine | **No** |
-| **Release** | `helm install`, `helm upgrade` | Render, send the YAML to the API server, and save a **release record** | Yes |
+| **Render** | `helm template` | Runs locally: validates `values.schema.json` and executes Go templates (`text/template` + Sprig) to `stdout`. | **No** (zero API calls) |
+| **Release** | `helm upgrade --install` | Renders locally, computes a 3-way strategic merge patch, submits objects to `kube-apiserver`, and writes a compressed release `Secret`. | **Yes** (`sh.helm.release.v1.<release>.v<rev>`) |
 
-A **release** is one installed copy of a chart, with a name (`apollo11`) and a namespace. Every install, upgrade or rollback creates a new numbered **revision** of it.
+`kube-apiserver` never sees a Helm chart or Go template syntax. It receives standard `Deployment`, `StatefulSet`, `Service`, `HTTPRoute`, and `PodDisruptionBudget` manifests, validates them through normal API admission, persists them in `etcd`, and leaves reconciliation to Kubernetes controllers (`kube-controller-manager`, `kube-scheduler`, and node `kubelet`s).
 
 ```mermaid
 flowchart LR
-  T[templates/*.yaml] --> R{{render}}
-  V[values.yaml] --> R
-  E[values-prod.yaml] --> R
-  S[--set flags] --> R
-  R --> Y[Plain YAML]
-  Y -->|helm template| Screen[Your terminal]
-  Y -->|helm upgrade --install| API[API server]
-  API --> Rec["Release record (Secret)<br/>revision N"]
+  T["templates/<br/>(21 files)"] --> Schema["1. Merge values<br/>validate values.schema.json"]
+  V["values.yaml + values-&lt;env&gt;.yaml + --set"] --> Schema
+  Schema --> Render["2. Go template render<br/>to plain YAML"]
+  Render -->|helm template| Out["Local stdout / diff"]
+  Render -->|helm upgrade --install| API["3. kube-apiserver<br/>3-way merge + admission"]
+  API --> Sec["Release Secret<br/>sh.helm.release.v1.apollo11.vN"]
+  API --> Ctrl["Controllers + kubelet<br/>(Reconciliation / CRI pull)"]
 ```
 
-The mail-merge analogy stops being useful at the release step. A letter is sent and forgotten; Helm keeps a record of what it sent so it can compare, upgrade and roll back.
+## How Helm 4 builds, validates, and records a release
 
-## How Helm renders a release
+### 1. Value layering and the `apply.sh` `--tag` rule
 
-### Step 1: values are layered, later wins
+Before reading any template, Helm builds a single `.Values` map by merging sources left to right—later sources overwrite earlier keys:
 
-Helm builds one combined set of values before it looks at any template. Sources are merged in this order, and a later source wins key by key:
+1. Chart defaults in [`values.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/values.yaml)
+2. Each `-f <file>` in command-line order (e.g., [`values-prod.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/values-prod.yaml))
+3. Each `--set` / `--set-string` flag
 
-1. the chart's `values.yaml` (every default);
-2. each `-f` file, in the order you list them;
-3. each `--set` flag.
+Two merge rules catch people out:
 
-Apollo's `apply.sh` runs this command for `--env prod`:
+- **Maps deep-merge; lists replace.** Setting `apps.booking.replicas: 3` in `values-prod.yaml` preserves `apps.booking.port`, `apps.booking.tier`, and `apps.booking.priorityClassName` from `values.yaml`. Setting a YAML list replaces the entire list from earlier layers.
+- **Check how wrapper scripts pass `--set`.** In [`stages/stage5/scripts/apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/scripts/apply.sh#L214-L231), `--set image.tag="$TAG"` is appended **only** when `--tag` was explicitly passed (`TAG_EXPLICIT == "true"`) or `ENV != "prod"`:
 
 ```bash
-helm upgrade --install apollo11 stages/stage5/helm/apollo11 \
-  --namespace apollo-airlines-apps --create-namespace \
-  --set image.tag="$TAG" \
-  --set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false \
-  -f stages/stage5/helm/apollo11/values-prod.yaml \
-  --wait --wait-for-jobs --timeout 10m
+# stages/stage5/scripts/apply.sh (lines 214-230, trimmed)
+HELM_CMD=(helm upgrade --install "$RELEASE_NAME" "$CHART_DIR"
+    --namespace apollo-airlines-apps
+    --create-namespace
+    --set gateway.envoy.bundleInstall=false
+    --set metallb.bundleInstall=false
+    --wait --wait-for-jobs --timeout 10m)
+if [[ "$TAG_EXPLICIT" == "true" || "$ENV" != "prod" ]]; then
+    HELM_CMD+=(--set image.tag="$TAG")
+fi
 ```
 
-So for prod the image tag is decided like this:
+Running `apply.sh --mode helm --env prod` *without* `--tag` leaves `values-prod.yaml`'s `tag: v1.0.0` in charge. Passing `--tag sha-6bc371b` appends `--set image.tag=sha-6bc371b`, overriding `values-prod.yaml`.
 
-| Source | `image.tag` | `image.repository` | `apps.booking.replicas` |
-|---|---|---|---|
-| `values.yaml` | `latest` | `apollo11` | `2` |
-| `values-prod.yaml` | `v1.0.0` | `ghcr.io/darshan-raul/apollo11/stage5` | `3` |
-| `--set image.tag=$TAG` | whatever you pass | — | — |
-| **Result** | **`$TAG`** | `ghcr.io/darshan-raul/apollo11/stage5` | `3` |
+### 2. Schema validation before template execution
 
-Two details matter in practice:
-
-- **Maps merge, lists replace.** Setting `apps.booking.replicas` in `values-prod.yaml` leaves `apps.booking.port` and `apps.booking.tier` from `values.yaml` intact. A *list*, however, is replaced as a whole: an environment file that sets `serviceAccounts.apps: [identity]` would drop the other four.
-- **Environment files list only differences.** [`values-prod.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage5/helm/apollo11/values-prod.yaml) is about 40 lines, while `values.yaml` is several hundred. You can read the whole difference between dev and prod in a minute. That readability is the point of the layering.
-
-### Step 2: the schema rejects bad values early
-
-Before any template runs, Helm checks the combined values against [`values.schema.json`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage5/helm/apollo11/values.schema.json). Apollo's schema requires, for example, an integer `replicas` of at least 1 and a `pullPolicy` that is one of `Always`, `IfNotPresent` or `Never`:
+Immediately after merging values, Helm validates the merged object against [`values.schema.json`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/values.schema.json) (JSON Schema draft-07). Invalid types, missing required keys, or out-of-bounds numbers fail immediately before a single template renders:
 
 ```bash
 helm template apollo11 stages/stage5/helm/apollo11 --set apps.booking.replicas=0
@@ -107,239 +87,335 @@ helm template apollo11 stages/stage5/helm/apollo11 --set apps.booking.replicas=0
 ```text
 Error: values don't meet the specifications of the schema(s) in the following chart(s):
 apollo11:
-- apps.booking.replicas: Must be greater than or equal to 1
+- at '/apps/booking/replicas': minimum: got 0, want 1
 ```
 
-Without the schema, `replicas: 0` would render perfectly valid YAML and silently scale booking to nothing.
+Without schema enforcement, `replicas: 0` would render syntactically valid YAML and silently scale `booking` to zero Pods.
 
-### Step 3: templates fill the blanks
+### 3. Template rendering, Helm 4 client contract, and release storage
 
-Templates use Go template syntax between `{{ }}`. Everything outside the braces is copied through as-is. Here is the top of [`templates/apps/booking.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage5/helm/apollo11/templates/apps/booking.yaml), annotated:
+Once `.Values` passes schema validation, Helm executes the Go templates under `templates/` and compares the resulting YAML against two cluster states during `helm upgrade`:
+
+- **Three-way strategic merge:** Helm compares (1) the manifest stored in the *previous* release revision, (2) the live objects currently in `kube-apiserver`, and (3) the *newly rendered* manifest. Objects present in the previous revision but absent from the new render are deleted (`pruned`).
+- **Release history Secret:** Helm compresses the chart, supplied values, and rendered manifest into a Kubernetes `Secret` named `sh.helm.release.v1.apollo11.v<N>` (`type: helm.sh/release.v1`, label `owner=helm`) inside `apollo-airlines-apps`.
+- **Helm `v4.3.1` contract in Apollo11:** [`test/ci.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/test/ci.sh#L11-L14) pins **Helm v4** (`v4.3.1` in `.github/workflows/main.yml`) and explicitly rejects Helm 3 because `test/generated.py --check` compares committed Kustomize base manifests byte-for-byte against `helm template` output (Helm 3 emits different whitespace). In Helm 4, the flag to roll back automatically when an upgrade fails is `--rollback-on-failure` (which implies `--wait=watcher` and replaces Helm 3's removed `--atomic` flag).
+
+### 4. `Chart.yaml`: `version` vs. `appVersion`
+
+[`Chart.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/Chart.yaml) carries two independent versions:
+
+| Field | Value in Apollo | Identifies | Actually controls container image? |
+|---|---|---|---|
+| `version` | `1.0.0` | Chart packaging version (templates, schema, defaults) | No |
+| `appVersion` | `"1.0.0"` | Informational application version copied into `app.kubernetes.io/version` | No — `image.repository` and `image.tag` control container images |
+
+## What Helm does NOT do
+
+| Mechanism | What Helm does | What Helm does **NOT** do |
+|---|---|---|
+| **Continuous drift control** | Applies manifests once when you invoke `helm install` / `upgrade` / `rollback`. | Does **not** run a controller in the cluster or watch for `kubectl edit` / `kubectl scale` drift afterwards. |
+| **CRD ordering inside one release** | Sends rendered objects to `kube-apiserver` in kind priority order (`Namespace`, `CRD`, ..., `Deployment`), without waiting for CRD establishment before validating custom resources in the same transaction. | Does **not** reliably register a new CRD (`GatewayClass`, `IPAddressPool`) and apply its custom resources in one single command (`no matches for kind "Gateway"`). That is why `apply.sh` installs `bundles/` first and passes `--set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false`. |
+| **Readiness proof without `--wait`** | Marks a release `STATUS: deployed` as soon as `kube-apiserver` stores the objects in `etcd`. | Does **not** wait for `containerd` image pulls, Pod `readinessProbe` success, or end-to-end HTTP requests unless you pass `--wait` and run `helm test`. |
+| **Data & side-effect reversal** | `helm rollback` applies an earlier revision's YAML as a new revision (`N+1`). | Does **not** roll back rows written to PostgreSQL, schema migrations, or notifications already sent. |
+| **Namespace-independent history** | Stores `sh.helm.release.v1.*` Secrets in the release namespace (`apollo-airlines-apps`). | Does **not** preserve release history if you delete that namespace (`kubectl delete ns apollo-airlines-apps`). |
+
+## Inside Apollo's chart, helpers, schema, and smoke test
+
+`stages/stage5/helm/apollo11/templates/` holds **21 template files**:
+
+```text
+stages/stage5/helm/apollo11/
+├── Chart.yaml               # apiVersion: v2, version: 1.0.0, appVersion: "1.0.0"
+├── values.yaml              # Complete defaults (apps, frontend, tiers, probes, gateway, metallb)
+├── values-dev.yaml          # 1 replica, tag: latest, pdb.enabled: false
+├── values-staging.yaml      # 2 replicas, tag: latest, pdb.enabled: false
+├── values-prod.yaml         # 3 replicas, GHCR stage5, tag: v1.0.0, pullPolicy: Always, pdb.enabled: true
+├── values.schema.json       # Draft-07 validation (required keys, pullPolicy enum, replicas >= 1)
+├── bundles/                 # Vendored Envoy Gateway v1.5.0 & MetalLB v0.14.5 manifests
+└── templates/               # 21 template files total:
+    ├── _helpers.tpl         # 5 named helpers (labels, selectorLabels, appSelector, podLabels, serviceAccountName)
+    ├── apps/                # booking.yaml, flight.yaml, identity.yaml, notification.yaml, search.yaml (5)
+    ├── config/              # configmap.yaml, priorityclass.yaml, secrets.yaml, serviceaccount.yaml (4)
+    ├── gateway/             # envoy-install.yaml, gateway.yaml, httproutes.yaml, metallb-install.yaml, metallb.yaml (5)
+    ├── infra/               # postgres.yaml, redis.yaml (2)
+    ├── jobs/                # seed.yaml (1)
+    ├── pdb/                 # pdb.yaml (1, gated on .Values.pdb.enabled)
+    ├── tests/               # smoke-test.yaml (1, helm.sh/hook: test)
+    └── ui/                  # frontend.yaml (1)
+```
+
+### Real template & helper contract (`booking.yaml` and `_helpers.tpl`)
+
+[`templates/_helpers.tpl`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/templates/_helpers.tpl) defines five named templates: `apollo11.labels`, `apollo11.selectorLabels`, `apollo11.appSelector`, `apollo11.podLabels`, and `apollo11.serviceAccountName`. Notice how [`templates/apps/booking.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/templates/apps/booking.yaml) separates metadata labels from immutable selectors:
 
 ```yaml
-{{- $name := "booking" -}}                          # a local variable
-{{- $appCfg := index .Values.apps $name -}}         # = .Values.apps.booking
-{{- $tier := index .Values.tiers $appCfg.tier -}}   # booking's tier is "flagship" → 200m / 256Mi
+# stages/stage5/helm/apollo11/templates/apps/booking.yaml (lines 1-3, 20-56, trimmed)
+{{- $name := "booking" -}}
+{{- $appCfg := index .Values.apps $name -}}
+{{- $tier := index .Values.tiers $appCfg.tier -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
   namespace: {{ .Values.namespaces.apps }}
   labels:
-    {{- include "apollo11.labels" . | nindent 4 }}  # shared label block from _helpers.tpl
+    {{- include "apollo11.labels" . | nindent 4 }}   # includes app.kubernetes.io/version
 spec:
   replicas: {{ $appCfg.replicas }}
+  selector:
+    matchLabels:
+      app: {{ $name }}                               # stable across chart/appVersion bumps
   template:
+    metadata:
+      labels:
+        {{- include "apollo11.podLabels" (dict "root" . "name" $name) | nindent 8 }}
     spec:
-      {{- if $appCfg.priorityClassName }}          # only rendered if the value is set
+      {{- if $appCfg.priorityClassName }}
       priorityClassName: {{ $appCfg.priorityClassName }}
       {{- end }}
+      serviceAccountName: {{ $name }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriod.apps }}
       containers:
         - name: {{ $name }}
           image: "{{ .Values.image.repository }}/{{ $name }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          resources:
-            requests: {cpu: {{ $tier.cpu }}, memory: {{ $tier.memory }}}
 ```
 
-The pieces you will meet in every chart:
+Why is `app.kubernetes.io/version` in `apollo11.labels` and `apollo11.podLabels` but **excluded** from `spec.selector.matchLabels`? Verify the Kubernetes API contract directly with `kubectl explain`:
 
-| Syntax | Example | What it does |
-|---|---|---|
-| Built-in objects | `.Values`, `.Release.Name`, `.Chart.AppVersion` | The merged values; the release name (`apollo11`); fields from `Chart.yaml` |
-| Variable | `{{- $name := "booking" -}}` | Names a value for reuse in this file |
-| Lookup | `index .Values.apps $name` | Reads a map entry whose key is in a variable |
-| Condition | `{{- if .Values.pdb.enabled }} … {{- end }}` | Includes a block, or a whole object, only in some environments |
-| Scope | `{{- with .Values.probes.startup }} … {{- end }}` | Inside the block, `.` means the startup probe values; skipped if they are empty |
-| Named snippet | `include "apollo11.labels" .` | Inserts a block defined once in `_helpers.tpl` |
-| Pipe | `… \| nindent 4`, `… \| quote` | Passes the result through a function: indent it, or wrap it in quotes |
-| Whitespace trim | `{{-` and `-}}` | Removes the newline before or after the tag so no stray blank lines appear |
+```bash
+kubectl explain deployment.spec.selector
+```
 
-**Why `nindent` matters so much.** YAML structure *is* indentation. `include` returns the label block as text starting at column 0; `nindent 4` adds a newline and indents every line by four spaces so it sits under `labels:`. Get the number wrong and the YAML either fails to parse or, worse, parses with the labels attached to the wrong parent.
+```text
+GROUP:      apps
+KIND:       Deployment
+VERSION:    v1
 
-**Why selector labels are kept separate.** [`_helpers.tpl`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage5/helm/apollo11/templates/_helpers.tpl) defines `apollo11.labels`, which includes `app.kubernetes.io/version`, and a separate, smaller selector set. A Deployment's `spec.selector` cannot be changed after creation. If the chart version were in the selector, the next upgrade would try to change it and the API server would reject the whole upgrade. So the templates use the full label set on metadata and only the stable `app: booking` in `matchLabels`.
+FIELD: selector <LabelSelector>
 
-The same template, rendered for two environments:
+DESCRIPTION:
+    Label selector for pods. Existing ReplicaSets whose pods are selected by
+    this will be the ones affected by this deployment. It must match the pod
+    template's labels.
+```
+
+Because `Deployment.spec.selector` is **immutable after creation**, embedding `appVersion` or chart `version` inside `matchLabels` would cause `kube-apiserver` to reject any future upgrade that bumps `Chart.yaml`. Keeping `matchLabels` pinned to `app: booking` while attaching `apollo11.labels` and `apollo11.podLabels` to metadata lets every upgrade pass admission cleanly.
+
+Notice also why `nindent 4` / `nindent 8` is required after `include`: `include` emits a multi-line string starting at column 0. `nindent 4` inserts a leading newline and prepends four spaces to every line so the keys sit cleanly under `labels:`. Using `indent 4` instead puts the first label on the same line as `labels:`, producing invalid YAML.
+
+### Production values (`values-prod.yaml`) and GHCR tag status
+
+```yaml
+# stages/stage5/helm/apollo11/values-prod.yaml (lines 6-34, trimmed)
+image:
+  repository: ghcr.io/darshan-raul/apollo11/stage5
+  tag: v1.0.0
+  pullPolicy: Always
+
+apps:
+  identity: { replicas: 3 }
+  flight:   { replicas: 3 }
+  booking:  { replicas: 3 }
+  search:   { replicas: 3 }
+  notification: { replicas: 3 }
+frontend: { replicas: 3 }
+
+pdb:
+  enabled: true
+  booking:  { minAvailable: 2 }
+  frontend: { minAvailable: 2 }
+```
+
+:::note[GHCR release tag status]
+Hosted CI run `40009537140` (2026-10-24) published all 18 Stage 5–7 packages under `ghcr.io/darshan-raul/apollo11/stage{5,6,7}/<service>` with `sha-<commit>` and `latest` tags. The `v1.0.0` Git tag itself has **not** been pushed yet, so deploying `values-prod.yaml` against GHCR requires either pushing a `v1.0.0` release tag or passing `--tag sha-<commit>` / `--tag latest`.
+:::
+
+### Schema constraints (`values.schema.json`) and in-cluster verification (`smoke-test.yaml`)
+
+[`values.schema.json`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/values.schema.json) enforces required root keys, `image.pullPolicy` enum (`Always`, `IfNotPresent`, `Never`), and per-service constraints in `definitions.app` (`tier` in `["default", "flagship", "low", "edge"]`, `port` `1..65535`, `replicas >= 1`).
+
+After installing or upgrading, [`templates/tests/smoke-test.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/helm/apollo11/templates/tests/smoke-test.yaml) defines a `helm.sh/hook: test` Pod (`apollo11-smoke-test`, non-root `runAsUser: 65534`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`) that runs three live checks inside the cluster:
+
+1. `http://identity.<apps>.svc.cluster.local:8080/healthz/ready`
+2. `http://flight.<apps>.svc.cluster.local:8081/api/flights` (asserts `flightNumber`)
+3. `http://frontend.<ui>.svc.cluster.local:3000/` (asserts `<html`)
+
+Because of `helm.sh/hook: test`, `helm test` runs this Pod on demand and deletes it on success (`before-hook-creation,hook-succeeded`), leaving failed Pods behind for `kubectl logs`. Argo CD ignores `helm.sh/hook: test` resources completely.
+
+## Hands-on lab: render offline, break a release, roll back, and prove with helm test
+
+### Part 1 — Offline render, schema rejection, and Author-Before-Bootstrap
+
+Run these from the `Apollo11` repo root without a cluster:
 
 ```bash
 C=stages/stage5/helm/apollo11
-helm template apollo11 $C -f $C/values-prod.yaml --show-only templates/apps/booking.yaml \
-  | grep -E 'replicas:|image:|imagePullPolicy|priorityClassName'
+helm lint "$C" -f "$C/values-prod.yaml"
+diff <(helm template apollo11 "$C" -f "$C/values-dev.yaml") \
+     <(helm template apollo11 "$C" -f "$C/values-prod.yaml") | head -n 30
 ```
 
-```text
-  replicas: 3
-      priorityClassName: apollo-airlines-app-critical
-          image: "ghcr.io/darshan-raul/apollo11/stage5/booking:v1.0.0"
-          imagePullPolicy: Always
-```
-
-With `-f $C/values-dev.yaml` you get `replicas: 1`, `apollo11/booking:latest` and `IfNotPresent` from the same template.
-
-### Step 4: a release is applied and recorded
-
-`helm upgrade --install` renders exactly as above, then:
-
-1. **Compares** three things: the manifest it applied last time (from the previous revision), the objects currently live in the cluster, and the new render. This *three-way merge* means a change someone made with `kubectl` is not blindly overwritten unless the chart also changes that field.
-2. **Sends** the changes to the API server. Objects that were in the old render but not the new one are **deleted**.
-3. **Waits**, if you asked it to. With `--wait`, Helm blocks until Deployments and StatefulSets are ready; `--wait-for-jobs` also waits for Jobs to complete. Without these, Helm reports success as soon as the API server *accepts* the objects.
-4. **Records** the result as a new revision.
-
-The record is a Secret in the release namespace named `sh.helm.release.v1.<release>.v<revision>`. It holds the chart, the values you supplied and the rendered manifest for that revision, compressed. Those Secrets are what `helm history`, `helm get` and `helm rollback` read:
+Test server-side validation against your cluster (without saving a release) before installing:
 
 ```bash
-helm history apollo11 -n apollo-airlines-apps
+helm upgrade --install apollo11 "$C" -n apollo-airlines-apps \
+  -f "$C/values-dev.yaml" \
+  --set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false \
+  --dry-run=server
+```
+
+Before running `apply.sh` on the full Stage 5 chart, practice adding `releaseChannel`, `apollo11.releaseAnnotations`, and `values.schema.json` enum constraints in the offline [`learner-work/stage5/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage5/README.md) lab (`bash learner-work/stage5/check.sh`).
+
+### Part 2 — Inspect → Break → Recover → Prove (`release-lab.sh`)
+
+Assuming `bash stages/stage5/scripts/apply.sh --mode helm --env dev` is running, you can execute the steps below manually or run `bash stages/stage5/scripts/release-lab.sh`.
+
+#### 1. Inspect the active release and its Secret
+
+```bash
+helm list -n apollo-airlines-apps
+helm history apollo11 -n apollo-airlines-apps --max 5
+kubectl get secret -n apollo-airlines-apps -l owner=helm
+```
+
+Realistic excerpt (timestamps, chart ages, and revision numbers vary per run):
+
+```text
+NAME     NAMESPACE            REVISION UPDATED                                 STATUS   CHART          APP VERSION
+apollo11 apollo-airlines-apps 1        2026-10-24 14:12:08.123456 +0000 UTC    deployed apollo11-1.0.0 1.0.0
+
+REVISION UPDATED                  STATUS   CHART          APP VERSION DESCRIPTION
+1        Sat Oct 24 14:12:08 2026 deployed apollo11-1.0.0 1.0.0       Install complete
+
+NAME                           TYPE                 DATA   AGE
+sh.helm.release.v1.apollo11.v1 helm.sh/release.v1   1      4m
+```
+
+#### 2. Break: deploy a nonexistent image tag with `--wait`
+
+```bash
+helm upgrade apollo11 stages/stage5/helm/apollo11 -n apollo-airlines-apps \
+  --reuse-values --set image.tag=missing-release-lab --wait --timeout 90s
+```
+
+`helm upgrade` exits non-zero after waiting 90s for the new Pods to become Ready. Inspect the release state, Pod waiting reason, and live traffic continuity:
+
+```bash
+helm status apollo11 -n apollo-airlines-apps | grep -E 'REVISION|STATUS'
+kubectl get pods -n apollo-airlines-apps -l app=search
+kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- -T 5 http://search:8083/healthz/ready
 ```
 
 ```text
-# trimmed: the UPDATED column is omitted
-REVISION  STATUS      CHART           APP VERSION  DESCRIPTION
-1         superseded  apollo11-1.0.0  1.0.0        Install complete
-2         superseded  apollo11-1.0.0  1.0.0        Upgrade complete
-3         deployed    apollo11-1.0.0  1.0.0        Rollback to 1
+REVISION: 2
+STATUS: failed
+NAME                      READY   STATUS             RESTARTS   AGE
+search-5d9b8f7c4-7xk2p    1/1     Running            0          6m
+search-7f4c9d6b8-n4m9q    0/1     ImagePullBackOff   0          88s
+{"status":"ready"}
 ```
 
-A rollback does not rewind the counter: it creates a *new* revision whose content is a copy of the old one.
+Because `Deployment` defaults (`maxUnavailable: 25%`) refuse to terminate the existing Ready `search` Pod while the replacement fails in `ImagePullBackOff`, in-cluster calls to `search:8083/healthz/ready` keep returning `200`.
 
-### Chart version versus app version
+#### 3. Recover: roll back to revision 1
 
-[`Chart.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage5/helm/apollo11/Chart.yaml) carries two numbers that mean different things:
+```bash
+helm rollback apollo11 1 -n apollo-airlines-apps --wait --timeout 5m
+helm history apollo11 -n apollo-airlines-apps --max 5
+```
 
-| Field | Apollo | Versions what | Bump it when |
+```text
+Rollback was a success! Happy Helming!
+REVISION UPDATED                  STATUS     CHART          APP VERSION DESCRIPTION
+1        Sat Oct 24 14:12:08 2026 superseded apollo11-1.0.0 1.0.0       Install complete
+2        Sat Oct 24 14:18:22 2026 failed     apollo11-1.0.0 1.0.0       Upgrade "apollo11" failed: context deadline exceeded
+3        Sat Oct 24 14:20:05 2026 deployed   apollo11-1.0.0 1.0.0       Rollback to 1
+```
+
+#### 4. Prove behavior with `helm test`
+
+```bash
+helm test apollo11 -n apollo-airlines-apps --logs --timeout 3m
+```
+
+```text
+NAME: apollo11
+LAST DEPLOYED: Sat Oct 24 14:20:05 2026
+NAMESPACE: apollo-airlines-apps
+STATUS: deployed
+REVISION: 3
+TEST SUITE:     apollo11-smoke-test
+Last Started:   Sat Oct 24 14:20:06 2026
+Last Completed: Sat Oct 24 14:20:08 2026
+Phase:          Succeeded
+POD LOGS: apollo11-smoke-test
+PASS identity /healthz/ready
+PASS flight /api/flights returns seeded flights
+PASS frontend serves the application
+```
+
+:::note[Transient `502` window at the Envoy edge]
+Right after a rollback, `helm test` and in-cluster `ClusterIP` calls already succeed while calls through Envoy Gateway (`https://search.apollo.local`) can briefly return HTTP `502` for a few seconds until `EndpointSlice` updates propagate to Envoy's EDS endpoints. Retry the edge check before concluding the rollback failed.
+:::
+
+## Troubleshooting and failure modes
+
+| Symptom | Root cause | Diagnostic command | Fix |
 |---|---|---|---|
-| `version` | `1.0.0` | The **packaging**: templates, defaults, schema | A template or default changes |
-| `appVersion` | `"1.0.0"` | The **application** the chart deploys (informational) | You ship new application code |
-
-The image tag that actually runs comes from `image.tag`, not from `appVersion`. Apollo only copies `appVersion` into the `app.kubernetes.io/version` label.
-
-## Apollo example: the chart, file by file
-
-```text
-stages/stage5/helm/apollo11/
-  Chart.yaml            # name, chart version, app version
-  values.yaml           # every default, for every environment
-  values-dev.yaml       # 1 replica, :latest, PDBs off
-  values-staging.yaml   # 2 replicas, :latest, PDBs off
-  values-prod.yaml      # GHCR image :v1.0.0, pullPolicy Always, 3 replicas, PDBs on
-  values.schema.json    # types and limits; bad input fails at render time
-  templates/
-    _helpers.tpl        # shared snippets: labels, selector labels, names
-    config/             # ConfigMap, Secret, ServiceAccounts, PriorityClasses
-    infra/              # Postgres and Redis StatefulSets
-    jobs/               # idempotent seed Jobs
-    apps/               # one template per backend service
-    ui/                 # frontend
-    gateway/            # GatewayClass, Gateway, HTTPRoutes, MetalLB pool
-    pdb/                # PodDisruptionBudgets, wrapped in {{ if .Values.pdb.enabled }}
-  bundles/              # vendored Envoy Gateway and MetalLB install manifests
-```
-
-- **The objects are Stage 4's objects.** Same Deployments, probes and resource tiers; Stage 5 only changes how they are written. In Stage 4 each Deployment had its own copy of the probe settings; now there is one `probes:` block in `values.yaml`.
-- **Resource sizes are named tiers.** `apps.booking.tier: flagship` looks up `tiers.flagship` (200m CPU, 256Mi memory). Changing a tier changes every service that uses it.
-- **CRDs go first, outside the release.** The chart creates `Gateway`, `HTTPRoute` and `IPAddressPool` objects. Those kinds only exist once Envoy Gateway's and MetalLB's CustomResourceDefinitions are installed, and the API server rejects an object of an unknown kind with `no matches for kind "Gateway"`. So `apply.sh` applies `bundles/` first, waits for the CRDs to register, then installs the chart with `bundleInstall=false`.
-- **Namespaces are created outside the chart.** The chart writes into both `apollo-airlines-apps` and `apollo-airlines-ui` but deliberately owns neither. `apply.sh` creates them before `helm upgrade --install`, so `helm uninstall` removes Apollo's objects without deleting the namespaces themselves.
-
-## The habit: render, review, then apply
-
-Because the output is plain YAML, you can read exactly what an upgrade will send before sending it:
-
-```bash
-C=stages/stage5/helm/apollo11
-helm lint $C -f $C/values-prod.yaml                         # structure + schema
-diff <(helm template apollo11 $C -f $C/values-dev.yaml) \
-     <(helm template apollo11 $C -f $C/values-prod.yaml)    # what prod changes
-helm get values apollo11 -n apollo-airlines-apps            # what the live release was given
-helm get manifest apollo11 -n apollo-airlines-apps          # what the live release rendered
-```
-
-The dev-to-prod diff for Apollo is short: `replicas: 1` becomes `3` six times, `IfNotPresent` becomes `Always`, the six app images move to GHCR at `v1.0.0`, and two PodDisruptionBudgets appear. If a diff shows anything else, that is a change you did not intend.
-
-## Upgrades need the same inputs as the install
-
-`helm upgrade` renders from the values you give it *now*:
-
-| You run | Values used |
-|---|---|
-| `helm upgrade` with no `-f` or `--set` at all | The previous revision's values, reused |
-| `helm upgrade -f values-prod.yaml` (any value given) | `values.yaml` + only what you passed now. Earlier `--set` flags are **dropped** |
-| `helm upgrade --reuse-values --set image.tag=v1.0.1` | The previous revision's values, plus this change |
-| `helm upgrade --reset-values …` | Chart defaults + what you passed, ignoring the previous revision |
-
-The trap is the second row. Install with `--set image.tag=v1.0.0`, later upgrade with `-f values-prod.yaml` to change something else, and the tag silently falls back to whatever the file says. Scripts like `apply.sh` avoid this by always passing the full set of inputs.
-
-## Limits to remember
-
-- **`deployed` means "accepted", not "working".** Without `--wait`, Helm marks a revision `deployed` even if every Pod is in `ImagePullBackOff`. With `--wait`, it means the workloads became ready. Neither means a booking succeeds.
-- **Rollback restores objects, not data.** Rows written and emails sent by the bad version stay. See [Promotion and rollback](./promotion-and-rollback).
-- **Helm runs once and exits.** If someone changes the cluster afterwards, Helm does not notice until the next upgrade. Watching for drift is [Argo CD's job](./gitops-and-ownership).
-- **The release record lives in the cluster.** Delete the namespace and the history goes with it. Git still has the chart and values, which is why GitOps treats Git, not the release Secrets, as the record.
-
-## Try it
-
-Run these from the Apollo11 repo root. None of them needs a cluster.
-
-```bash
-C=stages/stage5/helm/apollo11
-helm template apollo11 $C -f $C/values-dev.yaml  | grep -c '^kind: PodDisruptionBudget'   # 0
-helm template apollo11 $C -f $C/values-prod.yaml | grep -c '^kind: PodDisruptionBudget'   # 2
-helm template apollo11 $C -f $C/values-prod.yaml --set image.tag=v1.0.1 \
-  --show-only templates/apps/booking.yaml | grep 'image:'
-```
-
-```text
-0
-2
-          image: "ghcr.io/darshan-raul/apollo11/stage5/booking:v1.0.1"
-```
-
-- **Proves:** an `if` around a whole file removes the objects entirely, and `--set` wins over `values-prod.yaml`, all without contacting the cluster.
+| `Error: values don't meet the specifications of the schema(s)` | Input violates `values.schema.json` (e.g., `replicas: 0`, invalid `pullPolicy`) | `helm lint stages/stage5/helm/apollo11 -f <values-file>` | Fix the offending key in `-f` or `--set` to satisfy `values.schema.json`. |
+| `no matches for kind "Gateway"` or `"IPAddressPool"` | Chart CRs were submitted before Envoy Gateway / MetalLB CRDs registered in `kube-apiserver` | `kubectl get crd \| grep -E 'gateway\|metallb'` | Apply CRD bundles first (`apply.sh` pre-install), wait for establishment, then run Helm with `bundleInstall=false`. |
+| `helm status` says `deployed`, yet Pods sit in `ImagePullBackOff` | `helm upgrade` ran without `--wait`, so Helm exited as soon as the API server accepted the manifest | `kubectl get pods -n apollo-airlines-apps` and `kubectl describe pod <pod>` | Always pass `--wait` (or `--rollback-on-failure` in Helm 4) and verify with `helm test`. |
+| `Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress` | A previous Helm run was interrupted (`Ctrl-C` / timeout), leaving the latest release Secret in `pending-upgrade` | `helm history apollo11 -n apollo-airlines-apps` | Run `helm rollback apollo11 <last-deployed-rev> -n apollo-airlines-apps` to clear the pending lock cleanly. |
+| `rendered manifests contain a resource that already exists ... invalid ownership metadata` | Target objects were created by `kubectl apply -k` or Stage 4 manifests without Helm ownership annotations | `kubectl get deploy booking -n apollo-airlines-apps -o jsonpath='{.metadata.annotations}'` | Delete the unmanaged resources (`teardown.sh`) so one owner manages each object. |
+| `test/ci.sh` fails citing Helm 3 whitespace | Local `helm` binary is v3.x instead of v4.3.1 | `helm version --short` | Upgrade to Helm `v4.3.1+` so renders match `overlays/base/generated.yaml`. |
 
 ## Common misconceptions
 
-- **"Helm deploys the app."** It is tempting because `helm install` is the command you type. Helm renders YAML and submits it; the controllers, scheduler and kubelets described in [Architecture and the basic flow](../cluster/architecture) do the deploying.
-- **"`helm template` checks my cluster."** It looks like a dry run. It never contacts the API server, so it cannot tell you a CRD is missing or a namespace does not exist. `helm install --dry-run=server` (Helm 3.13+) or `kubectl apply --dry-run=server` can.
-- **"A chart is a folder of YAML."** The files end in `.yaml`, but templates are not valid YAML until rendered. `kubectl apply -f templates/` fails.
-- **"Changing `appVersion` upgrades the app."** It only changes a label. The image that runs comes from `image.tag`.
-- **"`helm rollback` goes back in time."** It applies an old manifest as a new revision. Data, external calls and anything outside the release are untouched.
+- **"Helm deploys the application."** Helm renders YAML and writes release Secrets; `kube-controller-manager`, `kube-scheduler`, and `kubelet` reconcile the Pods.
+- **"`helm template` validates against my cluster."** It is 100% offline. Use `helm upgrade --install ... --dry-run=server` to test CRD existence, RBAC, and API admission.
+- **"Adding `--set image.tag=foo` once persists across future `-f values-prod.yaml` upgrades."** Without `--reuse-values`, passing any `-f` flag resets prior `--set` values back to chart defaults plus `-f`.
+- **"Changing `Chart.yaml` `appVersion` rolls Pods to a new container image."** `appVersion` only updates the `app.kubernetes.io/version` label; `image.tag` determines what `containerd` pulls.
+- **"`--atomic` works the same in Helm 4."** Helm 4 replaces `--atomic` with `--rollback-on-failure`.
 
-## Check yourself
+## Check your understanding
 
 <details>
-<summary><code>values.yaml</code> says <code>image.tag: latest</code>, <code>values-prod.yaml</code> says <code>v1.0.0</code>, and you pass <code>--set image.tag=v1.0.1</code>. Which tag renders?</summary>
+<summary>1. <code>values.yaml</code> sets <code>image.tag: latest</code>, <code>values-prod.yaml</code> sets <code>v1.0.0</code>, and you run <code>apply.sh --mode helm --env prod --tag sha-6bc371b</code>. Which tag renders, and what happens if you omit <code>--tag</code>?</summary>
 
-`v1.0.1`. `--set` is applied last and wins key by key.
+With `--tag sha-6bc371b`, `apply.sh` appends `--set image.tag=sha-6bc371b`, which wins over `values-prod.yaml` and renders `sha-6bc371b`. If you omit `--tag` when `ENV=prod`, `apply.sh` omits `--set image.tag`, so `values-prod.yaml`'s `v1.0.0` renders.
 </details>
 
 <details>
-<summary>Why does Apollo's chart put <code>app.kubernetes.io/version</code> on metadata but not in <code>spec.selector.matchLabels</code>?</summary>
+<summary>2. Why does <code>templates/apps/booking.yaml</code> put <code>apollo11.labels</code> (including <code>app.kubernetes.io/version</code>) on Deployment metadata but only <code>app: booking</code> in <code>spec.selector.matchLabels</code>?</summary>
 
-A Deployment's selector is immutable. If the version were in the selector, any upgrade that bumped the chart's version would try to change it and be rejected by the API server.
+Because `Deployment.spec.selector` is immutable after creation (`kubectl explain deployment.spec.selector`). Putting version labels inside `matchLabels` would cause `kube-apiserver` to reject any upgrade whose `appVersion` changed.
 </details>
 
 <details>
-<summary>Why <code>nindent 4</code> rather than <code>indent 4</code> after <code>include "apollo11.labels" .</code>?</summary>
+<summary>3. Why does <code>apply.sh</code> install <code>bundles/</code> before running <code>helm upgrade --install</code> with <code>bundleInstall=false</code>?</summary>
 
-`nindent` adds a leading newline, so the block starts on its own line under `labels:` at the right depth. `indent` would put the first label on the same line as `labels:`, producing invalid YAML.
+Because `kube-apiserver` rejects custom resources (`Gateway`, `HTTPRoute`, `IPAddressPool`) with `no matches for kind` if submitted in the same transaction before their CRDs are registered and established.
 </details>
 
 <details>
-<summary>An install fails with <code>no matches for kind "Gateway"</code>. What is missing, and why can't the same chart simply include it?</summary>
+<summary>4. You delete the <code>apollo-airlines-apps</code> namespace while debugging. Why does <code>helm history apollo11</code> return empty afterwards?</summary>
 
-The Gateway API CRDs. The API server must know a kind before it accepts objects of that kind. Helm sends the whole render in one go, so the Gateway object would arrive before the API server had registered the new kind. Apollo installs the CRD bundles first, then the chart.
+Helm stores all release revisions as `sh.helm.release.v1.apollo11.vN` Secrets inside the release namespace (`apollo-airlines-apps`). Deleting the namespace deletes every revision record.
 </details>
 
 <details>
-<summary>Where does Helm keep the history that <code>helm rollback</code> uses, and what happens to it if you delete the namespace?</summary>
+<summary>5. After <code>release-lab.sh</code> fails an upgrade with <code>missing-release-lab</code>, why does <code>wget http://search:8083/healthz/ready</code> still succeed, and why might an external Envoy call return <code>502</code> right after rollback?</summary>
 
-In Secrets named `sh.helm.release.v1.apollo11.vN` in the release namespace. Deleting the namespace deletes them, and with them the release history.
-</details>
-
-<details>
-<summary>Helm says <code>STATUS: deployed</code> but booking Pods are in <code>ImagePullBackOff</code>. How is that possible?</summary>
-
-Without `--wait`, Helm marks a revision `deployed` once the API server accepts the objects. Pulling the image happens later, on the node.
+During the failed upgrade, the `Deployment` rollout refuses to terminate the existing Ready `search` Pod while the replacement is stuck in `ImagePullBackOff`, so in-cluster `ClusterIP` calls continue hitting the old Pod. Immediately after rollback, `EndpointSlice` updates can take a few seconds to propagate to Envoy's EDS endpoints, briefly returning `502` on the external route until EDS converges.
 </details>
 
 ## Where this leads
 
-Helm generates YAML from templates. The next chapter, [Kustomize and overlays](./kustomize-comparison), takes the opposite approach: start from complete, valid YAML and patch it per environment.
+Helm generates manifests from parameterized templates and stores cluster release Secrets. The next chapter—[Kustomize and overlays](./kustomize-comparison)—takes the opposite design: starting from complete, valid YAML manifests and transforming them declaratively per environment without templates or cluster-side release state.
+
+## Official references
+
+- [Helm Documentation: Charts, Values, and Schemas](https://helm.sh/docs/topics/charts/)
+- [Helm v4 Changes (`--rollback-on-failure`)](https://helm.sh/docs/overview/)
+- [Kubernetes Documentation: Deployments & Immutable Selectors](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)

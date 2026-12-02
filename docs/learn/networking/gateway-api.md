@@ -1,6 +1,6 @@
 ---
 title: "Gateway API: infrastructure, routes, and permission"
-description: "GatewayClass, Gateway, HTTPRoute and ReferenceGrant: who owns what, how Apollo's Envoy Gateway is wired, how attachment and backend permission differ, how to read status, and how to break and repair a route."
+description: "GatewayClass, Gateway, HTTPRoute and ReferenceGrant: role-oriented ownership, Envoy Gateway v1.5.0 xDS/LDS mechanics, cross-namespace permissions, status chains, and fault drills."
 ---
 
 # Gateway API: infrastructure, routes, and permission
@@ -8,79 +8,93 @@ description: "GatewayClass, Gateway, HTTPRoute and ReferenceGrant: who owns what
 *Stage 2 · Guidance*
 
 :::info[Advanced chapter]
-First pass: finish [Ingress and TLS](./ingress-and-tls) and stop. Return here for the Stage 2 walkthrough, route status, and cross-namespace permission.
+On a first pass through Stage 2, finish [Ingress and TLS](./ingress-and-tls) first. Return here for Substage 5 (`05-envoy-gateway`), which introduces the canonical Envoy Gateway edge stack carried forward into Stages 3–7.
 :::
 
-**You will be able to:** name which object owns the listener, the route and each permission, read every Apollo Gateway API manifest, read Gateway status as a chain, break and repair a route, and diagnose a failing hostname.
+:::info[What you will learn]
+- Why Gateway API splits `Ingress` into role-owned resources (`GatewayClass`, `Gateway`, `HTTPRoute`, `ReferenceGrant`) with typed fields instead of untyped controller annotations.
+- How Envoy Gateway `v1.5.0` registers CRDs via `--server-side` apply, provisions a `type: LoadBalancer` proxy Deployment/Service, and pushes dynamic listeners over xDS LDS without restarting Envoy Pods.
+- How cross-namespace attachment (`Gateway.spec.listeners[].allowedRoutes` + `parentRefs[].namespace`) differs from cross-namespace backend consent (`ReferenceGrant`).
+- How to inspect Gateway API schemas with `kubectl api-resources` and `kubectl explain`, read status chains top-down, reproduce `ResolvedRefs=False` (`RefNotPermitted` and port `9999`), and run the `fault-drill.sh` capstone.
+:::
 
-An Ingress puts everything in one object: the entry point (ports, TLS) *and* the application's routing rules. In a real organisation those belong to different people. A platform team owns the front door, certificates and addresses; application teams own "booking.apollo.local goes to the booking Service". With one object they must edit the same file, and anything unusual (redirects, rewrites, timeouts) has to be squeezed into vendor-specific **annotations** that differ per controller.
+`Ingress` bundles two different owners' concerns into one object: the cluster entry point (ports, TLS certificates, external address) and each application's HTTP routing rules. In production organizations, platform teams manage edge listeners and TLS secrets, while application teams manage hostname/path routing. Sharing one `Ingress` object forces both teams to edit the same manifest—and anything beyond basic host/path forwarding (redirects, rewrites, weighted traffic splitting, timeouts) falls back to controller-specific **annotations**.
 
-Annotations are also untyped strings. A typo in one is accepted by the API server and silently ignored by the proxy, and moving to another controller means rewriting all of them.
+Annotations are untyped strings: `kube-apiserver` accepts a misspelled annotation key and persists it in `etcd` while the controller silently ignores it, and switching controllers requires rewriting every annotation. Gateway API replaces that monolithic model with separate, typed Kubernetes resources aligned to each operational role.
 
-Gateway API is the Kubernetes answer: split the one object into several, each with a clear owner and typed fields instead of annotations.
+## Role-oriented resource model: operator, platform, and application teams
 
-## Three roles, three objects
+| Object | API Group / Scope | Owner | Operational responsibility |
+|---|---|---|---|
+| `GatewayClass` | `gateway.networking.k8s.io/v1` (Cluster) | Infrastructure operator | Declares which controller implementation reconciles Gateways (`spec.controllerName`). Apollo: `eg` (Envoy Gateway). |
+| `Gateway` | `gateway.networking.k8s.io/v1` (Namespaced) | Platform team | Defines network entry points (`listeners[]` port, protocol, TLS `certificateRefs`, `allowedRoutes`) and requests proxy infrastructure. Apollo: `apollo-gateway`. |
+| `HTTPRoute` | `gateway.networking.k8s.io/v1` (Namespaced) | Application team | Declares `parentRefs`, `hostnames`, HTTP `matches`/`filters`, and `backendRefs` to Kubernetes Services. Apollo deploys 8 `HTTPRoute`s. |
+| `ReferenceGrant` | `gateway.networking.k8s.io/v1beta1` (Namespaced) | Target Service namespace owner | Grants explicit opt-in consent for `HTTPRoute`s in another namespace to forward traffic to a `Service` in this namespace. |
 
-Think of an airport. The **airport authority** decides which runways and terminals exist. The **terminal operator** runs a specific gate area and decides which airlines may use it. Each **airline** says which flights leave from which gate. An airline cannot claim a gate the terminal has not opened to it, and cannot send passengers into another airline's check-in without that airline's consent.
+Gateway API defines **API schemas**, not a built-in proxy. A controller and data-plane proxy (Envoy Gateway) must still be installed, and `Service`, `EndpointSlice`, Pod `/readyz`, CoreDNS, and TLS `Secret`s still operate underneath. Gateway API does not delete `Ingress`; `Ingress` remains available (`networking.k8s.io/v1`) and existing `Ingress` objects do not automatically convert.
 
-Gateway API has the same layers:
-
-| Object | Owner | Role (airport version) |
-|---|---|---|
-| `GatewayClass` | Infrastructure | Which implementation runs the airport. Apollo: `eg` (Envoy Gateway) |
-| `Gateway` | Platform team | The gate area: addresses and **listeners** (port, protocol, hostname, TLS, which routes may attach). Apollo: `apollo-gateway` |
-| `HTTPRoute` | App team | The airline's flights: host/path matching and `backendRefs` |
-| `ReferenceGrant` | Owner of the *referenced* namespace | Consent for another namespace to point at something it owns |
-
-Gateway API is a set of **API objects**. A controller and its proxy do the actual work, and you still need Services, EndpointSlices, Pods, DNS and certificate Secrets. It does not remove Ingress; Ingress is frozen, not deleted, and existing Ingresses do not convert themselves.
-
-## Three paths to keep separate
+## Separating reconciliation, request flow, and status
 
 ```mermaid
 flowchart TB
-  subgraph Reconcile[Reconciliation]
-    GC[GatewayClass] --> Ctl[Controller]
-    G[Gateway] --> Ctl
-    R[HTTPRoute] --> Ctl
-    Ctl --> Proxy[Envoy proxy]
+  subgraph Reconcile["1. Control Plane Reconciliation"]
+    GC["GatewayClass: eg"] --> Ctl["Envoy Gateway Controller<br/>(envoy-gateway-system)"]
+    G["Gateway: apollo-gateway<br/>+ EnvoyProxy"] --> Ctl
+    R["8 HTTPRoutes + ReferenceGrant"] --> Ctl
+    Ctl -->|"xDS (LDS/RDS/CDS/EDS)"| Proxy["Envoy Proxy Deployment<br/>(envoy-gateway-system)"]
   end
-  subgraph Request[Request]
-    Browser --> Proxy --> Svc[Service] --> Pod
+  subgraph Request["2. Data Plane Request Path"]
+    Client["Client (SNI + Host)"] -->|"HTTP :80 / HTTPS :443<br/>(MetalLB 172.18.0.50)"| Proxy -->|"EndpointSlice Pod IP"| Pod["Backend Pod"]
   end
-  subgraph Status[Status]
-    Ctl --> GS[Gateway and listener conditions]
-    Ctl --> RS[HTTPRoute parent conditions]
+  subgraph Status["3. Status Feedback Loop"]
+    Ctl -->|"updates conditions"| GS["Gateway & Listener status<br/>(Accepted, Programmed, attachedRoutes)"]
+    Ctl -->|"updates conditions"| RS["HTTPRoute parent status<br/>(Accepted, ResolvedRefs)"]
   end
 ```
 
-1. **Reconciliation:** the controller reads the objects and programs the proxy.
-2. **Request:** the browser's traffic flows through that proxy, then the usual Service routing.
-3. **Status:** the controller reports back what it accepted and resolved. Always read this, never infer behaviour from `spec` alone.
+1. **Reconciliation path:** The Envoy Gateway controller watches `GatewayClass`, `Gateway`, `EnvoyProxy`, `HTTPRoute`, `ReferenceGrant`, `Service`, `EndpointSlice`, and `Secret` objects via Kubernetes Informers, builds an internal xDS snapshot, and streams configuration to Envoy.
+2. **Request path:** Client packets arrive on MetalLB's `LoadBalancer` IP (`172.18.0.50:80` or `:443`), terminate TLS at the Envoy Pod, match an `HTTPRoute` rule, and route directly to a ready Pod IP from the target `Service`'s `EndpointSlice`.
+3. **Status path:** The controller writes `status.conditions` and `observedGeneration` back to `Gateway` and `HTTPRoute`. Never assume an applied `spec` is active until its `status` confirms it.
 
-Most Gateway API confusion comes from mixing these up. Reconciliation problems show as missing or `False` conditions; request problems show as wrong responses even when every condition is `True`.
-
-## What has to be installed
+## Installing CRDs, controller, and Envoy xDS mechanics
 
 *Source: `stages/stage2/k8s/substages/05-envoy-gateway/`*
 
-Unlike Ingress, Gateway API is not part of a standard Kubernetes install. Apollo's substage 5 adds four things, in this order:
+Unlike `Ingress` (built into core Kubernetes `networking.k8s.io/v1`), Gateway API types are **CustomResourceDefinitions (CRDs)**. Before Substage 5 installs them, `kube-apiserver` has no knowledge of `Gateway`, `HTTPRoute`, or `ReferenceGrant` and rejects `kubectl get gateway` with `the server doesn't have a resource type "gateway"`.
 
-| Step | File | What it adds |
+Apollo's Substage 5 applies four layers in order (after decommissioning Traefik so only one controller claims the MetalLB pool and `*.apollo.local` hostnames):
+
+| Step | File(s) | What it installs |
 |---|---|---|
-| 1 | `00-envoy-gateway-install.yaml` | The Gateway API **CRDs** (the new object types) and the Envoy Gateway controller, in `envoy-gateway-system` |
-| 2 | `00a-gatewayclass.yaml` | The `GatewayClass` named `eg` |
-| 3 | `00b-envoyproxy.yaml`, `01-gateway.yaml` | Proxy settings and the Gateway itself |
-| 4 | `01a-referencegrant.yaml`, `02`–`07-httproute-*.yaml` | Permission and the routes |
+| 1 | `00-envoy-gateway-install.yaml` | Gateway API CRDs, Envoy Gateway CRDs (`gateway.envoyproxy.io`), and the `envoy-gateway` controller Deployment in `envoy-gateway-system` (`envoyproxy/gateway:v1.5.0`, 45,699 lines). |
+| 2 | `00a-gatewayclass.yaml` | Cluster-scoped `GatewayClass` named `eg` pointing to `gateway.envoyproxy.io/gatewayclass-controller`. |
+| 3 | `00b-envoyproxy.yaml`, `01-gateway.yaml` | `EnvoyProxy` (`type: LoadBalancer`) and `Gateway/apollo-gateway` (`http` `:80`, `https` `:443`). |
+| 4 | `01a-referencegrant.yaml`, `02`–`09-httproute-*.yaml` | Cross-namespace `ReferenceGrant` (`apollo-gateway-grant`) and all **8 `HTTPRoute`s** (`identity`, `flight`, `booking`, `search`, `notification`, `frontend`, `frontend-cross-ns`, `https-redirect`). |
 
-A **CRD** (CustomResourceDefinition) teaches the API server a new object type. Before step 1, `kubectl get gateway` fails because the type does not exist. The install file is about 45,000 lines, which is why Apollo applies it with `kubectl apply --server-side`: the CRDs are too large for the annotation client-side apply uses to track changes.
+Two controller mechanics explain behavior you will observe when inspecting the cluster (`stages/stage2/NOTES.md`):
 
-Before this substage, Apollo removes the Traefik DaemonSet, its Service and the Ingresses. Two controllers can coexist, but not two proxies claiming the same address and hostnames.
+- **Why `--server-side` apply is required:** Client-side `kubectl apply` embeds a full copy of the resource inside the `kubectl.kubernetes.io/last-applied-configuration` annotation, which fails Kubernetes' 256 KB annotation size limit on large CRD definitions. `apply.sh` runs `kubectl apply --server-side -f .../00-envoy-gateway-install.yaml` so field ownership is tracked in `metadata.managedFields` on the API server instead.
+- **Why Envoy's static bootstrap shows only one listener (`19001`):** Inspecting `--config-yaml` on the generated Envoy Pod shows only a single static stats listener (`envoy-gateway-proxy-stats-0.0.0.0-19001`). Envoy Gateway pushes the actual data-plane listeners (`envoy-gateway-proxy-0.0.0.0-10080` and HTTPS TLS termination listeners) dynamically over a bidirectional **xDS LDS (Listener Discovery Service)** stream alongside RDS/CDS/EDS. Because configuration arrives over xDS, updating an `HTTPRoute` takes effect in seconds **without restarting Envoy Pods**.
 
-## Reading the Apollo objects
+Discover the installed API types and inspect field schemas directly from the API server:
 
-### GatewayClass: which implementation
+```bash
+kubectl api-resources --api-group=gateway.networking.k8s.io
+kubectl explain gatewayclass.spec
+kubectl explain gateway.spec.listeners
+kubectl explain httproute.spec.rules.filters
+kubectl explain referencegrant.spec
+kubectl explain envoyproxy.spec.provider.kubernetes.envoyService
+```
+
+## Reading the Apollo Gateway API manifests
+
+### `GatewayClass`: binding to Envoy Gateway (`00a-gatewayclass.yaml`)
+
+`00-envoy-gateway-install.yaml` installs the CRDs and controller but does **not** create a `GatewayClass`. Apollo creates `eg` explicitly:
 
 ```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/00a-gatewayclass.yaml
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
@@ -89,11 +103,13 @@ spec:
   controllerName: gateway.envoyproxy.io/gatewayclass-controller
 ```
 
-This is the Gateway API counterpart of `IngressClass`. `controllerName` is a string the controller watches for; a Gateway that names `gatewayClassName: eg` is handed to Envoy Gateway. It is cluster-scoped (no namespace) because it describes infrastructure, not an application.
+`GatewayClass` is cluster-scoped and plays the same role as `IngressClass`: the Envoy Gateway controller watches for any `GatewayClass` matching `controllerName: gateway.envoyproxy.io/gatewayclass-controller` and sets `Accepted=True` in its status.
 
-### EnvoyProxy: settings for the data plane
+### `EnvoyProxy`: configuring the auto-provisioned proxy Service (`00b-envoyproxy.yaml`)
 
 ```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/00b-envoyproxy.yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
   name: envoyproxy-lb-config
@@ -106,11 +122,13 @@ spec:
         type: LoadBalancer
 ```
 
-`EnvoyProxy` is *not* part of Gateway API; it is an Envoy Gateway extension. Gateway API deliberately says nothing about how the proxy is deployed, so implementations use their own objects for that. Here it asks for the proxy's Service to be `type: LoadBalancer`, which [MetalLB](./nodeport-and-loadbalancer) then fulfils with a real IP from its `172.18.0.50-172.18.0.100` pool. Compare Ingress, where Apollo wrote the proxy's Deployment and Service by hand; here the controller creates both.
+`EnvoyProxy` is an Envoy Gateway extension CRD (`gateway.envoyproxy.io/v1alpha1`), not a core Gateway API type. Gateway API intentionally omits proxy deployment details; `EnvoyProxy` fills that gap by instructing Envoy Gateway to expose the generated Envoy proxy Deployment with `type: LoadBalancer`, which [MetalLB](./metallb-and-loadbalancer) fulfills from `172.18.0.50-172.18.0.100`. Unlike Substage 3 Traefik—where Apollo authored the `DaemonSet` and `Service` manually—the Envoy Gateway controller creates and manages both the proxy Deployment and Service automatically.
 
-### Gateway: the front door
+### `Gateway`: listeners, TLS termination, and route attachment (`01-gateway.yaml`)
 
 ```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml
+apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: apollo-gateway
@@ -143,18 +161,22 @@ spec:
 
 | Field | Meaning |
 |---|---|
-| `gatewayClassName` | Which GatewayClass, and therefore which controller, owns this |
-| `infrastructure.parametersRef` | Points at the `EnvoyProxy` that configures the proxy |
-| `listeners[]` | Each is one port + protocol the proxy opens |
-| `tls.mode: Terminate` | TLS ends at the proxy (the alternative, `Passthrough`, forwards it still encrypted) |
-| `certificateRefs` | The Secret holding `tls.crt` and `tls.key`, looked up in the Gateway's namespace |
-| `allowedRoutes` | Which namespaces' Routes may attach to this listener |
+| `gatewayClassName` | Selects `GatewayClass/eg` and therefore the Envoy Gateway controller. |
+| `infrastructure.parametersRef` | Attaches `EnvoyProxy/envoyproxy-lb-config` in the same namespace. |
+| `listeners[]` | Declares each listening port (`http` on `80`, `https` on `443`) and protocol. |
+| `tls.mode: Terminate` | Terminates TLS at Envoy (the alternative, `Passthrough`, forwards encrypted bytes untouched). |
+| `certificateRefs` | References `Secret/apollo-tls-secret` (`tls.crt` + `tls.key`) in `apollo-airlines-apps`. |
+| `allowedRoutes.namespaces.from` | Controls which namespaces' `HTTPRoute`s may attach (`All`, `Same`, or `Selector`). |
 
-Two listeners means two entry doors: plain HTTP on 80 for quick tests, HTTPS on 443 using the same self-signed `apollo-tls-secret` described in [Ingress and TLS](./ingress-and-tls). The certificate trust rules are unchanged; only the object that holds the Secret reference moved from the Ingress to the Gateway listener.
+:::note[TLS Secret ownership across Stages 2–7]
+From Stage 2 Substage 5 through Stage 4, `Gateway/apollo-gateway` references `apollo-tls-secret` in `apollo-airlines-apps` (only the Gateway namespace needs the Secret—unlike Traefik Ingress, which required `apollo-tls-secret` in both `apps` and `ui`; see [Ingress and TLS](./ingress-and-tls)). In Stages 5–7 (Helm and Kustomize), the runtime-generated TLS Secret is renamed to `apollo-edge-tls` (`Apollo11/docs/local-https.md`) so certificate material stays outside Helm/Kustomize release ownership.
+:::
 
-### HTTPRoute: one team's routing
+### `HTTPRoute`: all 8 routes in Apollo Substage 5 (`02`–`09`)
 
 ```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/04-httproute-booking.yaml
+apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: booking
@@ -169,76 +191,83 @@ spec:
           port: 8082
 ```
 
-| Field | Meaning |
-|---|---|
-| `parentRefs` | Which Gateway this Route asks to attach to. It is a *request* |
-| `hostnames` | The `Host` values to match |
-| `rules[].matches` | Path, method, header or query conditions. Omitted here, so the rule matches everything |
-| `rules[].backendRefs` | Where to send it: a Service and port |
+Apollo deploys **8 `HTTPRoute`s** in `stages/stage2/k8s/substages/05-envoy-gateway/`:
 
-Apollo has six of these, one per hostname: identity (8080), flight (8081), booking (8082), search (8083), notification (8084) and frontend (3000). Each is a handful of lines. That is the point: an application team can own this file without touching ports or certificates.
+| File | Route Name & Namespace | Hostname | Target / Behavior |
+|---|---|---|---|
+| `02-httproute-identity.yaml` | `identity` (`apollo-airlines-apps`) | `identity.apollo.local` | `Service/identity:8080` |
+| `03-httproute-flight.yaml` | `flight` (`apollo-airlines-apps`) | `flight.apollo.local` | `Service/flight:8081` |
+| `04-httproute-booking.yaml` | `booking` (`apollo-airlines-apps`) | `booking.apollo.local` | `Service/booking:8082` |
+| `05-httproute-search.yaml` | `search` (`apollo-airlines-apps`) | `search.apollo.local` | `Service/search:8083` |
+| `06-httproute-notification.yaml` | `notification` (`apollo-airlines-apps`) | `notification.apollo.local` | `Service/notification:8084` |
+| `07-httproute-frontend.yaml` | `frontend` (`apollo-airlines-ui`) | `frontend.apollo.local` | Cross-namespace `parentRef` → same-ns `Service/frontend:3000` |
+| `08-httproute-cross-ns-refgrant.yaml` | `frontend-cross-ns` (`apollo-airlines-apps`) | `cross-ns.apollo.local` | Same-ns `parentRef` → cross-ns `Service/frontend:3000` (requires `ReferenceGrant`) |
+| `09-httproute-https-redirect.yaml` | `https-redirect` (`apollo-airlines-apps`) | `redirect.apollo.local` | Pins `sectionName: http`; returns `301` → `https://redirect.apollo.local/` |
 
-### Ingress and HTTPRoute, side by side
-
-The same booking rule in both models:
-
-| Concern | Ingress (`03-ingress-apps.yaml`) | Gateway API |
-|---|---|---|
-| Which controller | `ingressClassName: traefik` | `Gateway.spec.gatewayClassName: eg` |
-| TLS certificate | `spec.tls[].secretName` on the Ingress | `listeners[].tls.certificateRefs` on the Gateway |
-| Host | `rules[].host` | `HTTPRoute.hostnames` |
-| Backend | `rules[].http.paths[].backend.service` | `rules[].backendRefs` |
-| Who edits which | One file, one owner | Listener: platform. Route: app team |
-
-The Ingress carried the certificate *and* the routing. Now the app team's Route contains no TLS configuration at all.
-
-## How a request is matched
-
-1. The connection selects **one listener** by address, port, protocol and hostname. There is no fallback to another listener.
-2. Only Routes **attached** to that listener are considered.
-3. The request's host must overlap the listener and route hostnames.
-4. A rule's matches (path, method, headers, query) pick a rule; filters may modify the request.
-5. The `backendRef` names a **Service**, and normal Service routing then picks a ready Pod.
-
-If several routes overlap, Gateway API resolves ties by specificity, then age and name. Avoid designs that depend on tie-breaking.
-
-### What a rule can express beyond Apollo's
-
-Apollo's rules match every path for a host. Typed fields cover cases that needed annotations under Ingress. This sketch is **illustrative and not in the Apollo repository**:
+Notice `09-httproute-https-redirect.yaml` is a real Apollo manifest implementing HTTP-to-HTTPS redirection with standard typed fields (no controller annotations), scoped strictly to the `http` listener via `sectionName: http`:
 
 ```yaml
-# Illustrative only: not an Apollo manifest
-rules:
-  - matches:
-      - path: {type: PathPrefix, value: /api/bookings}
-        method: GET
-    backendRefs:
-      - {name: booking, port: 8082, weight: 90}
-      - {name: booking-canary, port: 8082, weight: 10}
-  - filters:
-      - type: RequestRedirect
-        requestRedirect: {scheme: https, statusCode: 301}
+# stages/stage2/k8s/substages/05-envoy-gateway/09-httproute-https-redirect.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: apollo-airlines-apps
+spec:
+  parentRefs:
+    - name: apollo-gateway
+      sectionName: http
+  hostnames: ["redirect.apollo.local"]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
 ```
 
-Weighted backends, redirects, header modification and mirroring are standard fields, so they behave the same on every conforming implementation. Support for *optional* features varies, which is why you check your controller's conformance list before relying on one.
+Because `https-redirect` specifies `sectionName: http`—whereas routes `02`–`08` omit `sectionName` and attach to **both** listeners—`apollo-gateway`'s `http` listener reports **`attachedRoutes: 8`** and its `https` listener reports **`attachedRoutes: 7`**.
 
-## Two different permissions
+### Beyond Apollo's rules: weighted traffic splitting
 
-People confuse these constantly, so keep them apart:
-
-| Question | Mechanism | Lives in | Failure status |
-|---|---|---|---|
-| May this Route **attach** to that listener? | `allowedRoutes` (`Same`, `All` or `Selector`) | The Gateway's namespace | `Accepted=False` (`NotAllowedByListeners`) |
-| May this Route **point at** that Service? | `ReferenceGrant` | The Service's namespace | `ResolvedRefs=False` (`RefNotPermitted`) |
-
-The first is "will the gate area take your airline?"; the second is "will the other airline accept your passengers?". A Route cannot grant itself attachment by adding a `parentRef`.
-
-### Attachment across namespaces
-
-The Gateway lives in `apollo-airlines-apps`. The frontend Route lives in `apollo-airlines-ui` and reaches it by naming the namespace:
+Beyond `RequestRedirect` (used in `09-httproute-https-redirect.yaml`), Gateway API also standardizes path/method matching, header manipulation, and weighted canary backends without vendor annotations. The weighted canary example below is **illustrative only (not an Apollo manifest)**:
 
 ```yaml
-# 07-httproute-frontend.yaml
+# Illustrative only: weighted canary split (not in Apollo11)
+rules:
+  - matches:
+      - path:
+          type: PathPrefix
+          value: /api/bookings
+        method: GET
+    backendRefs:
+      - name: booking
+        port: 8082
+        weight: 90
+      - name: booking-canary
+        port: 8082
+        weight: 10
+```
+
+## Two separate permissions: attachment (`allowedRoutes`) vs. backend access (`ReferenceGrant`)
+
+Cross-namespace Gateway API configurations enforce two distinct trust boundaries—keep them separate:
+
+| Boundary | Controlled by | Lives in | Failure status |
+|---|---|---|---|
+| **May this `HTTPRoute` attach to the `Gateway` listener?** | `Gateway.spec.listeners[].allowedRoutes` (`All`, `Same`, `Selector`) | The `Gateway`'s namespace (`apollo-airlines-apps`) | `Accepted=False` (`NotAllowedByListeners`) |
+| **May this `HTTPRoute` forward to a `Service` in another namespace?** | `ReferenceGrant` (`spec.from` / `spec.to`) | The target `Service`'s namespace (`apollo-airlines-ui`) | `ResolvedRefs=False` (`RefNotPermitted`) |
+
+A Route cannot grant itself permission to bind to a Gateway listener simply by naming it in `parentRefs`, nor can a Route in namespace A silently pull traffic from a Service in namespace B without the target namespace's consent.
+
+### Cross-namespace attachment (`07-httproute-frontend.yaml`)
+
+`Gateway/apollo-gateway` lives in `apollo-airlines-apps`, while `HTTPRoute/frontend` lives in `apollo-airlines-ui`. Because `parentRefs` defaults to the Route's own namespace if `namespace` is omitted, `07-httproute-frontend.yaml` must specify `namespace: apollo-airlines-apps`:
+
+```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/07-httproute-frontend.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
 metadata:
   name: frontend
   namespace: apollo-airlines-ui
@@ -246,16 +275,42 @@ spec:
   parentRefs:
     - name: apollo-gateway
       namespace: apollo-airlines-apps
+  hostnames: ["frontend.apollo.local"]
+  rules:
+    - backendRefs:
+        - name: frontend
+          port: 3000
 ```
 
-Without `namespace`, a `parentRef` means "a Gateway in my own namespace", and the Route would not find `apollo-gateway`. The attachment is permitted by the Gateway's side: both listeners say `allowedRoutes: {namespaces: {from: All}}`. Narrower choices exist: `Same` accepts only the Gateway's own namespace, and `Selector` accepts namespaces carrying a label. `All` is convenient for a lab and loose for a shared cluster.
+Attachment succeeds because both listeners on `apollo-gateway` declare `allowedRoutes.namespaces.from: All`. Changing `from` to `Same` rejects `HTTPRoute/frontend` with `Accepted=False` (`NotAllowedByListeners`). No `ReferenceGrant` is needed for `07-httproute-frontend.yaml` because its `backendRefs` targets `Service/frontend` in its **own** namespace (`apollo-airlines-ui`).
 
-### Backends across namespaces
+### Cross-namespace backends (`01a-referencegrant.yaml` + `08-httproute-cross-ns-refgrant.yaml`)
 
-The frontend Route's backend is the `frontend` Service in `apollo-airlines-ui`, its **own** namespace, so no grant is needed for it. A `ReferenceGrant` is needed only when a Route points at a Service in a *different* namespace from itself. Apollo ships one to show the shape:
+`08-httproute-cross-ns-refgrant.yaml` places `HTTPRoute/frontend-cross-ns` in `apollo-airlines-apps` and points `backendRefs` across the namespace boundary to `Service/frontend` in `apollo-airlines-ui`:
 
 ```yaml
-# 01a-referencegrant.yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/08-httproute-cross-ns-refgrant.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: frontend-cross-ns
+  namespace: apollo-airlines-apps
+spec:
+  parentRefs:
+    - name: apollo-gateway
+  hostnames: ["cross-ns.apollo.local"]
+  rules:
+    - backendRefs:
+        - name: frontend
+          namespace: apollo-airlines-ui
+          port: 3000
+```
+
+For Envoy Gateway to resolve that cross-namespace `backendRef`, the owner of `apollo-airlines-ui` must grant explicit permission via `ReferenceGrant`:
+
+```yaml
+# stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
 kind: ReferenceGrant
 metadata:
   name: apollo-gateway-grant
@@ -271,24 +326,31 @@ spec:
       name: frontend
 ```
 
-Read it as a sentence, with the namespace it lives in as the speaker: *"In `apollo-airlines-ui`, I allow HTTPRoutes from `apollo-airlines-apps` to reference my Service `frontend`."* Three details matter:
+Three design rules govern `ReferenceGrant`:
+1. **Lives in the target namespace (`apollo-airlines-ui`):** Only the owner of the referenced `Service` can grant access to it.
+2. **Scoped by `to.name`:** Naming `frontend` follows least privilege; omitting `name` would expose every `Service` in `apollo-airlines-ui`.
+3. **One-directional and non-transitive:** It permits cross-namespace `backendRefs` only—it does not authorize Gateway attachment or network-level Pod reachability.
 
-- It lives in the namespace being **referenced**, so the owner of the target is the one who consents.
-- `to.name` is optional; leaving it out would allow every Service in that namespace. Naming one Service is the least privilege.
-- It is one-directional and narrow. It never attaches a Route and never gives general access to a namespace.
+## Reading Gateway API status top-down
 
-## Reading status as a chain
-
-| Level | Field | Question it answers |
+| Level | Key status fields | Question it answers |
 |---|---|---|
-| GatewayClass | `Accepted` | Did a controller take responsibility? |
-| Gateway | `Accepted`, `Programmed`, `addresses` | Is it valid? Was it sent to the data plane? Which IP? |
-| Listener | conditions, `attachedRoutes` | Is its certificate reference valid? How many routes attached? |
-| HTTPRoute parent | `Accepted`, `ResolvedRefs` | Did it attach? Do its backends exist and are they permitted? |
+| `GatewayClass` | `Accepted` | Did the Envoy Gateway controller claim `eg`? |
+| `Gateway` | `Accepted`, `Programmed`, `status.addresses` | Is the Gateway valid, translated to Envoy xDS, and assigned a MetalLB IP? |
+| `Gateway.status.listeners[]` | `ResolvedRefs`, `Programmed`, `attachedRoutes` | Is `apollo-tls-secret` valid, and did all expected routes attach (`http=8`, `https=7`)? |
+| `HTTPRoute.status.parents[]` | `Accepted`, `ResolvedRefs`, `observedGeneration` | Did the route attach, and do all `backendRefs` exist and pass `ReferenceGrant` checks? |
 
-Check that `observedGeneration` matches the spec you are reading, or the status may describe an older version. And none of these mean a passenger succeeds: DNS, TLS trust, endpoints, policy and the app remain separate.
+Always compare `metadata.generation` against `status.observedGeneration` (or `parents[].conditions[].observedGeneration`) so you do not read stale status from a previous edit.
 
-Read the chain top-down, because each level depends on the one above. If the GatewayClass is not `Accepted`, no later condition is meaningful. A Route can be `Accepted=True` and `ResolvedRefs=False` at the same time: it attached, but its backend is wrong.
+## Lab: inspect Envoy Gateway, trigger `ResolvedRefs=False`, and run `fault-drill.sh`
+
+Deploy Stage 2 Substage 5 (note: Substage 5 rebuilds `frontend` with `https://` URLs unless images are already built for HTTPS):
+
+```bash
+./stages/stage2/scripts/apply.sh --substage 5
+```
+
+### 1. Inspect GatewayClass, Gateway, auto-provisioned Envoy, and all 8 HTTPRoutes
 
 ```bash
 kubectl get gatewayclass eg
@@ -296,174 +358,225 @@ kubectl get gateway apollo-gateway -n apollo-airlines-apps \
   -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
 kubectl get gateway apollo-gateway -n apollo-airlines-apps \
   -o jsonpath='{range .status.listeners[*]}{.name} attached={.attachedRoutes}{"\n"}{end}'
-kubectl get httproute -A -o wide
+kubectl get httproute -A
+kubectl get deploy,svc,pods -n envoy-gateway-system
 ```
 
-- Expect `Accepted=True` and `Programmed=True` on the Gateway, and the `ADDRESS` column to show a MetalLB IP.
-- `attachedRoutes` is a quick sanity check. Each listener should count all six Routes; a count lower than the Routes you applied points at `allowedRoutes` or a wrong `parentRef`.
+Expected output (generated Envoy resource hash, MetalLB IP, and ages vary per run):
 
-## What the controller creates for you
+```text
+NAME   CONTROLLER                                   ACCEPTED   AGE
+eg     gateway.envoyproxy.io/gatewayclass-controller True       5m
 
-You wrote no Deployment for the proxy, yet one exists. Envoy Gateway creates it when it sees the Gateway:
+Accepted=True (Accepted)
+Programmed=True (Programmed)
+
+http attached=8
+https attached=7
+
+NAMESPACE              NAME                HOSTNAMES                       AGE
+apollo-airlines-apps   booking             ["booking.apollo.local"]        5m
+apollo-airlines-apps   flight              ["flight.apollo.local"]         5m
+apollo-airlines-apps   frontend-cross-ns   ["cross-ns.apollo.local"]       5m
+apollo-airlines-apps   https-redirect      ["redirect.apollo.local"]       5m
+apollo-airlines-apps   identity            ["identity.apollo.local"]       5m
+apollo-airlines-apps   notification        ["notification.apollo.local"]   5m
+apollo-airlines-apps   search              ["search.apollo.local"]         5m
+apollo-airlines-ui     frontend            ["frontend.apollo.local"]       5m
+
+NAME                                         READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/envoy-apollo-airlines-apps   1/1     1            1           5m
+deployment.apps/envoy-gateway                1/1     1            1           5m
+
+NAME                                        TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)                                            AGE
+service/envoy-apollo-airlines-apps-...      LoadBalancer   10.96.174.112   172.18.0.50   80:31204/TCP,443:32041/TCP                         5m
+service/envoy-gateway                       ClusterIP      10.96.51.19     <none>        18000/TCP,18001/TCP,18002/TCP,19001/TCP,9443/TCP   5m
+```
+
+Verify HTTP routing, unmatched-host `404`, `301` `RequestRedirect`, and trusted HTTPS (`--cacert` against `apollo-tls-secret`):
 
 ```bash
-kubectl get deploy,svc,pods -n envoy-gateway-system
 EG_IP=$(kubectl get svc -n envoy-gateway-system \
   -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
   -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')
-echo "$EG_IP"
+
+curl -s -H "Host: booking.apollo.local" "http://${EG_IP}/healthz"
+curl -sI -H "Host: nothing.apollo.local" "http://${EG_IP}/" | head -n 1
+curl -sI -H "Host: redirect.apollo.local" "http://${EG_IP}/" | grep -iE '^(HTTP/|location:)'
+
+CA_FILE=$(mktemp)
+kubectl get secret apollo-tls-secret -n apollo-airlines-apps \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CA_FILE"
+curl -sS --cacert "$CA_FILE" --resolve "booking.apollo.local:443:${EG_IP}" \
+  https://booking.apollo.local/healthz
+rm -f "$CA_FILE"
 ```
 
-The label `gateway.envoyproxy.io/owning-gateway-name=apollo-gateway` is how you find the generated Service, and `verify-tls.sh` uses the same selector. Those objects are owned by the controller: edit the Gateway or `EnvoyProxy`, never the generated Deployment, because the controller will overwrite your change.
+Expected output:
 
-When a Route changes, Envoy Gateway translates it to Envoy's dynamic configuration (xDS) and streams it to the running proxy. The Pods are **not restarted**, which is why adding a Route takes effect in seconds.
-
-## Diagnose `booking.apollo.local`
-
-Work in dependency order: GatewayClass accepted? → Gateway has an address and is `Programmed`? → HTTPS listener valid and route attached? → Route `Accepted` and `ResolvedRefs`? → host, method and path as expected? → Service port exists with ready endpoints? → from the client, does DNS resolve and TLS present the right certificate?
-
-```bash
-kubectl get gatewayclass,gateway -A
-kubectl get httproute -A
-kubectl describe httproute booking -n apollo-airlines-apps | sed -n '/Status:/,$p'
-kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=booking
+```text
+{"status":"ok"}
+HTTP/1.1 404 Not Found
+HTTP/1.1 301 Moved Permanently
+location: https://redirect.apollo.local/
+{"status":"ok"}
 ```
 
-Then test from the client side, which is the only part the cluster cannot report:
-
-```bash
-curl -s  -H "Host: booking.apollo.local" "http://$EG_IP/healthz"
-curl -sI -H "Host: nothing.apollo.local" "http://$EG_IP/" | head -n 1
-curl --cacert <(kubectl get secret apollo-tls-secret -n apollo-airlines-apps -o jsonpath='{.data.tls\.crt}' | base64 -d) \
-  --resolve booking.apollo.local:443:$EG_IP https://booking.apollo.local/healthz
-```
-
-- The first uses the plain listener. The second shows what an unmatched host looks like: Envoy answers with its own 404.
-- The third repeats the trust check from [Ingress and TLS](./ingress-and-tls), now against the Gateway's HTTPS listener.
-
-### Reading failures at the Gateway
-
-| Symptom | Likely cause | Where to look |
-|---|---|---|
-| `kubectl get gateway` says no such resource | CRDs not installed | `kubectl get crd \| grep gateway.networking` |
-| Gateway has no `ADDRESS` | LoadBalancer unfulfilled | MetalLB; the generated Service's `EXTERNAL-IP` |
-| `Programmed=False` | Controller rejected the Gateway | Gateway conditions and `message` |
-| Listener `ResolvedRefs=False` | Certificate Secret missing or malformed | `certificateRefs`, and the Secret in the Gateway's namespace |
-| Route `Accepted=False` | Not allowed to attach, or wrong `parentRef` | `allowedRoutes`; `parentRefs.namespace` |
-| Route `ResolvedRefs=False` | Backend missing, wrong port, or not permitted | Service name and port; `ReferenceGrant` |
-| 404 from Envoy | No Route matched the host or path | `hostnames`, `matches` |
-| 5xx from Envoy | Route matched, but no healthy endpoint | EndpointSlice readiness |
-
-Note one difference from Ingress: a missing certificate Secret is reported on the **listener** as a failed condition, rather than silently falling back to a default certificate. The controller tells you; you just have to read the status.
-
-## Try breaking it
+### 2. Break A: invalid backend port (`9999`) triggers `ResolvedRefs=False`
 
 *Source: `stages/stage2/k8s/substages/05-envoy-gateway/README.md`*
 
-Predict first. Point the frontend Route at a port its Service does not expose:
+Patch `HTTPRoute/frontend` so its `backendRefs` port points to `9999` instead of `3000`:
 
 ```bash
 kubectl patch httproute frontend -n apollo-airlines-ui --type='json' \
-  -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":9999}]'
+  -p='[{"op": "replace", "path": "/spec/rules/0/backendRefs/0/port", "value": 9999}]'
+
 kubectl get httproute frontend -n apollo-airlines-ui \
-  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
-curl -sI -H "Host: frontend.apollo.local" "http://$EG_IP/" | head -n 1
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} ({.reason}: {.message}){"\n"}{end}'
+curl -sI -H "Host: frontend.apollo.local" "http://${EG_IP}/" | head -n 1
 ```
 
-What do you expect? Both the Route and the Service are valid objects, so the Route stays `Accepted=True`. But `ResolvedRefs` turns `False`, because no such Service port exists, and Envoy has no backend to send to: the request fails with a 5xx. Attachment succeeded and resolution failed, which is exactly the distinction in the two-permissions table above.
+Expected output:
 
-Recover by restoring the port, then check that both conditions are `True` and the response is `200`:
+```text
+Accepted=True (Accepted: Route is accepted)
+ResolvedRefs=False (BackendNotFound: Service "frontend" port 9999 not found)
+HTTP/1.1 500 Internal Server Error
+```
+
+Because `parentRef` (`apollo-gateway`) and `allowedRoutes` (`from: All`) are unchanged, `Accepted` remains `True`, while `ResolvedRefs` flips to `False` and Envoy returns `HTTP/1.1 500 Internal Server Error`. Restore port `3000`:
 
 ```bash
 kubectl patch httproute frontend -n apollo-airlines-ui --type='json' \
-  -p='[{"op":"replace","path":"/spec/rules/0/backendRefs/0/port","value":3000}]'
+  -p='[{"op": "replace", "path": "/spec/rules/0/backendRefs/0/port", "value": 3000}]'
+curl -sI -H "Host: frontend.apollo.local" "http://${EG_IP}/" | head -n 1
 ```
 
-A second experiment, optional: change `allowedRoutes.namespaces.from` on the `http` listener to `Same` and re-apply. The frontend Route in `apollo-airlines-ui` should now show `Accepted=False` with `NotAllowedByListeners`, while the Routes in `apollo-airlines-apps` keep working. Set it back to `All` afterwards.
+### 3. Break B: missing `ReferenceGrant` triggers `RefNotPermitted`
 
-## Migrating from Ingress without a flag day
+Delete `01a-referencegrant.yaml` and observe that `cross-ns.apollo.local` breaks while `frontend.apollo.local` (same-namespace backend) stays `200 OK`:
 
-Ingress and Gateway API can run side by side, so you can prove the new path before moving traffic:
+```bash
+kubectl delete -f stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml
 
-1. Inventory every Ingress host, path, TLS Secret, annotation and expected response (including unmatched requests).
-2. Choose an implementation and confirm it supports the features you need.
-3. Install the CRDs and controller alongside the existing Ingress controller.
-4. Create a Gateway on a separate address, convert routes to HTTPRoutes, and translate annotations deliberately.
-5. Check Gateway and Route status.
-6. Replay the same requests against both paths and compare codes, redirects, headers, certificates and backends.
-7. Move DNS, watch, and keep the old path for a rollback window.
-8. Remove the Ingress only when nothing depends on it.
+kubectl get httproute frontend-cross-ns -n apollo-airlines-apps \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} ({.reason}: {.message}){"\n"}{end}'
+curl -sI -H "Host: cross-ns.apollo.local" "http://${EG_IP}/" | head -n 1
+curl -sI -H "Host: frontend.apollo.local" "http://${EG_IP}/" | head -n 1
+```
 
-Apollo's repository takes the short route for a lab: it deletes Traefik first (`kubectl delete ingress --all`, then the Service and DaemonSet) and installs Envoy Gateway second. That is acceptable when nobody depends on the cluster. It is the opposite of what you would do for production, where steps 3 to 7 exist precisely to avoid an outage.
+Expected output:
 
-Annotations deserve care: translate each to a standard field or filter, a documented controller policy, or keep that route on the old controller. Never copy an annotation onto an HTTPRoute and assume it works. `ingress2gateway` produces a starting point, never a finished result.
+```text
+Accepted=True (Accepted: Route is accepted)
+ResolvedRefs=False (RefNotPermitted: Reference to Service apollo-airlines-ui/frontend is not permitted by any ReferenceGrant)
+HTTP/1.1 500 Internal Server Error
+HTTP/1.1 200 OK
+```
 
-| Ingress | Gateway API |
+Restore `ReferenceGrant` and verify recovery:
+
+```bash
+kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml
+kubectl get httproute frontend-cross-ns -n apollo-airlines-apps \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} ({.reason}){"\n"}{end}'
+curl -sI -H "Host: cross-ns.apollo.local" "http://${EG_IP}/" | head -n 1
+```
+
+### 4. Blind troubleshooting drill (`fault-drill.sh`)
+
+To test your diagnostic workflow across all Stage 2 layers without knowing which component broke, run `stages/stage2/scripts/fault-drill.sh`:
+
+```bash
+bash stages/stage2/scripts/fault-drill.sh --list
+bash stages/stage2/scripts/fault-drill.sh --inject --context kind-apollo11
+```
+
+`fault-drill.sh` injects one of four realistic failures (`wrong-selector`, `bad-route-port`, `missing-tls-secret`, or `missing-refgrant`) and prints only the observable symptom and the 5-rung investigation ladder (`Status` → `Events` → `Detail` → `Logs` → `Behavior`). Diagnose and fix the fault manually with `kubectl`, then verify recovery (or cleanly reset):
+
+```bash
+bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11
+# Or abort and restore manifests at any time:
+bash stages/stage2/scripts/fault-drill.sh --restore --context kind-apollo11
+```
+
+## Migrating from Ingress without an outage
+
+| Ingress (`03-traefik-ingress-tls`) | Gateway API (`05-envoy-gateway`) |
 |---|---|
-| `IngressClass` | `GatewayClass` |
-| `spec.tls` | HTTPS listener `tls` |
-| `rules[].host` | `HTTPRoute.hostnames` |
-| path + backend | HTTPRoute `matches` + `backendRefs` |
-| `ingressClassName` | `parentRefs` |
-| Annotations | Typed filters / policy resources |
-| Default backend | Explicit catch-all rule |
+| `IngressClass` | `GatewayClass` (`eg`) |
+| `Ingress.spec.tls` (duplicated per namespace) | `Gateway.spec.listeners[].tls.certificateRefs` (centralized in `apollo-airlines-apps`) |
+| `Ingress.spec.rules[].host` | `HTTPRoute.spec.hostnames` |
+| `rules[].http.paths[].backend.service` | `HTTPRoute.spec.rules[].matches` + `backendRefs` |
+| `ingressClassName` | `HTTPRoute.spec.parentRefs` |
+| Controller-specific annotations | Standard `filters` (`RequestRedirect`) / policy CRDs |
 
-## What it does not promise
+In Stage 2, `apply.sh` deletes Traefik first and installs Envoy Gateway second because it is a single-user lab. In production, install Gateway API CRDs and the new controller alongside your existing Ingress controller on a separate `LoadBalancer` IP, verify `Gateway` and `HTTPRoute` status plus end-to-end responses (`HTTP`, `HTTPS`, `301` redirects), shift DNS, and delete `Ingress` resources only after traffic drains. Never copy Ingress annotations blindly onto an `HTTPRoute`.
 
-Gateway API describes desired traffic handling. It does not provide a controller or proxy, public DNS, a trusted or renewed certificate, ready endpoints, policy enforcement, or a successful booking.
+## What Gateway API does NOT provide
+
+| Boundary | What Gateway API does NOT do | Layer that handles it |
+|---|---|---|
+| **Built-in proxy or data plane** | Installing Gateway API CRDs without a controller creates empty schema definitions with no traffic handling. | Envoy Gateway (`00-envoy-gateway-install.yaml`) |
+| **External IP allocation** | Gateway API does not assign `172.18.0.50` or create cloud load balancers on its own. | MetalLB (`04-metallb`) or AWS LBC NLB ([Stage EKS](../../eks)) |
+| **TLS certificate trust or auto-renewal** | `certificateRefs` reads an existing Secret; it does not sign trusted CA certs or rotate expiring certs. | `generate-certs.sh` locally; `cert-manager` in production |
+| **Backend Pod readiness or DB health** | `HTTPRoute` `Accepted=True` and `ResolvedRefs=True` only validate Service/ReferenceGrant resolution, not Pod `/readyz` or DB health. | `EndpointSlice` + `kubelet` readiness probes |
+| **L3/L4 Pod isolation** | `ReferenceGrant` governs Gateway API object references, not direct Pod-to-Pod IP traffic. | `NetworkPolicy` + enforcing CNI (Stage 8 Calico) |
+
+## Diagnosing Gateway API failures
+
+| Symptom | Status / Layer | First command to run | Fix |
+|---|---|---|---|
+| `the server doesn't have a resource type "gateway"` | CRDs missing | `kubectl get crd \| grep gateway.networking` | Apply `00-envoy-gateway-install.yaml` with `kubectl apply --server-side`. |
+| `Gateway` has no `ADDRESS` | `LoadBalancer` IPAM | `kubectl get svc -n envoy-gateway-system` | Check MetalLB `controller` and `IPAddressPool` (`apollo-pool`). |
+| Listener `ResolvedRefs=False` (`InvalidCertificateRef`) | Missing/bad TLS Secret | `kubectl describe gateway apollo-gateway -n apollo-airlines-apps` | Recreate `apollo-tls-secret` in `apollo-airlines-apps` via `generate-certs.sh`. |
+| Route `Accepted=False` (`NotAllowedByListeners`) | Attachment policy | `kubectl describe httproute <name> -n <ns>` | Match `parentRefs.namespace` and check `Gateway` `allowedRoutes`. |
+| Route `ResolvedRefs=False` (`RefNotPermitted`) | Cross-ns backend grant | `kubectl get referencegrant -A` | Apply `01a-referencegrant.yaml` in the target Service's namespace. |
+| Route `ResolvedRefs=False` (`BackendNotFound`) | Wrong Service name or port | `kubectl describe httproute <name> -n <ns>` | Align `backendRefs[].name` and `port` with the target `Service`. |
+| `HTTP/1.1 404 Not Found` from Envoy | Host/path mismatch | `kubectl get httproute -A` | Verify `HTTPRoute.spec.hostnames` and `matches` rules. |
+| `HTTP/1.1 500` / `503` while conditions are `True` | Empty `EndpointSlice` | `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>` | Debug Service selector and backend Pod `/readyz` probes. |
 
 ## Common misconceptions
 
-- **"Accepted means working."** `Accepted` is about attachment; a wrong backend shows as `ResolvedRefs=False`.
-- **"A ReferenceGrant lets a route attach."** Attachment is `allowedRoutes`.
-- **"Gateway API replaced Ingress."** It replaces the configuration model when you migrate; Ingress still works.
-- **"A Gateway is a proxy."** It is configuration, exactly as an Ingress is. The proxy is the Envoy Deployment the controller creates.
-- **"`EnvoyProxy` is part of Gateway API."** It is an Envoy Gateway extension; another implementation would use a different object.
-- **"A Route in another namespace needs a ReferenceGrant to attach."** Not for attachment. The grant matters only for a backend in another namespace.
-- **"One Gateway per application."** Many teams' Routes can share a Gateway. That sharing is the design.
+- **"`Accepted=True` means requests will succeed."** False. `Accepted` confirms listener attachment; a wrong backend port or missing `ReferenceGrant` reports `ResolvedRefs=False` even while `Accepted=True`.
+- **"`ReferenceGrant` controls whether an `HTTPRoute` can attach to a `Gateway`."** False. Attachment is controlled by `Gateway.spec.listeners[].allowedRoutes`; `ReferenceGrant` only authorizes cross-namespace `backendRefs`.
+- **"Adding a Route restarts the Envoy proxy Pods."** False. Envoy Gateway translates Route changes into Envoy xDS (LDS/RDS/CDS/EDS) and streams them to running Envoy Pods with zero Pod restarts.
+- **"`EnvoyProxy` is a standard Gateway API object."** False. `EnvoyProxy` (`gateway.envoyproxy.io/v1alpha1`) is an Envoy Gateway implementation extension; other Gateway API controllers define their own infrastructure parameter CRDs.
+- **"A Gateway is a running proxy."** False. A `Gateway` is API state in `etcd`; the running proxy is the controller-managed Deployment in `envoy-gateway-system`.
 
-## Check yourself
+## Check your understanding
 
 <details>
-<summary>A route in <code>ui</code> attaches but its backend in <code>apps</code> is refused. Which object fixes it?</summary>
+<summary>1. Why does <code>apollo-gateway</code> report <code>http attached=8</code> and <code>https attached=7</code> when all 8 <code>HTTPRoute</code>s are healthy?</summary>
 
-A `ReferenceGrant` in `apps` allowing HTTPRoutes from `ui` to reference that Service.
+Routes `02`–`08` omit `sectionName` in `parentRefs`, so they attach to both the `http` (`:80`) and `https` (`:443`) listeners. `09-httproute-https-redirect.yaml` (`https-redirect`) sets `sectionName: http` so it binds exclusively to `:80` to issue `301` redirects to `https://`.
 </details>
 
 <details>
-<summary>Route status shows <code>Accepted=True</code> but requests return 5xx. What do you check?</summary>
+<summary>2. A route in <code>apollo-airlines-ui</code> attaches to <code>apollo-gateway</code> in <code>apollo-airlines-apps</code>, while a separate route in <code>apollo-airlines-apps</code> forwards to <code>Service/frontend</code> in <code>apollo-airlines-ui</code>. Which one requires a <code>ReferenceGrant</code>?</summary>
 
-`ResolvedRefs` and the backend Service port and endpoints. Attachment and backend resolution are separate.
+Only the second (`08-httproute-cross-ns-refgrant.yaml`), because its `backendRefs` crosses from `apollo-airlines-apps` into `apollo-airlines-ui`. `07-httproute-frontend.yaml` lives in `apollo-airlines-ui` and targets `Service/frontend` in its own namespace, so its cross-namespace `parentRef` needs `allowedRoutes` permission on the Gateway, not a `ReferenceGrant`.
 </details>
 
 <details>
-<summary>Why does the frontend Route set <code>namespace: apollo-airlines-apps</code> in its <code>parentRef</code>, but the others do not?</summary>
+<summary>3. You delete <code>apollo-tls-secret</code> in <code>apollo-airlines-apps</code> while Envoy Gateway is running. How does Envoy Gateway's failure signal differ from Traefik Ingress?</summary>
 
-The frontend Route is in <code>apollo-airlines-ui</code> while the Gateway is in <code>apollo-airlines-apps</code>. A <code>parentRef</code> without a namespace means the Route's own namespace, so the other Routes, which sit beside the Gateway, can omit it.
+Traefik Ingress falls back silently to `TRAEFIK DEFAULT CERT` with no error condition on the `Ingress` status. Envoy Gateway reports `ResolvedRefs=False` (`InvalidCertificateRef`) directly on the `Gateway`'s `https` listener status, while the `:80` `http` listener continues serving HTTP 200.
 </details>
 
 <details>
-<summary>You change a Route and nothing happens. Which observable fact tells you whether the controller saw your change?</summary>
+<summary>4. You inspect the running Envoy proxy Pod's static <code>--config-yaml</code> and see only listener <code>19001</code>, yet <code>curl</code> succeeds on port <code>80</code>. Why?</summary>
 
-The Route's status <code>observedGeneration</code>. If it is lower than <code>metadata.generation</code>, the controller has not yet processed the latest spec, and every condition you are reading describes the previous version.
+`19001` is the static admin/stats listener in the Envoy bootstrap config. Data-plane listeners (`:80` / `:443`) are pushed dynamically over the bidirectional xDS **LDS (Listener Discovery Service)** stream after Envoy connects to the `envoy-gateway` controller.
 </details>
 
-<details>
-<summary>Why does <code>ReferenceGrant</code> live in the namespace of the Service rather than the namespace of the Route?</summary>
-
-Because it is the owner of the referenced thing who must consent. If the Route's author could write the grant, they could grant themselves access to anyone's Service, and the check would mean nothing.
-</details>
-
-<details>
-<summary>The Gateway's TLS certificate Secret is deleted. What differs from the Traefik behaviour?</summary>
-
-Traefik keeps serving but presents its default certificate, with no failure visible in Kubernetes objects. Envoy Gateway reports the missing reference on the listener's status, so the failure is visible to `kubectl`. What a client sees on the wire depends on the implementation, which is why you read the status.
-</details>
-
-## Where this leads
-
-Networking gets requests to a Pod. Stage 3 deals with what those Pods keep: storage that outlives them.
+You now have the full Stage 2 networking progression from Pod CNI and `ClusterIP` to MetalLB and Envoy Gateway (`05-envoy-gateway`), which remains the canonical edge stack from Stage 3 onward. Continue to [Stage 2 walkthrough](../../stage-2) or move into [Stage 3: Mission Data](../../stage-3) to add persistent storage for Apollo's databases and Redis.
 
 ## References
 
-- [Gateway API overview](https://kubernetes.io/docs/concepts/services-networking/gateway/) · [Resource model](https://gateway-api.sigs.k8s.io/docs/concepts/api-overview/) · [Migrating from Ingress](https://gateway-api.sigs.k8s.io/guides/getting-started/migrating-from-ingress/) · [Troubleshooting](https://gateway-api.sigs.k8s.io/docs/concepts/troubleshooting/) · [ReferenceGrant](https://gateway-api.sigs.k8s.io/api-types/referencegrant/) · [Envoy Gateway](https://gateway.envoyproxy.io/docs/)
+- [Kubernetes Documentation: Gateway API](https://kubernetes.io/docs/concepts/services-networking/gateway/)
+- [Gateway API Specification: API Overview & Resource Model](https://gateway-api.sigs.k8s.io/concepts/api-overview/)
+- [Gateway API Specification: ReferenceGrant](https://gateway-api.sigs.k8s.io/api-types/referencegrant/)
+- [Gateway API Specification: Migrating from Ingress](https://gateway-api.sigs.k8s.io/guides/getting-started/migrating-from-ingress/)
+- [Envoy Gateway Documentation](https://gateway.envoyproxy.io/docs/)

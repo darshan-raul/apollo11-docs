@@ -1,13 +1,13 @@
 ---
-title: "Stage 7 — Orbital Maneuvering: Autoscaling & Scheduling"
-description: "Measure search first, then add a Redis cache, CPU-based HPA scaling and read-only VPA advice, and understand why each one needs what earlier stages built."
+title: "Stage 7 — Orbital Maneuvering: Performance, Caching & Autoscaling"
+description: "Measure search first, then add a Redis cache-aside layer, CPU-based HPA scaling (with Stage 4 placement inherited into Helm), and read-only VPA advice, and understand why each needs what earlier stages built."
 sidebar_label: "Stage 7: Orbital (Scaling)"
 ---
 
 # Stage 7: Orbital Maneuvering
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage7`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage7`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the Stage 6 chart, including its observability stack, on the `kind-apollo11` cluster (two workers needed for Step 6). Tear down Stage 6 first. Namespace for this stage's changes: `apollo-airlines-apps`. Step 3 needs [k6](https://grafana.com/docs/k6/latest/) installed.
 - Concepts behind this stage: [Measurement before optimization](./learn/scaling/measurement-baseline) · [Cache-aside](./learn/scaling/cache-aside) · [Horizontal Pod Autoscaling](./learn/scaling/hpa) · [VPA and capacity planning](./learn/scaling/vpa-and-capacity) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling)
 :::
@@ -33,8 +33,8 @@ Stage 7 fixes these in a fixed order: **measure first, then cache, then scale ou
 | Pod CPU numbers for Kubernetes | None (`kubectl top` fails) | **metrics-server** v0.8.1 in `kube-system` | The `metrics.k8s.io` API the HPA reads |
 | Number of search Pods | Fixed per environment | **HPA** `search-hpa`: CPU target 70%, chart default 2–10, dev 1–3, prod 3–20 at 60% | Replicas follow load: more in a spike, fewer when quiet |
 | Right-sizing requests | Stage 4 guess, never revisited | **VPA** `search-vpa` with `updateMode: "Off"` (staging/prod only) | Recommendations from real usage, applied by a person |
-| Where search Pods land | Topology spread (from Stage 4) | + toleration for `workload=search:NoSchedule` + *preferred* node affinity for `apollo11.io/search-pool=dedicated` | Search can use a dedicated node pool without depending on it |
-| Priority classes | Defined since Stage 4 | Same classes, now set per service in values | Booking and search are `apollo-airlines-app-critical`; notification is `apollo-airlines-app-low` |
+| Where search Pods land | Scheduling policy defined in Stage 4 (chart used `ScheduleAnyway` in Stages 5–6) | **Inherited from Stage 4** into Helm `values.yaml`: `workload=search:NoSchedule` toleration, soft `nodeAffinity` (`apollo11.io/search-pool=dedicated`), and `DoNotSchedule` spread (`nodeTaintsPolicy: Honor`) | HPA scale-out replicas distribute deterministically across workers without untolerated control-plane taints blocking them |
+| Priority classes | Defined since Stage 4 | **Inherited from Stage 4** into Helm `values.yaml`: booking and search are `apollo-airlines-app-critical`; notification is `apollo-airlines-app-low` | If HPA scale-out fills worker nodes, critical services preempt low-priority ones |
 
 ## What's in the folder
 
@@ -48,19 +48,34 @@ Stage 7 fixes these in a fixed order: **measure first, then cache, then scale ou
 | `helm/apollo11/templates/autoscaling/search-hpa.yaml` | The HPA | New |
 | `helm/apollo11/templates/autoscaling/search-vpa.yaml` | The VPA, `Off` mode | New |
 | `helm/apollo11/templates/autoscaling/metrics-server-install.yaml`, `vpa-install.yaml` + `bundles/` | metrics-server v0.8.1 (with kind's `--kubelet-insecure-tls`); VPA 1.7.0 recommender and updater, no admission webhook | New |
-| `helm/apollo11/templates/apps/search.yaml` | + `CACHE_ENABLED`, `REDIS_URL`, toleration, node affinity; topology spread now from values | Changes Stage 6's |
-| `helm/apollo11/values.yaml` | + `redis.url`, `redis.cache.ttlSeconds`, `autoscaling`, `vpa`, `priorityClasses` names/values, search scheduling | Extends Stage 6's |
+| `helm/apollo11/templates/apps/search.yaml` | + `CACHE_ENABLED`, `REDIS_URL`, and Stage 4's `search` placement policy (`tolerations`, `nodeAffinity`, `topologySpreadConstraints`) wired from `values.yaml` | Changes Stage 6's |
+| `helm/apollo11/values.yaml` | + `redis.url`, `redis.cache.ttlSeconds`, `autoscaling`, `vpa`, `priorityClasses` names/values, preserved Stage 4 `search` placement policy | Extends Stage 6's |
 | `helm/apollo11/values-dev.yaml` / `values-prod.yaml` | Dev: HPA 1–3, VPA off. Prod: HPA 3–20 at 60%, VPA on | Extends Stage 6's |
 | `overlays/dev/kustomization.yaml` | Same dev changes for the Kustomize path: patches the HPA to 1–3 and deletes the VPA | Extends Stage 6's |
 | `k6/search.js`, `k6/README.md` | The search benchmark and its procedure | New |
 | `scripts/apply.sh` | Installs metrics-server (and VPA outside dev) before the chart | Extends Stage 6's |
 | `scripts/scaling-lab.sh` | Real load → HPA scale-out across workers → scale-in, then restores everything | New |
+| `../../learner-work/stage7/` | Author-Before-Bootstrap `search-hpa.yaml` (`autoscaling/v2`) lab | Offline authoring practice before bootstrapping |
 | — | `signals-lab.sh`, `slo-lab.sh`, `select-signals.py` | Removed: the observability stack now installs in one go |
 
 ## Walkthrough
 
 ```bash
 export KUBE_CONTEXT=kind-apollo11
+```
+
+### Practice before bootstrapping (`learner-work/stage7/`)
+
+Before deploying Stage 7, author `search-hpa.yaml` (`autoscaling/v2`, `minReplicas: 2`, `maxReplicas: 10`, CPU target `70%`, asymmetric `scaleUp`/`scaleDown` behavior) offline in [`learner-work/stage7/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage7/README.md) and compare it against the chart render:
+
+```bash
+mkdir -p learner-work/stage7/work
+cp learner-work/stage7/starter/*.yaml learner-work/stage7/work/
+# Edit learner-work/stage7/work/search-hpa.yaml
+bash learner-work/stage7/check.sh
+bash learner-work/stage7/check.sh --solution
+helm template apollo11 stages/stage7/helm/apollo11 \
+  -s templates/autoscaling/search-hpa.yaml | diff -u - learner-work/stage7/work/search-hpa.yaml || true
 ```
 
 ### Step 1: Deploy, and see what's new in the cluster
@@ -72,13 +87,13 @@ kubectl top pods -n apollo-airlines-apps -l app=search        # works now
 kubectl get hpa search-hpa -n apollo-airlines-apps
 ```
 
-- **What happens:** [`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/scripts/apply.sh) installs the Stage 6 stack as before, plus metrics-server. In dev it skips the VPA bundle. The HPA starts reporting `TARGETS` like `3%/70%` within about 30 s.
+- **What happens:** [`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/scripts/apply.sh) installs the Stage 6 stack as before, plus metrics-server. In dev it skips the VPA bundle. The HPA starts reporting `TARGETS` like `3%/70%` within about 30 s.
 - **What metrics-server is:** a small cluster add-on that collects CPU and memory from each kubelet and serves them as the `metrics.k8s.io` API. `kubectl top` and the HPA both read it.
 - **Why not use Prometheus for this?** Prometheus (Stage 6) is for people and alerts. The HPA reads the standard resource-metrics API, which metrics-server provides. Two consumers, two purposes.
 
 ### Step 2: Read the cache-aside code
 
-[`search/main.go`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/code/search/main.go), trimmed:
+[`search/main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/code/search/main.go), trimmed:
 
 ```go
 cacheKey := fmt.Sprintf("search:%s:%s:%s", origin, destination, date)   // same 3 inputs = same answer
@@ -108,7 +123,7 @@ c.Header("X-Cache", "MISS")
 
 ### Step 3: Measure the baseline before turning the cache on
 
-A change is only "better" against a measured "before". The [k6 README](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/k6/README.md) holds the full procedure, with a trap that restores everything on exit. Its core:
+A change is only "better" against a measured "before". The [k6 README](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/k6/README.md) holds the full procedure, with a trap that restores everything on exit. Its core:
 
 ```bash
 NS=apollo-airlines-apps
@@ -123,7 +138,7 @@ BASE_URL=http://localhost:18083 EXPECT_CACHE=off \
   k6 run --summary-export baseline-summary.json stages/stage7/k6/search.js
 ```
 
-What [`search.js`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/k6/search.js) holds fixed:
+What [`search.js`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/k6/search.js) holds fixed:
 
 ```js
 const ROUTES = [['BOM','SIN'], ['SIN','BOM'], ['DEL','DXB'], ['DXB','DEL'], ['BOM','LHR'], ['DEL','JFK']];
@@ -177,7 +192,7 @@ What the cache costs, so you know it when you see it:
 
 ### Step 5: Read the HPA, and why it needs Stages 4 and 6
 
-An **HPA** (HorizontalPodAutoscaler) is a controller that changes a Deployment's replica count to keep a metric near a target. [`search-hpa.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/helm/apollo11/templates/autoscaling/search-hpa.yaml):
+An **HPA** (HorizontalPodAutoscaler) is a controller that changes a Deployment's replica count to keep a metric near a target. [`search-hpa.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/helm/apollo11/templates/autoscaling/search-hpa.yaml):
 
 ```yaml
 kind: HorizontalPodAutoscaler
@@ -201,6 +216,7 @@ spec:
 ```
 
 ```bash
+kubectl explain horizontalpodautoscaler.spec.behavior
 kubectl describe hpa search-hpa -n $NS | sed -n '/Metrics:/,/Events:/p'
 kubectl get deploy search -n $NS -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
 ```
@@ -221,38 +237,38 @@ watch -n3 "kubectl get hpa search-hpa -n apollo-airlines-apps; kubectl get pods 
 bash stages/stage7/scripts/scaling-lab.sh run
 ```
 
-[`scaling-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/scripts/scaling-lab.sh) does, in order:
+[`scaling-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/scripts/scaling-lab.sh) does **not** label or taint any worker node during `run`; instead, it relies on Stage 4's `search` placement rules preserved in `values.yaml` and does, in order:
 
-1. Labels one worker `apollo11.io/search-pool=dedicated` and taints it `workload=search:NoSchedule`, then recreates the search Pods.
-2. Lowers the HPA target to 10% and the scale-down window to 30 s, so a laptop can show it quickly. It records the originals first.
-3. Starts a `search-load` Deployment: four Pods making real HTTP searches. No faked CPU.
-4. Waits for replicas to rise above `minReplicas`, and checks they span at least two workers.
-5. Deletes the load and waits for scale-in back to `minReplicas`.
-6. On exit, even after a failure, restores the HPA and removes the label, taint and load. If it was killed: `bash stages/stage7/scripts/scaling-lab.sh cleanup`.
+1. Verifies at least two `node-role=worker` nodes exist (needed by Stage 4's `DoNotSchedule` topology spread) and that `metrics-server` is returning data.
+2. Saves `search-hpa`'s original target/window in annotations and patches it temporarily to `10%` CPU target and a `30s` scale-down window so a laptop run demonstrates scaling quickly.
+3. Deploys `search-load` (`4` replicas running `wget` loops against `http://search:8083/api/search`) to generate real HTTP load.
+4. Waits for `search` replicas to rise above `minReplicas`, verifying scale-out across workers.
+5. Deletes `search-load` and waits for scale-in back to `minReplicas`.
+6. On exit (`cleanup`), restores `search-hpa` and deletes `search-load` (and defensively clears any leftover manual `workload=search:NoSchedule` taint or `apollo11.io/search-pool` label). If killed mid-run: `bash stages/stage7/scripts/scaling-lab.sh cleanup`.
 
-The search scheduling rules, from `values.yaml`:
+The inherited Stage 4 `search` scheduling rules carried into Stage 7's `values.yaml`:
 
 ```yaml
-tolerations:                         # permission to run on the tainted node, not an instruction to
+tolerations:                         # permission to run on a dedicated tainted node if an operator adds one
   - {key: workload, operator: Equal, value: search, effect: NoSchedule}
 affinity:
   nodeAffinity:
-    preferredDuringSchedulingIgnoredDuringExecution:   # soft: raises the node's score
+    preferredDuringSchedulingIgnoredDuringExecution:   # soft: raises a dedicated node's score
       - weight: 100
         preference: {matchExpressions: [{key: apollo11.io/search-pool, operator: In, values: [dedicated]}]}
-topologySpreadConstraints:           # Stage 7 strengthens Stage 4's soft spread
+topologySpreadConstraints:           # preserved from Stage 4's search-dep.yaml into Helm values
   - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, nodeTaintsPolicy: Honor}
 ```
 
-- **What you see:** `TARGETS` climbs above 10%, `REPLICAS` goes 1 → 3, the new Pods land on *both* workers, then it drops back to 1.
-- **Why both workers:** the taint keeps *other* workloads off the dedicated node. The toleration only *allows* search there. Preferred affinity makes that node score higher, and topology spread pushes replicas apart. Affinity remains a preference, but the spread is now a hard constraint. Search can remain Pending when eligible placement would exceed `maxSkew: 1`; inspect events rather than assuming spare capacity is usable.
-- **Why this placement matters only now:** with a fixed replica count, placement was decided once. With an HPA, the scheduler places new Pods during every spike.
-- **Watch out:** the HPA changes a number, it doesn't create capacity. If nodes are full, extra Pods stay `Pending` with `Insufficient cpu`, as in Stage 4.
+- **What you see:** `TARGETS` climbs above 10%, `REPLICAS` goes 1 → 3, the new Pods land across *both* workers, then it drops back to 1.
+- **Why both workers:** Stage 4's `topologySpreadConstraints` (`maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`) pushes scaled-out replicas evenly across the two workers while excluding the untolerated control-plane node from skew calculations. If an operator later isolates a node pool with `workload=search:NoSchedule` and `apollo11.io/search-pool=dedicated`, `search` can use it without depending on it.
+- **Why this placement policy matters here:** with a fixed replica count, placement was decided once. With an HPA, the scheduler places new Pods during every spike.
+- **Watch out:** the HPA changes a number, it doesn't create capacity. If nodes are full or `maxSkew: 1` cannot be met, extra Pods stay `Pending` (`Insufficient cpu` or spread constraints), as in Stage 4.
 - **Priority:** search and booking run as `apollo-airlines-app-critical`, notification as `apollo-airlines-app-low`. When a scale-out has no room left, the scheduler can evict low-priority Pods to make room for critical ones.
 
 ### Step 7: VPA: advice on requests, not action
 
-A **VPA** (VerticalPodAutoscaler) watches a workload's real CPU and memory use and recommends requests. Dev turns it off, so render it for staging:
+A **VPA** (VerticalPodAutoscaler) watches a workload's real CPU and memory use and recommends requests. Dev turns it off, so render it for staging (and inspect the VPA schema with `kubectl explain verticalpodautoscaler.spec` on a cluster with the VPA CRD installed, such as `staging`):
 
 ```bash
 C=stages/stage7/helm/apollo11
@@ -325,7 +341,7 @@ soft-spread example remains unchanged.
 
 For Redis outage/recovery, stale seat counts, concurrent misses, and the required
 staging VPA recommendation exercise, follow the pinned
-[PERFORMANCE.md](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage7/PERFORMANCE.md).
+[PERFORMANCE.md](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/PERFORMANCE.md).
 Dev skips VPA. Tear dev down before installing staging; require nonempty lower,
 target and upper recommendations while update mode stays `Off`. These staging
 steps were not rerun in the October 22 verification pass.
@@ -376,7 +392,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | Unit of deployment | Compose service | Bare Pod | Deployment | Deployment | + StatefulSet | Same | Helm release | + observability | Same |
 | Recovery | `restart:` | None | ReplicaSet | Same | Same | + probes restart / drain | + Argo CD self-heal | Same | Same |
 | Service discovery | Docker DNS | Pod IP | Service + DNS | + cross-namespace DNS | + headless Services | Same | Same | + ServiceMonitors | Same |
-| Entry point | `ports:` | `port-forward` | NodePort | DNS → NodePort → Traefik + TLS → MetalLB → Envoy Gateway API | Envoy Gateway | Same | Same | + `grafana.apollo.local` | Same |
+| Entry point | `ports:` | `port-forward` | `ClusterIP` + `port-forward` | DNS → NodePort → Traefik + TLS → MetalLB → Envoy Gateway API | Envoy Gateway | Same | Same | + `grafana.apollo.local` | Same |
 | Config / secrets | `environment:` | Inline | ConfigMap / Secret | Same | Same | Same | Rendered from values | + `observability:` | + `autoscaling:`, `vpa:`, `redis.cache` |
 | Data | Named volume | — | `emptyDir` | `emptyDir` | PVCs | Same | Same | + telemetry PVCs | + Redis as search cache |
 | Health checks | Compose healthcheck | None | Liveness + readiness | Same | Same | Startup / liveness / readiness | Same | + SLO and alerts | Search readiness reports cache state |
@@ -390,7 +406,7 @@ The [troubleshooting page](./troubleshooting) has more.
 ```bash
 pkill -f 'port-forward' || true
 kubectl get hpa,deploy -n apollo-airlines-apps        # HPA present, no search-load
-bash stages/stage7/scripts/verify.sh --mode helm --env dev    # optional: the full automated check
+bash stages/stage7/scripts/verify.sh --mode helm --env dev    # 227/227 Helm/dev checks (216/216 Kustomize/dev; non-root 10001/101; staging 211/211 on 2026-08-25)
 bash stages/stage7/scripts/teardown.sh --purge
 kubectl get ns | grep apollo                          # nothing
 ```

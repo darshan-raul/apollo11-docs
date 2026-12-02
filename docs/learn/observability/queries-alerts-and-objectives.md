@@ -7,125 +7,314 @@ description: "PromQL patterns, alert rules that notify rather than repair, and S
 
 *Stage 6 · Mission Operations*
 
-**You will be able to:** write the three core queries, say what an alert does and does not do, and compute an error budget.
+:::info[What you will learn]
+- Write and dissect the three core RED PromQL queries (**Rate**, **Errors**, **Duration**) against Apollo11's metrics.
+- Trace the full alerting pipeline from `PrometheusRule` evaluation (`inactive → pending → firing`) to **Alertmanager** grouping, silencing, and webhook delivery.
+- Define Apollo Airlines' **99.5% booking availability SLI, SLO, and error budget** — including why 4xx responses are excluded and why zero traffic must not report 100% availability.
+- Explain how **recording rules** and **multi-window burn-rate alerts** (`5m` + `1h` at `14.4×`) eliminate both alert fatigue and slow detection.
+:::
 
-Raw samples sitting in a database do not help at 3 a.m. You need to turn them into answers ("how many bookings are failing?"), into a notification when something is wrong, and into an agreed definition of "good enough" so teams can decide whether to ship risky changes or fix reliability.
+## Why Running Pods still break the booking availability SLO
 
-## Queries, alerts and objectives
+Metrics stored in Prometheus TSDB are passive. At 03:00 UTC, if `flight` scales to zero or starts returning connection errors, `POST /api/bookings` immediately returns HTTP `502 Bad Gateway` to every passenger — even while `booking` Pods stay `1/1 Running` and pass `/healthz/ready` (because `booking-db` is still reachable).
 
-**Queries** ask questions of stored data. **Alerts** are queries that run continuously and tap a human on the shoulder. **Objectives** are promises about how good service should be, measured by those same queries.
+Without structured queries, alerting rules, and a reliability objective:
 
-### Three core PromQL patterns
+- Operators either page on raw noise (a single 1-second blip wakes someone up) or miss real passenger impact (Pod health looks green while bookings fail).
+- Product and platform teams have no shared, quantitative rule for deciding when to keep shipping features versus pausing releases to pay down reliability debt.
+
+## RED queries, alert state transitions, and multi-window burn rates
+
+### 1. The three core RED PromQL patterns
+
+Every Apollo backend service exposes `http_requests_total` and `http_request_duration_ms_bucket`, enabling the **RED** method (Rate, Errors, Duration):
 
 ```promql
-rate(http_requests_total{service="booking",status="200"}[5m])          # requests per second
+# 1. Rate — requests per second to booking by status code over 5m
+sum by (status) (rate(http_requests_total{service="booking"}[5m]))
 
-sum(rate(http_requests_total{service="booking",status=~"5.."}[5m]))
-  / sum(rate(http_requests_total{service="booking"}[5m])) * 100        # error percentage
+# 2. Error ratio — 5xx fraction per service (clamp_min prevents divide-by-zero)
+sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+  / clamp_min(sum by (service) (rate(http_requests_total[5m])), 0.001)
 
-histogram_quantile(0.99, sum by(le) (rate(http_request_duration_ms_bucket{service="booking"}[5m])))   # p99 latency
+# 3. Duration — p95 latency in milliseconds across all booking replicas
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_ms_bucket{service="booking"}[5m])))
 ```
 
-### Alerts notify; they do not repair
+### 2. Alert lifecycle: alerts notify, they do not repair
 
-An alert rule evaluates a query on a schedule. When the condition has held for the `for` duration, Prometheus fires the alert to Alertmanager, which routes it to Slack or a pager. Nothing is scaled or restarted. The `for` delay stops momentary spikes from waking someone.
+Prometheus evaluates every `PrometheusRule` group on its `interval` (`30s` in Stage 6). An alerting rule transitions through three states:
 
-```yaml
-- alert: BookingErrorRateHigh
-  expr: sum(rate(http_requests_total{service="booking",status=~"5.."}[5m])) / sum(rate(http_requests_total{service="booking"}[5m])) > 0.05
-  for: 2m
-  labels: {severity: warning}
+```mermaid
+stateDiagram-v2
+  [*] --> Inactive: "expr returns empty vector"
+  Inactive --> Pending: "expr returns >= 1 series"
+  Pending --> Inactive: "expr clears before 'for' elapses"
+  Pending --> Firing: "condition holds for >= 'for' duration"
+  Firing --> Inactive: "expr clears (Alertmanager sends 'resolved')"
 ```
 
-An alert moves through `inactive → pending → firing`.
+Once **firing**, Prometheus pushes the alert payload to **Alertmanager** (`alertmanager.apollo-observability:9093`). Alertmanager handles **deduplication**, **grouping** (`group_by: [alertname, namespace]`), **silencing** (temporarily suppressing notifications during maintenance without disabling the rule), and **routing** to receivers (the local `alert-receiver:8080` webhook in Stage 6, or PagerDuty/Slack in production).
 
-## SLI, SLO and error budget
+Crucially, **neither Prometheus nor Alertmanager repairs workloads**: they never restart Pods, roll back Deployments, or scale replicas. They notify humans (or external automation) with evidence.
 
-Three terms turn "reliable" into numbers:
+### 3. SLI, SLO, error budget, and multi-window burn rate
 
-| Term | Meaning | Apollo booking |
+Apollo Airlines defines a request-based availability objective for booking creation (`POST /api/bookings`):
+
+| Concept | Definition | Apollo11 Stage 6 specification |
 |---|---|---|
-| **SLI** (indicator) | The measured quantity | Good ÷ eligible `POST /api/bookings`. Eligible = responses that are 2xx or 5xx. **4xx are excluded** because they are caller mistakes (wrong password), not service failures |
-| **SLO** (objective) | The target for the SLI | 99.5% over 28 days |
-| **Error budget** | The allowed failure | 0.5% of eligible requests. Remaining = `1 − error_ratio / 0.005`, which can go negative |
+| **SLI** (Service Level Indicator) | Ratio of bad (or good) events to eligible events | `5xx / (2xx + 5xx)` on `POST /api/bookings`. **4xx responses are excluded** because expired JWTs (`401`), invalid UUIDs (`400`), or sold-out flights (`409`) are caller/business outcomes, not service failures. |
+| **SLO** (Service Level Objective) | Target reliability over a rolling compliance window | **99.5%** successful eligible booking creations over **28 days** |
+| **Error budget** | Maximum permitted failure fraction | `1 - 0.995 = 0.005` (**0.5%**). Remaining budget = `1 - error_ratio / 0.005`. Can go **negative** if overspent (never clamped to 0). |
+| **Burn rate** | Speed of budget consumption relative to the sustainable 28-day rate | `1×` consumes 100% of the budget in 28 days. **`14.4×`** consumes 2% of the 28-day budget in 1 hour (100% in ~46.7 hours). |
 
 ```mermaid
 flowchart LR
-  SLI --> SLO[99.5%] --> Budget[0.5% budget] --> Use{budget healthy?}
-  Use -->|yes| Ship[take rollout risk]
-  Use -->|no| Fix[invest in reliability]
+  SLI["SLI: 5xx / (2xx + 5xx)<br/>on POST /api/bookings"] --> SLO["SLO: 99.5% over 28d"]
+  SLO --> Budget["Error Budget: 0.5%<br/>Remaining = 1 - ratio/0.005"]
+  Budget --> Gate{"Remaining budget > 0?"}
+  Gate -- "Yes" --> Ship["Ship features &<br/>normal rollout velocity"]
+  Gate -- "No (<= 0)" --> Freeze["Prioritize reliability,<br/>root-cause fixes, load tests"]
 ```
 
-The budget makes a trade-off explicit: while it is healthy, take risks and ship faster; once it is spent, prioritise reliability.
+#### Why multi-window burn-rate alerting (`5m` AND `1h` at `14.4×`)
 
-*Source: the `PrometheusRule` records `apollo:booking_error_ratio:{5m,1h,28d}` and `apollo:booking_error_budget_remaining:28d`. The alert `ApolloBookingErrorBudgetBurn` fires when both a short and a long window burn the budget faster than 14.4 times the allowed rate for two minutes.*
+Alerting on a static threshold like `error_ratio > 0.05` either pages too late on slow leaks or flaps on brief spikes. Alerting on `apollo:booking_error_ratio:5m > (14.4 * 0.005) and apollo:booking_error_ratio:1h > (14.4 * 0.005)` (which is `> 7.2%` error rate) for `2m` combines two complementary protections:
 
-## Recording rules and burn rate
+- **The `1h` window** ensures the incident has consumed enough budget to justify waking an on-call engineer.
+- **The `5m` window** ensures the outage is *still active right now*, so the alert resolves within minutes of recovery instead of continuing to fire for an hour after `flight` is restored.
 
-Two more ideas turn the SLO from a definition into something Prometheus watches.
+### What `PrometheusRule` and Alertmanager do NOT do
 
-**Recording rules** save a query's answer as a new, named series. The booking error ratio is a long expression, and it is needed in three windows, on dashboards and in alerts. A recording rule evaluates it every 30 seconds and stores the result under a name:
+Separating the **control/configuration path** (`PrometheusRule` and `Probe` CRs → Prometheus Operator → `prometheus-apollo` reload) from the **evaluation and notification path** (Prometheus rule engine → Alertmanager `/api/v2/alerts` → webhook `alert-receiver:8080`) clarifies the exact boundary of alerting:
 
-```yaml
-# PrometheusRule apollo-services, group apollo.booking-slo (trimmed)
-- record: apollo:booking_error_ratio:5m          # level:metric:window naming
-  expr: |
-    (sum(rate(http_requests_total{service="booking",method="POST",path="/api/bookings",status=~"5.."}[5m])) or vector(0))
-    / sum(rate(http_requests_total{service="booking",method="POST",path="/api/bookings",status=~"2..|5.."}[5m]))
-- record: apollo:booking_error_budget_remaining:28d
-  expr: 1 - apollo:booking_error_ratio:28d / 0.005
-```
+| Component / mechanism | What it DOES | What it does NOT do |
+|---|---|---|
+| **`PrometheusRule` CR** | Evaluates PromQL expressions on `interval: 30s` and transitions alerts `inactive → pending → firing` | Does **not** restart Pods, scale replicas, roll back Deployments, or repair outages |
+| **Alertmanager (`v0.28.1`)** | Deduplicates, groups (`group_by`), silences, and routes alert payloads to receivers (`alert-receiver:8080`) | Does **not** evaluate PromQL expressions or query Prometheus TSDB |
+| **Alertmanager Silence** | Suppresses outbound notifications for matching alert labels during a bounded maintenance window | Does **not** disable `PrometheusRule` evaluation in Prometheus (alerts still appear in `/api/v1/alerts`) |
+| **`Probe` CR (`blackbox-internal` / `blackbox-edge`)** | Directs Prometheus to scrape Blackbox Exporter (`blackbox:9115`) for synthetic HTTP/TLS checks | Does **not** replace request-based SLOs (`POST /api/bookings` burn rate measures real passenger outcomes) |
+| **`scripts/slo-lab.sh`** | Exercises burn-rate transitions (`pending → firing → resolved`) over a 150-second synthetic outage | Does **not** certify a 28-day production SLO compliance report |
 
-- **Why:** the expensive expression is computed once, everyone uses the same definition, and the alert reads a simple series.
-- **`or vector(0)`:** with no failures, the 5xx part would be an empty result. This turns it into 0 so the ratio still exists.
+## Anatomy of Apollo's PrometheusRule and Alertmanager config
 
-**Burn rate** is how fast you are using the budget, compared with the speed that would use it up exactly at the end of the window. A burn rate of 1 spends the 0.5% budget in exactly 28 days. A burn rate of 14.4 spends it in about two days.
+### 0. Schema discovery for `PrometheusRule` and `Probe`
 
-```yaml
-- alert: ApolloBookingErrorBudgetBurn
-  expr: apollo:booking_error_ratio:5m > (14.4 * 0.005)
-    and apollo:booking_error_ratio:1h > (14.4 * 0.005)
-  for: 2m
-```
-
-- **Why two windows:** the 1-hour window proves the problem is big enough to matter, and the 5-minute window proves it is still happening. Either alone is worse: 1h by itself keeps firing long after a fix, and 5m by itself pages on every blip.
-- **Why alert on burn rate and not on "error ratio > X":** a fixed threshold either pages too often or too late. Burn rate asks the question that matters: *at this pace, will we break the promise?*
-
-## Limits to respect
-
-- **No traffic means no ratio.** The series is absent. It is not "100% available".
-- A 150-second drill shows burn and recovery, but **cannot prove a 28-day objective** on a new cluster.
-- The remaining budget can stay negative after the API recovers, because past failures stay in the window.
-- Latency and availability are separate objectives: a latency bucket cannot say whether a request succeeded.
-
-## Try it
+Inspect the CRD field contracts for both rules and synthetic Blackbox probes directly against the API server (and validate custom rule manifests with `kubectl apply --dry-run=server -f <file>`):
 
 ```bash
-cd stages/stage6 && bash scripts/signals-lab.sh apply 3 helm
-curl -sG localhost:19090/api/v1/query --data-urlencode 'query=apollo:booking_error_ratio:5m'
-bash scripts/slo-lab.sh        # bounded outage; restores Flight on exit
+kubectl explain prometheusrule.spec.groups.rules
+kubectl explain probe.spec
 ```
 
-## Common misconceptions
+In `stages/stage6/helm/apollo11/templates/observability/blackbox.yaml`, Apollo defines a `Probe` named `blackbox-internal` targeting `http://frontend.apollo-airlines-ui.svc:3000/healthz`, while `scripts/edge-probe.sh` adds `blackbox-edge` to probe `https://frontend.apollo.local` through Envoy Gateway.
 
-- **"An alert fixes the problem."** It only notifies.
-- **"Healthy Pods mean the SLO is fine."** Failures can come from dependencies on the request path.
-- **"Errors should include all non-200s."** Client mistakes do not count against the service.
+### 1. Recording rules and burn-rate alert (`PrometheusRule`)
 
-## Check yourself
+```yaml
+# stages/stage6/helm/apollo11/templates/observability/prometheus/rules.yaml (trimmed)
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: apollo-services
+  namespace: apollo-observability
+  labels:
+    app.kubernetes.io/part-of: apollo-airlines     # Matched by Prometheus.spec.ruleSelector
+spec:
+  groups:
+    - name: apollo.http
+      interval: 30s
+      rules:
+        - alert: ApolloErrorRateHigh
+          expr: sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum by (service) (rate(http_requests_total[5m])), 0.001) > 0.05
+          for: 5m
+          labels: { severity: critical, team: platform }
+        - alert: ApolloBookingLatencyP95High
+          expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_ms_bucket{service="booking"}[5m]))) > 500
+          for: 5m
+          labels: { severity: warning, team: platform, service: booking }
+
+    - name: apollo.booking-slo
+      interval: 30s
+      rules:
+        # Recording rule: precomputes the 5m error ratio every 30s
+        - record: apollo:booking_error_ratio:5m
+          expr: |
+            (sum(rate(http_requests_total{service="booking",method="POST",path="/api/bookings",status=~"5.."}[5m])) or vector(0))
+            / sum(rate(http_requests_total{service="booking",method="POST",path="/api/bookings",status=~"2..|5.."}[5m]))
+            and sum(rate(http_requests_total{service="booking",method="POST",path="/api/bookings",status=~"2..|5.."}[5m])) > 0
+        # Same pattern for apollo:booking_error_ratio:1h and apollo:booking_error_ratio:28d
+        - record: apollo:booking_error_budget_remaining:28d
+          expr: 1 - apollo:booking_error_ratio:28d / 0.005
+        - alert: ApolloBookingErrorBudgetBurn
+          expr: apollo:booking_error_ratio:5m > (14.4 * 0.005)
+            and apollo:booking_error_ratio:1h > (14.4 * 0.005)
+          for: 2m
+          labels: { severity: critical, service: booking }
+```
+
+Look closely at two defensive PromQL idioms in `apollo:booking_error_ratio:5m`:
+
+1. **`(... or vector(0))` in the numerator:** When zero 5xx responses have occurred, `rate(...status=~"5..")` returns an **empty vector**, which would make `empty / denominator = empty`. `or vector(0)` turns "no 5xx errors" into `0`, yielding a clean `0.0` error ratio when healthy 2xx traffic exists.
+2. **`and sum(rate(...status=~"2..|5..")) > 0` guard:** When there is **zero eligible traffic**, the denominator is `0` (or empty). The `and ... > 0` filter intentionally produces **no series** rather than `NaN` or a misleading `0` (which would falsely claim 100% availability while no passengers could reach the cluster).
+
+### 2. Alertmanager routing config
+
+```yaml
+# stages/stage6/helm/apollo11/templates/observability/alerting.yaml (trimmed)
+route:
+  receiver: lab
+  group_by: [alertname, namespace]  # Bundles related alerts into one notification
+  group_wait: 5s                    # Wait 5s to batch simultaneous alerts in a new group
+  group_interval: 10s               # Minimum wait before sending updates to an existing group
+  repeat_interval: 1h               # Re-notify hourly if still firing
+receivers:
+  - name: lab
+    webhook_configs:
+      - url: http://alert-receiver:8080/
+        send_resolved: true         # Sends a "resolved" webhook when alert returns to inactive
+```
+
+## Lab: Burn the booking error budget with slo-lab.sh and test rules offline
+
+Port-forward Prometheus, Alertmanager, and the local webhook receiver in separate terminals:
+
+```bash
+kubectl port-forward -n apollo-observability svc/prometheus 19090:9090
+kubectl port-forward -n apollo-observability svc/alertmanager 19093:9093
+kubectl port-forward -n apollo-observability svc/alert-receiver 18090:8080
+```
+
+### 1. Inspect loaded rules and current SLO series
+
+```bash
+curl -s http://localhost:19090/api/v1/rules \
+  | jq -r '.data.groups[] | select(.name | startswith("apollo.")) | "\(.name): \([.rules[].name] | join(", "))"'
+```
+
+Expected output:
+
+```text
+apollo.availability: ApolloServiceDown, ApolloServiceFlapping
+apollo.http: ApolloErrorRateHigh, ApolloBookingLatencyP95High
+apollo.booking-slo: apollo:booking_error_ratio:5m, apollo:booking_error_ratio:1h, apollo:booking_error_ratio:28d, apollo:booking_error_budget_remaining:28d, ApolloBookingErrorBudgetBurn
+```
+
+### 2. Break & Recover: run the bounded booking SLO outage drill
+
+`stages/stage6/scripts/slo-lab.sh` proves a baseline booking, scales `flight` to `0` replicas for 150 seconds while sending valid `POST /api/bookings` requests (each returning HTTP `502`), then automatically restores `flight` and proves recovery with a real booking + cancellation:
+
+```bash
+cd /home/darshan/projects/Apollo11/stages/stage6
+bash scripts/slo-lab.sh
+```
+
+While the 150-second outage runs, watch `ApolloBookingErrorBudgetBurn` transition from `pending` → `firing` in Prometheus and observe the webhook payload arrive at `alert-receiver`:
+
+```bash
+# Inspect active alert state in Prometheus
+curl -s http://localhost:19090/api/v1/alerts \
+  | jq '.data.alerts[] | {alert: .labels.alertname, state: .state, activeAt: .activeAt}'
+
+# Inspect delivered webhook payloads (firing, and later resolved)
+curl -s http://localhost:18090/ | jq '.[-1] | {status: .status, alerts: [.alerts[].labels.alertname]}'
+```
+
+Expected output during the outage (`activeAt` timestamp varies per run):
+
+```json
+{"alert": "ApolloBookingErrorBudgetBurn", "state": "firing", "activeAt": "2026-10-24T10:25:12Z"}
+```
+
+After `slo-lab.sh` restores `flight` and completes, inspect the recorded ratios:
+
+```bash
+curl -sG http://localhost:19090/api/v1/query --data-urlencode 'query=apollo:booking_error_ratio:5m' | jq '.data.result[0].value[1]'
+curl -sG http://localhost:19090/api/v1/query --data-urlencode 'query=apollo:booking_error_budget_remaining:28d' | jq '.data.result[0].value[1]'
+```
+
+Notice two crucial operational truths:
+1. `apollo:booking_error_budget_remaining:28d` goes **negative** (overspent) and stays negative even after `flight` recovers, because historical 5xx failures remain inside the 28-day rolling window.
+2. A 150-second local drill validates burn-rate alerting and recovery mechanics, **not** a 28-day production SLO claim.
+
+### 3. Verify recording and alert rules offline (`promtool test rules`)
+
+You do not have to wait for a live 150-second outage to unit-test PromQL edge cases like zero traffic or 401 errors. Stage 6 ships a `promtool test rules` suite (`test/stage6_slo_rules_test.yaml`, which expects `rules.yaml` extracted from `PrometheusRule/apollo-services`'s `.spec` in the same directory) covering 201s preserving budget, 10% 502s burning at 20x, zero traffic emitting `[]`, and 401s emitting `[]`, plus an Author-Before-Bootstrap lab for `flight` in `learner-work/stage6/`:
+
+```bash
+cd /home/darshan/projects/Apollo11
+# Extract PrometheusRule/apollo-services .spec into rules.yaml beside stage6_slo_rules_test.yaml
+d=$(mktemp -d)
+helm template apollo11 stages/stage6/helm/apollo11 -s templates/observability/prometheus/rules.yaml \
+  | python3 -c 'import pathlib, sys, yaml; spec = next(doc["spec"] for doc in yaml.safe_load_all(sys.stdin) if isinstance(doc, dict) and doc.get("kind") == "PrometheusRule" and doc.get("metadata", {}).get("name") == "apollo-services"); pathlib.Path(sys.argv[1]).write_text(yaml.safe_dump(spec))' "$d/rules.yaml"
+cp test/stage6_slo_rules_test.yaml "$d/"
+promtool test rules "$d/stage6_slo_rules_test.yaml"
+rm -rf "$d"
+
+# Practice authoring flight's ServiceMonitor, PrometheusRule, and rules_test.yaml offline
+bash learner-work/stage6/check.sh --solution
+```
+
+To test synthetic edge probe failure/recovery alongside end-to-end Alertmanager firing and resolved webhook delivery (`ApolloDeliveryLab`), run `bash stages/stage6/scripts/observability-lab.sh`. To practice diagnosing a detached `PrometheusRule` selector blind, inject `prometheusrule-label`:
+
+```bash
+bash stages/stage6/scripts/fault-drill.sh --inject-id prometheusrule-label
+# After diagnosing and fixing (or to verify/reset):
+bash stages/stage6/scripts/fault-drill.sh --verify
+bash stages/stage6/scripts/fault-drill.sh --restore
+```
+
+## Diagnosing missing rules, empty ratios, and silent alerts
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| `PrometheusRule` exists but rules do not appear in `/api/v1/rules` | Missing label `app.kubernetes.io/part-of: apollo-airlines` or wrong namespace | `kubectl get prometheusrule -n apollo-observability --show-labels` | Match `Prometheus.spec.ruleSelector` and `ruleNamespaceSelector` |
+| `apollo:booking_error_ratio:5m` returns empty `[]` | Zero eligible `POST /api/bookings` (`2xx` or `5xx`) in the last 5 minutes | `curl -sG localhost:19090/api/v1/query --data-urlencode 'query=http_requests_total{service="booking",path="/api/bookings"}'` | Expected at zero traffic; generate a valid booking to populate the denominator |
+| Alert stays `firing` in Prometheus but nothing hits `alert-receiver:8080` | Active Alertmanager silence, misconfigured `alerting.alertmanagers` in `Prometheus` CR, or `alertmanager` Pod down | `curl -s localhost:19093/api/v2/alerts \| jq '.[].status'` | Check `status.state` (`suppressed` vs `active`), expire silence, or inspect Alertmanager logs |
+| `ApolloErrorRateHigh` triggers on 401/404 traffic | Query filtered `status!="200"` instead of `status=~"5.."` | Inspect `expr` in `/api/v1/rules` | Restrict server error ratio numerator to `status=~"5.."` |
+
+## Alerting and SLO misconceptions
+
+- **"Alerts automatically remediate incidents."** Prometheus and Alertmanager only evaluate queries and route notifications; healing is handled by Kubernetes controllers (probes, ReplicaSets, PDBs) or human/runbook intervention.
+- **"Healthy Pods guarantee the SLO is being met."** During `slo-lab.sh`, every `booking` Pod remains `1/1 Running` and `/healthz/ready` returns `200`, yet the booking SLO burns at >14.4× because `flight` is unavailable on the request path.
+- **"Every non-200 status code is an availability error."** `400`, `401`, `403`, `404`, and `409` (no seats left) are valid service behavior in response to caller input or business state. Counting 4xx against the SLO lets a single misbehaving client exhaust your error budget.
+- **"Zero traffic means 100% availability."** Absence of evidence is not evidence of reliability. Apollo's recording rules intentionally omit the series when eligible traffic is zero.
+
+## Self-check questions
 
 <details>
-<summary>Why exclude 4xx from the booking SLI?</summary>
+<summary>1. Why does <code>apollo:booking_error_ratio:5m</code> combine <code>or vector(0)</code> in the numerator with <code>and sum(rate(...)) &gt; 0</code> at the end?</summary>
 
-They are caller errors (bad password, invalid input), not service failures.
+When all bookings succeed (`201`), there are zero `5xx` samples, so `rate(...status=~"5..")` is empty; `or vector(0)` converts that empty vector into `0` so `0 / denominator = 0.0`. Conversely, when there is *no* traffic at all, the denominator is `0` (or empty); `and ... > 0` drops the result so Prometheus emits no sample instead of `NaN` or a false `0.0` (100% availability).
 </details>
 
 <details>
-<summary>Can a healthy Pod coexist with a burning budget?</summary>
+<summary>2. Why does <code>ApolloBookingErrorBudgetBurn</code> require <em>both</em> the 5-minute and 1-hour error ratios to exceed <code>14.4 * 0.005</code>?</summary>
 
-Yes. Pod readiness says the process is up; failures can come from dependencies on the request path.
+Evaluating only the `5m` window causes noisy pages on brief transient blips that consume negligible monthly budget. Evaluating only the `1h` window causes the alert to stay firing for up to an hour *after* the outage is fixed (poor reset time). Requiring both windows to exceed the burn threshold simultaneously confirms the incident is both **significant** (`1h`) and **still ongoing** (`5m`).
+</details>
+
+<details>
+<summary>3. After <code>slo-lab.sh</code> restores <code>flight</code> and bookings return HTTP 201 again, why does <code>apollo:booking_error_budget_remaining:28d</code> remain negative?</summary>
+
+The remaining budget is computed over a rolling **28-day** window (`1 - apollo:booking_error_ratio:28d / 0.005`). Restoring `flight` stops *new* budget burn (so the `5m` ratio drops back to `0`), but the 150 seconds of 502s already occurred inside the 28-day window and remain part of the cumulative denominator until either enough successful bookings dilute the ratio or 28 days elapse.
+</details>
+
+<details>
+<summary>4. What is the operational difference between deleting a <code>PrometheusRule</code> alert and creating a 30-minute silence in Alertmanager?</summary>
+
+Deleting the rule disables evaluation completely — you lose visibility into whether the condition is firing in Prometheus and risk forgetting to re-add it. An Alertmanager **silence** keeps the rule evaluating normally in Prometheus (still visible in dashboards and `/api/v1/alerts`), suppresses only the notification route for a bounded expiration window, and automatically resumes alerting if the problem persists after the silence expires.
 </details>
 
 ## Where this leads
 
-Metrics say how much. Logs say what happened. Next: how Apollo's logs are produced and found.
+Metrics and SLOs quantify *that* bookings are failing and *how fast* the error budget is burning, but they cannot print the exact error message from inside `booking` or `flight`. Next: [Logs](./logs).
+
+## References
+
+- [Prometheus Querying Basics (PromQL)](https://prometheus.io/docs/prometheus/latest/querying/basics/)
+- [Prometheus Alerting Rules & Recording Rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Alertmanager Overview (Grouping, Silencing, Routing)](https://prometheus.io/docs/alerting/latest/overview/)
+- [Google SRE Workbook: Alerting on SLOs (Multi-Window Burn Rates)](https://sre.google/workbook/alerting-on-slos/)

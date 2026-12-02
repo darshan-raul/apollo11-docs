@@ -7,131 +7,254 @@ description: "Follow a storage request through PVC, PV and StorageClass, then di
 
 *Stage 3 · Mission Data*
 
-**You will be able to:** trace a claim to its volume, explain delayed provisioning, and read `ReadWriteOnce` without mistaking it for a database lock.
+:::info[What you will learn]
+- Trace the three-object storage contract (**`PersistentVolumeClaim` → `PersistentVolume` → `StorageClass`**) and explain which object is namespaced versus cluster-scoped.
+- Walk through the exact control-plane handoff during dynamic provisioning with **`volumeBindingMode: WaitForFirstConsumer`**.
+- Explain why `WaitForFirstConsumer` prevents unschedulable Pods on multi-node clusters and why a `Pending` PVC is normal before a consuming Pod exists.
+- Distinguish **`ReadWriteOnce` (node-scoped)** from **`ReadWriteOncePod` (Pod-scoped)** and **`ReadWriteMany`**, without mistaking access modes for database locking.
+- Prove local-path PV `nodeAffinity` pinning in a live cordon/uncordon experiment.
 
-## The problem
+**Prerequisites:** [Volume lifetimes](./volume-lifetimes).
+:::
 
-[Volume lifetimes](./volume-lifetimes) established that database files need storage independent of the Pod. A manifest that directly names a node directory would make the application responsible for node placement and storage administration. The same manifest would also be unsuitable for a cluster using remote disks.
+## Why workloads cannot hardcode node disk paths
 
-Kubernetes separates the application's storage request from the system that supplies it. This lets Apollo describe the capacity and access it needs while the cluster chooses how to provide them.
+[Volume lifetimes](./volume-lifetimes) showed why Apollo Airlines databases need storage that outlives individual Pods. If `identity-db-sts.yaml` hardcoded a `hostPath` directory like `/mnt/disks/identity-db`, the application manifest would become tightly coupled to node topology and storage administration:
 
-## Request storage, do not pick a disk
+- You would have to manually pre-create directories and manage permissions on specific worker nodes.
+- The manifest would fail to port unchanged from a local kind cluster (`local-path`) to AWS EKS (`ebs.csi.aws.com`) or GKE (`pd.csi.storage.gke.io`).
+- Nothing would prevent two different workloads from accidentally mounting the same node path.
 
-Three API objects connect the application's storage request to physical storage:
+Kubernetes solves this by decoupling **what the workload needs** (capacity, access mode, storage tier) from **how the cluster supplies it** (local directories, cloud block disks, NFS shares).
 
-| Object | Meaning | Scope |
-|---|---|---|
-| **PersistentVolumeClaim (PVC)** | A user's or workload's request for storage (capacity, access mode, and class) | Namespace |
-| **PersistentVolume (PV)** | A piece of provisioned cluster storage describing backend details and node accessibility | Cluster |
-| **StorageClass** | A policy object defining which provisioner plugin handles requests and with which parameters | Cluster |
+## How PVC, PV, and StorageClass hand off a storage request
 
-The actual bytes live in the underlying storage described by the PV (such as a node directory or cloud block volume). They are not inside the Kubernetes API objects. A Pod references a PVC in its namespace; when bound, that PVC points to a specific PV (`spec.volumeName`), and the PV points back to the claim (`spec.claimRef`).
+Three API objects bridge a Pod's `volumeMounts` entry to physical storage on disk:
 
-A **provisioner** is a volume plugin or controller that creates storage in response to a claim. Allocating storage automatically when a PVC is created is called **dynamic provisioning**. In contrast, **static provisioning** requires an administrator to manually create PVs before workloads claim them.
+| API Object | Scope | Role | Created by |
+|---|---|---|---|
+| **`PersistentVolumeClaim` (PVC)** | Namespace | Workload's storage request (`storage`, `accessModes`, `storageClassName`) | Application author or StatefulSet controller |
+| **`PersistentVolume` (PV)** | Cluster | Representation of a provisioned storage unit (backend path/volume ID, `nodeAffinity`, `reclaimPolicy`) | Storage provisioner (dynamic) or cluster admin (static) |
+| **`StorageClass` (SC)** | Cluster | Provisioning policy: which provisioner plugin to call, `volumeBindingMode`, `reclaimPolicy`, and driver parameters | Cluster admin / platform team |
 
-## Dynamic provisioning
+The Kubernetes API objects live in etcd; they contain **metadata only**, never your database bytes. Once bound, the PVC and PV form an exclusive 1:1 pair: `pvc.spec.volumeName` points to the PV, and `pv.spec.claimRef` points back to the PVC's namespace, name, and UID.
 
-Dynamic provisioning involves a sequence of handoffs between the workload controller, the scheduler, the storage provisioner, and the node's kubelet:
+### Dynamic provisioning with `WaitForFirstConsumer`
 
-1. **Claim declaration:** A workload or user declares a PVC requesting capacity (e.g. `1Gi`) and access modes.
-2. **Scheduling evaluation:** If the StorageClass uses `volumeBindingMode: WaitForFirstConsumer`, the provisioner does not create a volume immediately. Instead, the Kubernetes scheduler evaluates the Pod that uses the claim. Once the scheduler chooses a node satisfying CPU, memory, and affinity rules, it annotates the PVC with `volume.kubernetes.io/selected-node`.
-3. **Volume creation:** The provisioner reads the selected node annotation, creates the storage directory or volume on that specific node, and creates a matching cluster-scoped PV with `spec.nodeAffinity` matching the node.
-4. **Binding:** The PV and PVC bind to each other in a mutually exclusive one-to-one relationship. The PVC transitions from `Pending` to `Bound`.
-5. **Mounting:** The kubelet on the scheduled node attaches the volume, creates the filesystem mount at the container's `mountPath`, and starts the container.
+When a workload creates a PVC referencing a `StorageClass` with `volumeBindingMode: WaitForFirstConsumer` (the default on kind's `standard` StorageClass and modern cloud CSI drivers), provisioning is intentionally **delayed** until the scheduler places the first consuming Pod:
 
-### Why delayed provisioning matters
+```mermaid
+sequenceDiagram
+    participant STS as StatefulSet Controller
+    participant API as API Server
+    participant Sched as kube-scheduler
+    participant Prov as local-path-provisioner
+    participant Kubelet as kubelet (target worker)
 
-Under `volumeBindingMode: Immediate`, the provisioner creates a volume as soon as the PVC appears, choosing a node or zone arbitrarily. If the Pod later cannot schedule on that node (due to resource exhaustion, taints, or anti-affinity), the Pod becomes unschedulable. `WaitForFirstConsumer` prevents this by postponing volume creation until the scheduler has found a feasible node for the consuming Pod.
-
-| Observation | Interpretation | Next inspection |
-|---|---|---|
-| Claim `Pending`, no consuming Pod | Normal behavior with `WaitForFirstConsumer` | Claim events and StorageClass binding mode |
-| Claim and Pod both `Pending` | Scheduling or provisioning has not completed | `kubectl describe pod <name>` (Events), then claim events |
-| `ProvisioningFailed` event | The storage provisioner failed to create storage | Provisioner controller logs and claim events |
-| Missing class or no default | Claim has no provisioner to process the request | `kubectl get sc` |
-
-### What access modes mean
-
-An **access mode** describes how the storage can be mounted:
-
-| Access mode | CLI short | Meaning |
-|---|---|---|
-| `ReadWriteOnce` | `RWO` | Can be mounted read-write by Pods on a **single node** |
-| `ReadWriteOncePod` | `RWOP` | Can be mounted read-write by a **single Pod** (CSI driver dependent) |
-| `ReadOnlyMany` | `ROX` | Can be mounted read-only by Pods on **many nodes** simultaneously |
-| `ReadWriteMany` | `RWX` | Can be mounted read-write by Pods on **many nodes** simultaneously |
-
-`ReadWriteOnce` is node-scoped, not Pod-scoped: multiple Pods on the same node could mount the same RWO volume. It does not provide database concurrency control or record locking.
-
-## Apollo example
-
-Apollo's [identity database manifest](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml) defines this claim template:
-
-```yaml
-# Under spec in identity-db-sts.yaml
-volumeClaimTemplates:
-  - metadata:
-      name: pg-data
-    spec:
-      accessModes: ["ReadWriteOnce"]
-      resources:
-        requests:
-          storage: 1Gi
+    STS->>API: Create PVC "pg-data-identity-db-0" (Phase: Pending)
+    STS->>API: Create Pod "identity-db-0" referencing PVC
+    Note over Prov: WaitForFirstConsumer:<br/>Provisioner waits; does NOT create PV yet
+    Sched->>API: Evaluate feasible nodes (CPU, memory, taints, affinity)
+    Sched->>API: Annotate PVC volume.kubernetes.io/selected-node="apollo11-worker"
+    Prov->>API: Watch PVC annotation; run helper Pod on apollo11-worker
+    Prov->>Prov: mkdir /var/local-path-provisioner/pvc-...
+    Prov->>API: Create PV with spec.nodeAffinity -> apollo11-worker
+    API->>API: Bind PVC <-> PV (Phase: Bound)
+    Sched->>API: Bind Pod "identity-db-0" to apollo11-worker
+    Kubelet->>Kubelet: Bind-mount host directory to /var/lib/postgresql/data & start postgres
 ```
 
-Key configuration details:
-- **`requests.storage: 1Gi`**: Requests 1 gibibyte. On kind, the `local-path` provisioner allocates a directory on the node container rather than a partitioned block disk with hard quota enforcement. The `1Gi` value is used for scheduling checks; writes will continue past 1Gi if the node filesystem has room, and can fail if the node runs out of space.
-- **`storageClassName` omitted**: Leaving `storageClassName` unset makes Kubernetes use the default StorageClass (`standard`, powered by `rancher.io/local-path`). Setting `storageClassName: ""` would explicitly request storage without a class, disabling dynamic provisioning.
-- **Access mode `ReadWriteOnce`**: Appropriate for single-member databases where one PostgreSQL instance manages the directory.
+Why does delayed binding matter? Under `volumeBindingMode: Immediate`, the provisioner creates the PV the moment the PVC is submitted — before any Pod exists. If the provisioner picks `apollo11-worker2` (or `us-east-1b` in AWS), and the scheduler later cannot place `identity-db-0` there due to taints, resource limits, or topology constraints, the Pod deadlocks in `Pending` (`volume node affinity conflict`). `WaitForFirstConsumer` lets the scheduler choose the node first, then instructs the provisioner to materialize the storage in that exact topology domain.
 
-## Try it
+### Access modes are mount rules, not database locks
 
-After installing Stage 3, trace the identity database claim to its PV and StorageClass:
+| Access mode | Short | Mount concurrency boundary | Typical backing storage |
+|---|---|---|---|
+| `ReadWriteOnce` | `RWO` | Read-write by Pods on a **single node** at a time | Local disk (`local-path`), AWS EBS, GCE PD |
+| `ReadWriteOncePod` | `RWOP` | Read-write by a **single Pod** across the entire cluster (CSI driver dependent) | Modern CSI block drivers (v1.29+ GA) |
+| `ReadOnlyMany` | `ROX` | Read-only by Pods on **multiple nodes** simultaneously | NFS, EFS, CephFS, pre-populated block snapshots |
+| `ReadWriteMany` | `RWX` | Read-write by Pods on **multiple nodes** simultaneously | NFS, AWS EFS, Azure Files, CephFS |
+
+:::warning[`ReadWriteOnce` does NOT block two Pods on the same node]
+`RWO` restricts attachment to one **node**, not one **Pod**. If a Deployment with `replicas: 2` references a single RWO PVC and both replicas land on `apollo11-worker`, kubelet mounts the same directory into both containers simultaneously. Two PostgreSQL processes writing to the same `PGDATA` directory will corrupt the database immediately. Always give each database instance its own PVC.
+:::
+
+## What PVC, PV, and StorageClass do NOT do
+
+| Object / Field | What it does | What it does **NOT** do |
+|---|---|---|
+| **`PersistentVolumeClaim` (PVC)** | Stores a namespaced storage request in etcd and binds 1:1 to a PV | Does **not** store database bytes itself or enforce database-level locking |
+| **`requests.storage: 1Gi` (`local-path`)** | Records capacity for scheduler/quota accounting | Does **not** enforce a hard filesystem quota on kind's `rancher.io/local-path` (`hostPath` directory) |
+| **`ReadWriteOnce` (`RWO`)** | Limits volume attachment to a single worker node at a time | Does **not** prevent two Pods on that same node from mounting the volume concurrently |
+| **`StorageClass` (`standard`)** | Controls provisioner plugin, `volumeBindingMode`, and `reclaimPolicy` | Does **not** sit in the runtime read/write I/O data path after the PV is mounted |
+| **`STATUS: Bound`** | Confirms a 1:1 binding exists between PVC and PV | Does **not** imply backups, replication, or `reclaimPolicy: Retain` |
+
+## Inspecting the storage schema and Stage 3 claims
+
+Use `kubectl api-resources`, `kubectl explain`, and `--dry-run=client -o yaml` to inspect the exact API scope and required fields for storage objects:
 
 ```bash
-kubectl get pvc pg-data-identity-db-0 -n apollo-airlines-apps -o wide
-PV=$(kubectl get pvc pg-data-identity-db-0 -n apollo-airlines-apps \
-  -o jsonpath='{.spec.volumeName}')
-kubectl get pv "$PV" -o yaml
-kubectl get sc standard -o yaml
+kubectl api-resources | grep -E 'persistentvolume|storageclass'
+kubectl explain persistentvolumeclaim.spec
+kubectl explain persistentvolume.spec
+kubectl explain storageclass
+kubectl apply --dry-run=client -f stages/stage3/k8s/jobs/pg-backup-cronjob.yaml -o yaml | head -n 15
 ```
 
-Expected:
-- The PVC reports `STATUS` as `Bound` with `VOLUME` naming the generated PV and `ACCESS MODES` as `RWO`.
-- The PV's `spec.claimRef.name` points back to `pg-data-identity-db-0`, and `spec.nodeAffinity` pins it to the worker node where the directory was created.
-- The `standard` StorageClass displays `volumeBindingMode: WaitForFirstConsumer` and `reclaimPolicy: Delete`.
+In Stage 3, Apollo does not hand-write individual PVC manifests for its databases; each StatefulSet declares a `volumeClaimTemplates` entry (`stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml`):
 
-This proves that Kubernetes dynamically created dedicated node-local storage matched to `identity-db-0`'s scheduled location.
+```yaml
+# Excerpt from stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml
+  volumeClaimTemplates:
+    - metadata:
+        name: pg-data
+      spec:
+        # Node-scoped read-write; appropriate for a single PostgreSQL instance
+        accessModes: ["ReadWriteOnce"]
+        # storageClassName omitted -> inherits cluster default ("standard" on kind).
+        # Do NOT set storageClassName: "" — empty string disables dynamic provisioning.
+        resources:
+          requests:
+            # Used for scheduling/quota checks. Note: kind's local-path provisioner
+            # creates a plain directory without hard disk quota enforcement.
+            storage: 1Gi
+```
 
-## Common misconceptions
+Stage 3 also includes one standalone PVC (`pg-backups` in `stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`) consumed by the `pg-backup` CronJob:
 
-- **“Bound means backed up.”** A `Bound` PVC means storage was allocated and attached. It provides no second copy or snapshot.
-- **“A Pending claim indicates an error.”** Under `WaitForFirstConsumer`, a PVC remains `Pending` until a consuming Pod is created and evaluated by the scheduler.
-- **“ReadWriteOnce means only one Pod can access the volume.”** RWO permits access from one *node*. Multiple Pods scheduled on that same node can mount the volume. Use `ReadWriteOncePod` if single-Pod exclusivity is required.
+```yaml
+# Excerpt from stages/stage3/k8s/jobs/pg-backup-cronjob.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-backups
+  namespace: apollo-airlines-apps
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+```
 
-## Check yourself
+Because `pg-backup` is a CronJob scheduled for `0 2 * * *`, `pg-backups` naturally sits in `Pending` right after `apply.sh` runs — until the first backup Job Pod is created and scheduled! That is `WaitForFirstConsumer` in action, not an error.
+
+To scaffold your own `volumeClaimTemplates` entry before deploying Stage 3, see `learner-work/stage3/` (which converts `booking-db` from `emptyDir` to a `1Gi` `ReadWriteOnce` claim template and validates it with `bash learner-work/stage3/check.sh`).
+
+## Lab: trace local-path binding and prove PV nodeAffinity pinning
+
+### 1. Inspect the PVC → PV → StorageClass chain
+
+Trace `pg-data-identity-db-0` down to its node-pinned PV and the `standard` StorageClass (checking both `.spec.hostPath.path` and `.spec.local.path`, because kind's `rancher.io/local-path` provisions `hostPath` PVs with `spec.nodeAffinity`):
+
+```bash
+kubectl get pvc -n apollo-airlines-apps
+PV=$(kubectl get pvc pg-data-identity-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.volumeName}')
+kubectl get pv "$PV" -o jsonpath='PV={.metadata.name} RECLAIM={.spec.persistentVolumeReclaimPolicy} PATH={.spec.hostPath.path}{.spec.local.path} NODE={.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]}{"\n"}'
+kubectl get sc standard -o custom-columns=NAME:.metadata.name,PROVISIONER:.provisioner,BINDING:.volumeBindingMode,RECLAIM:.reclaimPolicy
+```
+
+Expected output:
+
+```text
+NAME                     STATUS    VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+pg-backups               Pending                                                                        standard       5m
+pg-data-booking-db-0     Bound     pvc-9a3f1d2e-7b41-4c88-a910-1f8e2c7b3a44   1Gi        RWO            standard       5m
+pg-data-flight-db-0      Bound     pvc-3c1e8b90-4a12-4d77-8b21-5d9a0e4f1c22   1Gi        RWO            standard       5m
+pg-data-identity-db-0    Bound     pvc-5d4a2f11-9c83-4e66-b732-8a1c6d9e0f55   1Gi        RWO            standard       5m
+redis-data-redis-0       Bound     pvc-7e8b1a33-2f94-4a55-c643-4b2d8f1a9e66   1Gi        RWO            standard       5m
+
+PV=pvc-5d4a2f11-9c83-4e66-b732-8a1c6d9e0f55 RECLAIM=Delete PATH=/var/local-path-provisioner/pvc-5d4a2f11-9c83-4e66-b732-8a1c6d9e0f55_apollo-airlines-apps_pg-data-identity-db-0 NODE=apollo11-worker
+
+NAME       PROVISIONER             BINDING                RECLAIM
+standard   rancher.io/local-path   WaitForFirstConsumer   Delete
+```
+
+Notice two facts proved by this single inspection:
+- `pg-backups` is `Pending` because no `pg-backup` Job Pod has consumed it yet (`WaitForFirstConsumer`).
+- `pg-data-identity-db-0` is bound to a PV whose `spec.nodeAffinity` hard-pins it to `apollo11-worker`.
+
+### 2. Break: prove PV `nodeAffinity` pinning (multi-worker kind cluster)
+
+If your kind cluster has at least two worker nodes (such as the 3-node `kind-apollo11` cluster), cordon the node holding `identity-db-0`'s PV and delete the Pod. Step 12 of `stages/stage3/scripts/verify.sh` automates this exact multi-worker cordon proof on `kind-apollo11` (on a single-worker `kind-apollo11-dev` cluster, `verify.sh` still verifies `PV.spec.nodeAffinity` matches the Pod's node and skips only the cordon step):
+
+```bash
+PINNED_NODE=$(kubectl get pod identity-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
+echo "Cordoning $PINNED_NODE..."
+kubectl cordon "$PINNED_NODE"
+kubectl delete pod identity-db-0 -n apollo-airlines-apps
+sleep 5
+kubectl get pod identity-db-0 -n apollo-airlines-apps
+kubectl describe pod identity-db-0 -n apollo-airlines-apps | grep -A3 "Events:"
+```
+
+Expected output:
+
+```text
+NAME            READY   STATUS    RESTARTS   AGE
+identity-db-0   0/1     Pending   0          5s
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  4s    default-scheduler  0/3 nodes are available: 1 node(s) were unschedulable, 2 node(s) didn't match PersistentVolume's node affinity.
+```
+
+Even though another worker node has plenty of CPU and memory, the scheduler refuses to place `identity-db-0` there because its bound PV exists only on `$PINNED_NODE`.
+
+### 3. Recover: uncordon the node and verify re-attachment
+
+```bash
+kubectl uncordon "$PINNED_NODE"
+kubectl wait --for=condition=Ready pod/identity-db-0 -n apollo-airlines-apps --timeout=60s
+kubectl get pod identity-db-0 -n apollo-airlines-apps -o wide
+```
+
+Expected output: `identity-db-0` returns to `1/1 Running` on `$PINNED_NODE`, re-mounting its existing local-path directory.
+
+## Diagnosing Pending claims and scheduling conflicts
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| PVC stays `Pending` with `WaitForFirstConsumer` event | No Pod referencing the PVC has been scheduled yet (normal for CronJob PVCs like `pg-backups`) | `kubectl describe pvc <pvc> -n apollo-airlines-apps` | Trigger or deploy a consuming Pod; inspect Pod scheduling events if the Pod is also `Pending` |
+| Pod `Pending`: `didn't match PersistentVolume's node affinity` | Bound local/zonal PV is pinned to a cordoned, tainted, or unavailable node/AZ | `kubectl get pv <pv> -o jsonpath='{.spec.nodeAffinity}'` | Uncordon/restore the pinned node; for zonal cloud disks, ensure nodes exist in that AZ |
+| PVC `Pending`: `no persistent volumes available for this claim and no storage class is set` | Cluster has no default StorageClass, or manifest set `storageClassName: ""` | `kubectl get sc` | Mark a default StorageClass (`storageclass.kubernetes.io/is-default-class: "true"`) or set `storageClassName` explicitly |
+| `ProvisioningFailed` event on PVC | Provisioner controller crashed, lacks cloud IAM permissions, or hit disk quota | `kubectl describe pvc <pvc> -n apollo-airlines-apps` & provisioner Pod logs (`local-path-storage` ns) | Fix provisioner controller health, credentials, or storage quota |
+
+## Provisioning assumptions that break in production
+
+- **“A `Pending` PVC always means storage is broken.”** False. Under `WaitForFirstConsumer`, `Pending` is the expected idle state until a consuming Pod is scheduled. Look at `pg-backups` right after installing Stage 3.
+- **“Omitting `storageClassName` is the same as setting `storageClassName: ""`.”** False. Omitting the field selects the cluster's default `StorageClass` (`standard` on kind). Setting `""` explicitly disables dynamic provisioning and forces static binding to a pre-existing PV with no class.
+- **“Setting `requests.storage: 1Gi` hard-caps disk usage on kind.”** False. `rancher.io/local-path` allocates a directory without hard disk quota on the node's root filesystem; writes can exceed `1Gi` until the node disk fills up. Cloud block drivers (EBS/PD) enforce the exact requested volume size.
+- **“`Bound` means the data is safe.”** False. `Bound` only means a 1:1 link exists between the PVC and PV. It implies nothing about backups, replication, or reclaim policy.
+
+## Check your understanding
 
 <details>
-<summary>Does omitting storageClassName make the claim use local-path on every Kubernetes cluster?</summary>
+<summary>1. After running `apply.sh` in Stage 3, `kubectl get pvc -n apollo-airlines-apps` shows `pg-data-booking-db-0` as `Bound` and `pg-backups` as `Pending`. Is Stage 3 broken?</summary>
 
-No. Omitting `storageClassName` requests the cluster's default StorageClass. On kind, the default is `standard` (`rancher.io/local-path`), but on EKS it might be `gp2` or `gp3` (AWS EBS), and on GKE it might be `standard-rwo` (Persistent Disk). Clusters without a default StorageClass will leave the PVC `Pending`.
+No. Kind's `standard` StorageClass uses `volumeBindingMode: WaitForFirstConsumer`. `booking-db-0` was scheduled immediately, triggering provisioning for `pg-data-booking-db-0`. `pg-backups` is only consumed by the `pg-backup` CronJob (scheduled at `02:00 UTC`), so it intentionally remains `Pending` until a backup Job Pod is created (for example via `kubectl create job --from=cronjob/pg-backup ...`).
 
 </details>
 
 <details>
-<summary>Why does kind's default StorageClass use WaitForFirstConsumer instead of Immediate?</summary>
+<summary>2. Why would switching kind's `standard` StorageClass from `WaitForFirstConsumer` to `Immediate` cause intermittent `FailedScheduling` errors in a multi-worker cluster?</summary>
 
-Because kind's storage is created as a local directory on a specific node. If it were provisioned immediately before scheduling, the volume might be placed on Node 1 while the database Pod was subsequently scheduled on Node 2, causing scheduling failure.
+With `Immediate`, the provisioner creates the local-path PV on an arbitrary node before the scheduler evaluates the Pod's CPU, memory, taints, or anti-affinity rules. If the chosen node cannot host the Pod, the Pod becomes permanently unschedulable due to `volume node affinity conflict`.
 
 </details>
 
-## Where this leads
+<details>
+<summary>3. If you deploy a `Deployment` with `replicas: 2` that mounts a single `ReadWriteOnce` PVC and both Pods schedule on `apollo11-worker`, does Kubernetes block the second Pod from mounting the volume?</summary>
 
-[StatefulSets and headless DNS](./statefulsets-and-headless-dns) explains why standard Deployments cannot assign separate claims to individual database replicas, and how StatefulSets provide stable member identities.
+No. `ReadWriteOnce` is **node-scoped**, not Pod-scoped. Both Pods on `apollo11-worker` will mount the same directory read-write, which corrupts a PostgreSQL data directory. To enforce single-Pod exclusivity at the storage layer, you need `ReadWriteOncePod` (if supported by the CSI driver) — or better, one dedicated PVC per database instance via a StatefulSet.
 
+</details>
+
+## Next
+
+[StatefulSets and headless DNS](./statefulsets-and-headless-dns) explains why Deployments cannot assign distinct PVCs to individual replicas, and how StatefulSets pair deterministic ordinals with headless Services to give each database a stable identity.
 
 ## References
 
-- [PersistentVolume claims and access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
-- [StorageClass binding modes](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode)
-- [Local-path provisioner capacity limits](https://github.com/rancher/local-path-provisioner#cons)
+- [Kubernetes PersistentVolumes and Access Modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+- [StorageClass Volume Binding Mode (`WaitForFirstConsumer`)](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode)
+- [Rancher `local-path-provisioner` design and limitations](https://github.com/rancher/local-path-provisioner#cons)

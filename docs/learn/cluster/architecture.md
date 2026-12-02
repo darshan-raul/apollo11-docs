@@ -7,260 +7,346 @@ description: "The control plane and the nodes, what each Kubernetes component do
 
 *Ignition*
 
-**You will be able to:** draw a Kubernetes cluster from memory, say what each component is responsible for and where it runs, follow a workload from `kubectl apply` to a running container, and name the component to question when that journey stops.
+:::info[What you will learn]
+- Map the control-plane and worker-node components inside Apollo11's 3-node `kind` cluster (`stages/ignition/kind-config.yaml`).
+- State the exact responsibilities and negative boundaries (*"what it does NOT do"*) of `kube-apiserver`, `etcd`, `kube-scheduler`, `kube-controller-manager`, `kubelet`, `containerd`, `kindnet`, and `kube-proxy`.
+- Trace how `stages/ignition/pod.yaml` (`apollo-shell`) travels asynchronously from `kubectl apply` to a running container with a Pod IP in `10.244.0.0/16`.
+- Inspect live static Pods, DaemonSets, and CRI containers in `kube-system`, and map Pod failure symptoms to the responsible component.
+:::
 
-Compose was one program doing everything on one machine. Kubernetes splits the work among several programs, each with one narrow job, spread over two kinds of machine. When something is not running, "Kubernetes is broken" is not a diagnosis. Knowing which component owns which step tells you where to look.
+Docker Compose ran all orchestration, container lifecycle, and local DNS through a single daemon on one host. Kubernetes splits those responsibilities across independent processes distributed over two node roles: **control-plane** nodes that persist desired state and coordinate decisions, and **worker** nodes that run containers and report status.
 
-## The big picture
+Because these processes never call each other directly—every component reads and writes state through `kube-apiserver`—knowing which process owns each step turns cluster debugging into a systematic check rather than guesswork.
 
-A cluster is a set of machines called **nodes**. They play one of two roles:
+## Two node roles: control plane and workers
 
-- The **control plane** stores what you asked for and makes decisions: what should exist, and where it should run.
-- **Worker nodes** run your containers, and report back what is actually happening.
+Apollo11's default Ignition cluster (`stages/ignition/kind-config.yaml`) provisions three Docker containers acting as Kubernetes nodes:
 
 ```mermaid
 flowchart TB
-  you["You: kubectl"] --> CP
-  subgraph CP["Control plane"]
+  cli["kubectl (127.0.0.1:6443)"] --> api
+  subgraph CP["apollo11-control-plane (node-role=control-plane)"]
     direction LR
-    sched["kube-scheduler<br/>chooses nodes"] --> api["kube-apiserver<br/>front door"]
-    cm["kube-controller-manager<br/>keeps counts right"] --> api
-    api <--> etcd[("etcd<br/>the cluster's memory")]
+    sched["kube-scheduler<br/>assigns spec.nodeName"] <--> api["kube-apiserver<br/>REST gateway + auth/admission"]
+    cm["kube-controller-manager<br/>reconciliation loops"] <--> api
+    api <--> etcd[("etcd<br/>MVCC key-value store")]
   end
-  subgraph W1["Worker node 1"]
+  subgraph W1["apollo11-worker (node-role=worker, workload=app)"]
     direction TB
-    k1["kubelet"] --> r1["container runtime"] --> p1["Pods"]
-    kp1["kube-proxy + CNI"]
+    k1["kubelet"] --> c1["containerd (CRI)"] --> p1["Pods (10.244.1.x)"]
+    n1["kube-proxy (iptables) + kindnet (CNI)"]
   end
-  subgraph W2["Worker node 2"]
+  subgraph W2["apollo11-worker2 (node-role=worker, workload=app)"]
     direction TB
-    k2["kubelet"] --> r2["container runtime"] --> p2["Pods"]
-    kp2["kube-proxy + CNI"]
+    k2["kubelet"] --> c2["containerd (CRI)"] --> p2["Pods (10.244.2.x)"]
+    n2["kube-proxy (iptables) + kindnet (CNI)"]
   end
-  CP <-->|"watch for work,<br/>report status"| W1
-  CP <-->|"watch for work,<br/>report status"| W2
+  api <-->|"HTTPS Watch / status updates"| k1
+  api <-->|"HTTPS Watch / status updates"| k2
 ```
 
-A useful way to hold it: the control plane is the **airline's operations centre**, where the schedule is kept and decisions are made. The nodes are the **aircraft and crews**, who do the flying and radio in their status. The operations centre never flies a plane; the crews never rewrite the schedule.
+- **Control-plane node (`apollo11-control-plane`):** Runs the API server, cluster store, scheduler, and controller loops. It carries a control-plane taint so ordinary application Pods are placed on workers unless they explicitly tolerate it.
+- **Worker nodes (`apollo11-worker`, `apollo11-worker2`):** Labeled `node-role: worker` and `workload: app` in `stages/ignition/kind-config.yaml`. They run the node agent, container runtime, CNI plugin, and Service proxy, and host Apollo11 workloads.
 
-## The control plane
+## Control-plane components: responsibilities and boundaries
 
-| Component | Its one job | Think of it as |
+| Component | Core responsibility | What it does NOT do |
 |---|---|---|
-| **`kube-apiserver`** | The only way in. Every read and write, from you or from another component, is a request to it. It checks the request and stores the result. | The front desk and the noticeboard |
-| **`etcd`** | A small, consistent database that holds every object in the cluster. Only the API server talks to it. | The filing cabinet |
-| **`kube-scheduler`** | For each new Pod with no node yet, picks the best node and records the choice. | The dispatcher assigning aircraft |
-| **`kube-controller-manager`** | Runs many small loops ("controllers") that keep reality matching what was asked: right number of copies, finished jobs cleaned up, dead nodes noticed. | The supervisors who keep checking the board |
+| **`kube-apiserver`** | Exposes the HTTP/REST Kubernetes API (`6443`), authenticates callers, enforces RBAC and admission/schema checks, serves Watch streams, and persists objects to `etcd`. | Does **not** schedule Pods, pull images, start containers, or reconcile replica counts. |
+| **`etcd`** | Distributed consistent key-value store holding all cluster objects and monotonic `resourceVersion` counters used for Watch streams. | Makes **no** scheduling, scaling, or health decisions; never accepts connections from `kubectl`, `kubelet`, or controllers directly. |
+| **`kube-scheduler`** | Watches unscheduled Pods (`spec.nodeName == ""`), runs **Filter** predicates (resources, taints, node selectors) and **Score** plugins, and writes `spec.nodeName` via the `pods/binding` subresource. | Does **not** contact nodes, pull images, start containers, or recreate deleted Pods. |
+| **`kube-controller-manager`** | Bundles built-in reconciliation controllers (ReplicaSet, Deployment, Job, EndpointSlice, Node lifecycle, Garbage Collector) using Informers and Workqueues, coordinated by a `Lease` lock in `kube-system`. | Does **not** talk directly to `etcd`, does not choose specific nodes for Pods, and never invokes `containerd` on a worker. |
 
-The scheduler and the controllers **decide**; they never start a container themselves. They record decisions by writing to the API server.
+*(On managed cloud clusters such as Amazon EKS in Stage 9, a fifth control-plane binary—**`cloud-controller-manager`**—syncs cloud load balancers, node lifecycle, and routes with AWS APIs. Local `kind` clusters have no cloud provider, so `cloud-controller-manager` does not run here.)*
 
-## The nodes
+## Worker node components: turning API state into Linux processes
 
-Every node, including the control-plane node, runs:
+Every node in the cluster—including `apollo11-control-plane`—runs the node-level stack:
 
-| Component | Its one job |
-|---|---|
-| **`kubelet`** | The agent on each node. It watches for Pods assigned to *its* node and makes them real: sets up networking and volumes, asks the runtime to start containers, runs health checks, restarts crashed containers, and reports status back. |
-| **Container runtime** (`containerd`) | Pulls images and starts containers, using the same Linux namespaces and cgroups you met in [Process, image, container](../containers/process-image-container). |
-| **CNI plugin** | Gives each Pod an IP address and connects it so any Pod can reach any other Pod, on any node. |
-| **`kube-proxy`** | Programs each node so traffic to a stable Service address reaches one of the right Pods (used from Stage 1). |
+| Component | Core responsibility | What it does NOT do |
+|---|---|---|
+| **`kubelet`** | Node agent running as a `systemd` service. Watches `kube-apiserver` for Pods bound to its node (`spec.nodeName`), orchestrates CRI/CNI/CSI calls, executes probes, restarts crashed containers per `restartPolicy`, and writes `Pod.status`. | Does **not** run inside a Pod, does not pick which node gets a Pod, and never recreates a Pod deleted from the API. |
+| **`containerd` (CRI)** | Container Runtime Interface daemon that pulls OCI images, creates the Pod sandbox (`pause`) container, and launches/isolates container processes using Linux namespaces and cgroups (see [Process, image, container](../containers/process-image-container)). | Does **not** read Kubernetes YAML, assign cluster-wide Pod CIDRs, or manage `Service` virtual IPs. |
+| **`kindnet` (CNI)** | Container Network Interface plugin deployed by `kind` across `podSubnet: 10.244.0.0/16`. Assigns Pod IPs, creates `veth` pairs, and routes Pod-to-Pod packets across nodes. | Does **not** enforce `NetworkPolicy` objects (`disableDefaultCNI: false` in `kind-config.yaml` uses `kindnet`, so NetworkPolicy enforcement waits until Stage 8). |
+| **`kube-proxy`** | Watches `Service` and `EndpointSlice` objects and programs Linux kernel `iptables` NAT rules (`kubeProxyMode: "iptables"` in `kind-config.yaml`) so packets to `10.96.0.0/16` ClusterIPs reach ready Pod IPs. | In `iptables` mode, does **not** sit in the data path as a userspace proxy per packet; the Linux kernel forwards packets directly after rules are programmed. |
 
-The kubelet and the runtime are ordinary system services on the node, not Pods. Everything else on this page can run as Pods.
+## Why every component watches the API server (the pull model)
 
-## One rule: everyone talks through the API server
-
-The components never call each other. Each one **watches** the API server for the kinds of object it cares about, does its job, and writes the result back. Other components notice that write and take their turn.
+No control-plane component opens an SSH or RPC push connection to a worker node to launch a workload. Instead, `kube-apiserver` acts as the single state hub:
 
 ```mermaid
 flowchart LR
-  sched["scheduler"] <-->|"watch Pods,<br/>write node choice"| api(("kube-apiserver"))
-  cm["controllers"] <-->|"watch objects,<br/>write objects"| api
-  k["kubelet (each node)"] <-->|"watch my Pods,<br/>write status"| api
-  kp["kube-proxy (each node)"] <-->|"watch Services"| api
-  you["kubectl"] <--> api
-  api <--> etcd[("etcd")]
+  you["kubectl"] <-->|"HTTPS REST"| api(("kube-apiserver"))
+  api <-->|"gRPC"| etcd[("etcd")]
+  sched["kube-scheduler"] <-->|"Watch unscheduled Pods<br/>Write pods/binding"| api
+  cm["kube-controller-manager"] <-->|"Watch desired/observed objects<br/>Write Pods/ReplicaSets/status"| api
+  kub["kubelet (per node)"] <-->|"Watch Pods with spec.nodeName == self<br/>Write Pod status & Events"| api
+  kp["kube-proxy (per node)"] <-->|"Watch Services & EndpointSlices"| api
 ```
 
-This design has three consequences you will rely on:
+This pull architecture produces three operational properties:
 
-- **The flow is asynchronous.** There is no chain of function calls; there is a series of writes and reactions. A second or two between steps is normal.
-- **Each step leaves evidence.** Components record what they decided as fields and **events** on the object, so you can see how far the work got.
-- **Nodes pull, nobody pushes.** The control plane never connects to a node to say "start this". The kubelet notices a Pod assigned to it and acts.
+1. **Asynchronous state transitions:** `kubectl apply` returns as soon as `kube-apiserver` commits the object to `etcd`. Scheduling, image pulling, and container startup happen asynchronously over the following seconds.
+2. **Event and field auditability:** Every stage leaves observable evidence on the object (`spec.nodeName`, `status.phase`, `status.conditions`, and `Event` records).
+3. **Resilience to temporary disconnects:** When a component restarts or reconnects, it re-lists and resumes watching from `kube-apiserver` rather than relying on lost push RPCs.
 
-## The basic flow: from `kubectl apply` to a running container
+## Tracing one Pod from `kubectl apply` to a listening socket
 
-Follow one Pod (a single running copy of a container; the [next chapter](./pods) looks at it closely).
+Follow `apollo-shell` from `stages/ignition/pod.yaml` (`busybox:1.36.1` serving HTTP on port `8080`) through the cluster:
 
 ```mermaid
 sequenceDiagram
-  participant U as You (kubectl)
-  participant A as API server + etcd
-  participant S as Scheduler
-  participant K as kubelet on node 2
-  participant R as containerd on node 2
-  U->>A: apply pod.yaml
-  A-->>U: stored (nothing is running yet)
-  A-->>S: watch: a Pod with no node
-  S->>S: filter nodes that fit, score them
-  S->>A: assign Pod to node 2
-  A-->>K: watch: a Pod for me
-  K->>K: CNI gives the Pod an IP
-  K->>R: pull image, start container
-  R-->>K: running
-  K->>A: status: Running, Ready, IP 10.244.2.7
-  U->>A: kubectl get pod
-  A-->>U: Running on node 2
+  participant CLI as kubectl
+  participant API as kube-apiserver + etcd
+  participant Sch as kube-scheduler
+  participant Kub as kubelet (apollo11-worker)
+  participant CRI as containerd + kindnet
+  CLI->>API: POST Pod apollo-shell (spec.nodeName empty)
+  API-->>CLI: 201 Created (Phase: Pending)
+  API-->>Sch: Watch event: unscheduled Pod apollo-shell
+  Sch->>Sch: Filter nodes (control-plane tainted -> worker/worker2 fit), Score
+  Sch->>API: POST pods/binding (spec.nodeName: apollo11-worker)
+  API-->>Sch: 201 Created · Event: Scheduled
+  API-->>Kub: Watch event: apollo-shell assigned to apollo11-worker
+  Kub->>CRI: Create PodSandbox + allocate IP from 10.244.0.0/16 (kindnet)
+  Kub->>CRI: Pull busybox:1.36.1 (if absent) & start httpd -p 8080
+  CRI-->>Kub: Container running (PID isolated, shares sandbox netns)
+  Kub->>API: PATCH status (Phase: Running, Ready: True, podIP: 10.244.1.x)
 ```
 
-1. **You submit** the Pod. The API server checks the request, stores it in etcd, and replies. At this point the Pod exists only as a record, with no node.
-2. **The scheduler notices** a Pod with no node. It rules out nodes that cannot run it, scores the rest, and writes its choice into the Pod (`spec.nodeName`). Event: `Scheduled`.
-3. **The kubelet on that node notices** a Pod assigned to it. It asks the CNI plugin for an IP and asks the runtime to pull the image and start the containers. Events: `Pulling`, `Pulled`, `Created`, `Started`.
-4. **The kubelet reports** the Pod's status (phase, IP, readiness) back to the API server, and keeps watching it: if a container exits, it restarts it.
+Notice the clean handoff:
 
-`kubectl apply` returned after step 1. Everything after that happened because components noticed a change and did their part.
+1. `kube-apiserver` persists the Pod with `spec.nodeName` unset.
+2. `kube-scheduler` binds `spec.nodeName: apollo11-worker` and records a `Scheduled` event.
+3. Only `apollo11-worker`'s `kubelet` reacts, requesting a network namespace from `kindnet` and container execution from `containerd`, emitting `Pulling`, `Pulled`, `Created`, and `Started` events.
+4. When a Deployment is used instead of a bare Pod ([ReplicaSets](./replicasets) and [Deployments](./deployments)), `kube-controller-manager` runs first to generate the Pod record from a template.
 
-For a Pod you create directly, that is the whole cast. When you create a *Deployment* instead, two controllers join in before the scheduler, creating the Pods for you. That longer chain arrives with [ReplicaSets](./replicasets) and [Deployments](./deployments).
+## Static Pods, DaemonSets, and CoreDNS in `kube-system`
 
-## When a component stops
+Listing `kube-system` on a fresh `kind` cluster exposes three distinct ways Kubernetes runs its own infrastructure:
 
-Because each component has one job, each failure has a recognisable shape. A useful surprise: **running containers keep running** when the control plane is down, because the kubelet and runtime keep them alive locally. What stops is *change*.
+- **Static Pods (`etcd`, `kube-apiserver`, `kube-scheduler`, `kube-controller-manager`):** How does `kube-apiserver` start before `kube-apiserver` exists? The `kubelet` on `apollo11-control-plane` watches a local directory—`/etc/kubernetes/manifests`—and launches those four manifests directly via `containerd`. Once `kube-apiserver` is up, the `kubelet` registers read-only **mirror Pods** suffixed with `-apollo11-control-plane` (`Controlled By: Node/apollo11-control-plane`, annotation `kubernetes.io/config.source: file`) so you can inspect them with `kubectl`.
+- **DaemonSets (`kindnet`, `kube-proxy`):** A DaemonSet ensures one Pod runs on *every* node (control plane and workers alike) so every host has Pod networking and Service `iptables` rules.
+- **Deployment (`coredns`):** CoreDNS runs as normal scheduled Pods (two replicas) managed by a Deployment, answering internal DNS queries once Services exist in Stage 1.
 
-| If this stops | What still works | What breaks | What you see |
+## What stops when a control-plane or node component fails
+
+Running containers are regular Linux processes supervised by `containerd` and `kubelet`. If the control plane stops, **existing Pods keep running**—what stops is scheduling, self-healing, scaling, and API mutations.
+
+| Failed component | What continues working | What fails | Observable symptom |
 |---|---|---|---|
-| `kube-apiserver` | Running containers | Every `kubectl` command; all changes | `connection refused` on port 6443 |
-| `etcd` | Running containers | The API server cannot read or store | API errors; if etcd is *lost*, the cluster forgets every object |
-| `kube-scheduler` | Running Pods | New Pods are never placed | Pods `Pending` with **no events at all** |
-| `kube-controller-manager` | Running Pods | Nothing self-heals or scales | A deleted Pod is not replaced |
-| `kubelet` on one node | That node's containers, unsupervised | Restarts, health checks, status on that node | Node goes `NotReady`; after ~5 min its Pods are recreated elsewhere |
-| CNI plugin | Existing Pods | New Pods get no network | Pods stuck in `ContainerCreating` |
+| **`kube-apiserver`** | Running containers and existing `iptables` Service forwarding | All `kubectl` commands, watches, and state changes | `The connection to the server 127.0.0.1:6443 was refused` |
+| **`etcd`** | Running containers | `kube-apiserver` reads/writes; total `etcd` loss loses all cluster state | `kube-apiserver` returns 5xx/timeout errors; static Pod restarts |
+| **`kube-scheduler`** | Running Pods and existing Deployments' running replicas | Any new `Pending` Pod remains unplaced | `Pending` Pod with **zero `Scheduled` or `FailedScheduling` events** |
+| **`kube-controller-manager`** | Running Pods and manual bare-Pod creation | Replica replacement, rollout progression, `EndpointSlice` updates | Deleting a Deployment Pod leaves replica count short; no new Pod appears |
+| **`kubelet` (on one worker)** | Running containers on that node until they exit | Container restarts, probe updates, node heartbeats | Node transitions to `NotReady`; `node-lifecycle` controller evicts Pods after ~5 min |
+| **`kindnet` (CNI)** | Existing Pods that already hold an IP | New Pods cannot receive network interfaces or Pod IPs | New Pods stall in `ContainerCreating` with CNI events |
 
-## Debug by following the flow
-
-A stuck Pod tells you how far along the flow it got. Start at the first step that did not happen:
+Follow the component pipeline in order when a Pod fails to start:
 
 ```mermaid
 flowchart TB
-  q0{"Did apply<br/>succeed?"} -->|no| a0["API server rejected it:<br/>read the error message"]
-  q0 -->|yes| q1{"Does the Pod<br/>have a node?"}
-  q1 -->|"no, FailedScheduling event"| a1["Scheduler: no node fits<br/>(resources, taints, selectors)"]
-  q1 -->|"no, and no events"| a1b["Scheduler not running"]
-  q1 -->|yes| q2{"Is the container<br/>running?"}
-  q2 -->|"ImagePullBackOff"| a2["kubelet/runtime cannot pull:<br/>wrong image or registry"]
-  q2 -->|"ContainerCreating for long"| a3["kubelet: network or volume setup"]
-  q2 -->|"CrashLoopBackOff"| a4["Your process exits:<br/>kubectl logs --previous"]
-  q2 -->|yes| q3{"Does a real<br/>request work?"}
-  q3 -->|no| a5["App, Service or DNS"]
-  q3 -->|yes| ok["Working"]
+  q0{"Did kubectl apply<br/>succeed?"} -->|no| a0["kube-apiserver rejected request<br/>(401/403/422 error in CLI)"]
+  q0 -->|yes| q1{"Does spec.nodeName<br/>have a node?"}
+  q1 -->|"no + FailedScheduling event"| a1["kube-scheduler: no node passed Filter<br/>(CPU/RAM, taints, nodeSelector)"]
+  q1 -->|"no + zero events"| a1b["kube-scheduler unhealthy or absent<br/>check kube-system Pods"]
+  q1 -->|yes| q2{"Container state?"}
+  q2 -->|"ImagePullBackOff"| a2["kubelet / containerd cannot pull image<br/>check kubectl describe pod"]
+  q2 -->|"ContainerCreating"| a3["kubelet waiting on CNI or volume mount<br/>check kubectl describe pod"]
+  q2 -->|"CrashLoopBackOff"| a4["App process exited after start<br/>check kubectl logs --previous"]
+  q2 -->|Running| q3{"Ready == True and<br/>endpoint responds?"}
+  q3 -->|no| a5["Probe failing or Service/port mismatch<br/>check readinessProbe & EndpointSlice"]
+  q3 -->|yes| ok["Workload serving traffic"]
 ```
 
-| You see | The flow stopped at | First command |
-|---|---|---|
-| `apply` rejected | API server | Read the error message |
-| `Pending`, `FailedScheduling` event | Scheduler: no node fits | `kubectl describe pod <name>` |
-| `Pending`, no events | Scheduler not running | `kubectl -n kube-system get pods` |
-| `ImagePullBackOff` | kubelet → runtime cannot pull | `kubectl describe pod <name>` |
-| `ContainerCreating` for minutes | kubelet: network or volume | `kubectl describe pod <name>` |
-| `CrashLoopBackOff` | Your process keeps exiting | `kubectl logs <name> --previous` |
+## Lab: inspect Ignition's live control plane and worker runtime
 
-## How Kubernetes runs itself
+Run these inspection commands against the `kind-apollo11` cluster created in Step 1 of the [Ignition walkthrough](../../ignition).
 
-Two questions come up the first time you list the system Pods.
-
-**If the API server is needed to schedule Pods, how is the API server itself started?** With **static Pods**. The kubelet on the control-plane node reads Pod files from a folder on its own disk (`/etc/kubernetes/manifests`) and runs them directly, with no scheduler involved. It then shows a read-only copy in the API, named after the node, such as `kube-apiserver-apollo11-control-plane`.
-
-**Why do some Pods appear once per node?** They come from a **DaemonSet**, a controller that keeps exactly one Pod on every node. `kube-proxy` and the CNI plugin need to be on every node, so they are DaemonSets. Add a node and they appear on it automatically.
-
-You will also see **CoreDNS**, an ordinary Deployment that answers DNS names for Services (from Stage 1).
-
-## Apollo's kind cluster
-
-[kind](https://kind.sigs.k8s.io/) ("Kubernetes in Docker") builds a cluster in which **each node is a Docker container** on your machine. Apollo's Ignition config creates three:
-
-```mermaid
-flowchart TB
-  subgraph Host["Your machine: Docker"]
-    direction LR
-    subgraph CPN["apollo11-control-plane"]
-      direction TB
-      s1["static Pods: etcd, kube-apiserver,<br/>kube-scheduler, kube-controller-manager"]
-      s2["kubelet, containerd"]
-      s3["kube-proxy, kindnet"]
-    end
-    subgraph WN1["apollo11-worker"]
-      direction TB
-      w1a["kubelet, containerd"]
-      w1b["kube-proxy, kindnet"]
-      w1c["your Pods"]
-    end
-    subgraph WN2["apollo11-worker2"]
-      direction TB
-      w2a["kubelet, containerd"]
-      w2b["kube-proxy, kindnet"]
-      w2c["your Pods"]
-    end
-  end
-```
-
-- The control-plane node is **tainted** so ordinary Pods are not placed on it; your Pods land on the two workers.
-- `kubectl` reaches the API server at `127.0.0.1:6443`, forwarded into the control-plane container.
-- Docker runs the *nodes*; `containerd` inside each node runs the *Pods*.
-- If Docker stops, every node stops. kind teaches the roles, not high availability. On a managed cloud service such as EKS, the provider runs the control plane for you and you never see etcd or the API server as Pods, but they do the same jobs.
-
-## Try it
-
-Run these after Step 1 of the [Ignition walkthrough](../../ignition).
+1. **List `kube-system` Pods across all three nodes:**
 
 ```bash
-# The control plane as static Pods; kube-proxy and kindnet once per node
 kubectl -n kube-system get pods -o wide
-
-# Where static Pods come from, and that the kubelet is a system service
-docker exec apollo11-control-plane ls /etc/kubernetes/manifests
-docker exec apollo11-worker systemctl is-active kubelet containerd
-
-# Below Kubernetes, there are only containers managed by containerd
-docker exec apollo11-worker crictl ps
-
-# After you create a Pod: each component reports only its own step
-kubectl get events --sort-by=.lastTimestamp | tail -8
 ```
 
-- Control-plane Pods end in the node name (static Pods). The kubelet and containerd are missing from `get pods` because they are not Pods.
-- The events show `Scheduled` from `default-scheduler`, then `Pulling` / `Started` from `kubelet`: two components, each reporting its own part.
+Output (excerpt — Pod suffixes, IPs, and ages vary per run):
 
-## Common misconceptions
+```text
+NAME                                             READY   STATUS    RESTARTS   AGE   IP           NODE                     NOMINATED NODE   READINESS GATES
+coredns-668d6bf9bc-7m9kp                         1/1     Running   0          15m   10.244.0.2   apollo11-control-plane   <none>           <none>
+coredns-668d6bf9bc-v4x2q                         1/1     Running   0          15m   10.244.0.3   apollo11-control-plane   <none>           <none>
+etcd-apollo11-control-plane                      1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+kindnet-8p4zl                                    1/1     Running   0          15m   172.18.0.3   apollo11-worker          <none>           <none>
+kindnet-9v2wt                                    1/1     Running   0          15m   172.18.0.4   apollo11-worker2         <none>           <none>
+kindnet-f6k8m                                    1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+kube-apiserver-apollo11-control-plane            1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+kube-controller-manager-apollo11-control-plane   1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+kube-proxy-4n7rq                                 1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+kube-proxy-d8k3j                                 1/1     Running   0          15m   172.18.0.3   apollo11-worker          <none>           <none>
+kube-proxy-w9s5m                                 1/1     Running   0          15m   172.18.0.4   apollo11-worker2         <none>           <none>
+kube-scheduler-apollo11-control-plane            1/1     Running   0          15m   172.18.0.2   apollo11-control-plane   <none>           <none>
+```
 
-- **"The API server starts containers."** It only stores objects. The scheduler picks the node and the kubelet starts containers.
-- **"Kubernetes pushes commands to nodes."** The kubelet *pulls*: it watches for Pods assigned to its node.
-- **"If the control plane dies, my app goes down."** Running containers keep running. What you lose is change: no scheduling, scaling or self-healing until it returns.
-- **"Pods run in Docker."** In kind, Docker runs the *nodes*. Pods run in `containerd` inside each node.
+Notice three structural facts in that single output:
+- `etcd`, `kube-apiserver`, `kube-controller-manager`, and `kube-scheduler` end in `-apollo11-control-plane` and share the host network IP `172.18.0.2`.
+- `kindnet` and `kube-proxy` have exactly one Pod per node (3 total each), also using host IPs (`172.18.0.2`–`172.18.0.4`).
+- `coredns` has Pod CIDR IPs (`10.244.0.2`, `10.244.0.3`) allocated by `kindnet`.
+
+2. **Prove static-Pod ownership on `kube-scheduler`:**
+
+```bash
+kubectl -n kube-system describe pod kube-scheduler-apollo11-control-plane | head -n 22
+```
+
+Output (excerpt):
+
+```text
+Name:                 kube-scheduler-apollo11-control-plane
+Namespace:            kube-system
+Priority:             2000001000
+Priority Class Name:  system-node-critical
+Node:                 apollo11-control-plane/172.18.0.2
+Start Time:           Fri, 27 Nov 2026 03:00:12 +0000
+Labels:               component=kube-scheduler
+                      tier=control-plane
+Annotations:          kubernetes.io/config.source: file
+Status:               Running
+SeccompProfile:       RuntimeDefault
+IP:                   172.18.0.2
+Controlled By:        Node/apollo11-control-plane
+```
+
+`Controlled By: Node/apollo11-control-plane` and `kubernetes.io/config.source: file` confirm no scheduler or controller created it. Verify the source manifests on disk and inspect the node `systemd` services and `containerd` runtime directly:
+
+```bash
+docker exec apollo11-control-plane ls /etc/kubernetes/manifests
+docker exec apollo11-worker systemctl is-active kubelet containerd
+docker exec apollo11-worker crictl ps
+```
+
+Output (excerpt — container IDs and ages vary per run):
+
+```text
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+active
+active
+CONTAINER           IMAGE               CREATED              STATE               NAME                ATTEMPT             POD ID              POD
+8c3a9f10b2e4d       ...                 15 minutes ago       Running             kube-proxy          0                   21e4a7c901f8b       kube-proxy-d8k3j
+4f1d2e88a901c       ...                 15 minutes ago       Running             kindnet-cni         0                   7c9012f3a4b5d       kindnet-8p4zl
+```
+
+3. **Observe component handoffs on a newly applied Pod (`stages/ignition/pod.yaml`):**
+
+```bash
+kubectl apply -f stages/ignition/pod.yaml
+kubectl get events --field-selector involvedObject.name=apollo-shell --sort-by=.lastTimestamp
+```
+
+Output (excerpt — timestamps and worker node name vary per run):
+
+```text
+LAST SEEN   TYPE     REASON      OBJECT             MESSAGE
+8s          Normal   Scheduled   pod/apollo-shell   Successfully assigned default/apollo-shell to apollo11-worker
+7s          Normal   Pulling     pod/apollo-shell   Pulling image "busybox:1.36.1"
+5s          Normal   Pulled      pod/apollo-shell   Successfully pulled image "busybox:1.36.1" in 1.842s
+5s          Normal   Created     pod/apollo-shell   Created container: shell
+5s          Normal   Started     pod/apollo-shell   Started container: shell
+```
+
+Two distinct components emitted those five lines: `default-scheduler` wrote `Scheduled`, and `kubelet` on `apollo11-worker` wrote `Pulling`, `Pulled`, `Created`, and `Started`.
+
+4. **Prove HTTP behavior, break `httpd`, and observe `kubelet`-only recovery:**
+
+Wait for `Ready`, capture the initial Pod UID and restart count, and verify HTTP `200`:
+
+```bash
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
+kubectl get pod apollo-shell \
+  -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,RESTARTS:.status.containerStatuses[0].restartCount'
+kubectl port-forward pod/apollo-shell 18080:8080 >/tmp/pf-arch.log 2>&1 &
+PF_PID=$!
+sleep 2
+curl --fail http://127.0.0.1:18080/
+kill "${PF_PID}"
+```
+
+Output (excerpt — UID varies per run):
+
+```text
+pod/apollo-shell condition met
+NAME           UID                                    RESTARTS
+apollo-shell   6f4a8d12-9c31-4e7b-a102-1c8e54f20b91   0
+Apollo11 Ignition ready
+```
+
+Now **break** the running server process by killing `httpd` inside the container (matching `stages/ignition/scripts/verify.sh`), then watch which component recovers it:
+
+```bash
+kubectl exec apollo-shell -- sh -c 'kill "$(pidof httpd)"' || true
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=60s
+kubectl get pod apollo-shell \
+  -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,RESTARTS:.status.containerStatuses[0].restartCount'
+kubectl get events --field-selector involvedObject.name=apollo-shell --sort-by=.lastTimestamp
+kubectl exec apollo-shell -- wget -qO- http://127.0.0.1:8080/
+```
+
+Output (excerpt — timestamps and worker node vary per run):
+
+```text
+NAME           UID                                    RESTARTS
+apollo-shell   6f4a8d12-9c31-4e7b-a102-1c8e54f20b91   1
+
+LAST SEEN   TYPE     REASON      OBJECT             MESSAGE
+45s         Normal   Scheduled   pod/apollo-shell   Successfully assigned default/apollo-shell to apollo11-worker
+44s         Normal   Pulling     pod/apollo-shell   Pulling image "busybox:1.36.1"
+42s         Normal   Pulled      pod/apollo-shell   Successfully pulled image "busybox:1.36.1" in 1.842s
+42s         Normal   Created     pod/apollo-shell   Created container: shell
+42s         Normal   Started     pod/apollo-shell   Started container: shell
+6s          Normal   Pulled      pod/apollo-shell   Container image "busybox:1.36.1" already present on machine
+6s          Normal   Created     pod/apollo-shell   Created container: shell
+5s          Normal   Started     pod/apollo-shell   Started container: shell
+
+Apollo11 Ignition ready
+```
+
+Notice what did **not** happen: `kube-scheduler` emitted no second `Scheduled` event, and the Pod UID stayed identical (`6f4a8d12-...`). Because `apollo-shell` remained in `etcd` with `spec.nodeName` already bound, only the worker's `kubelet` reacted—honoring `restartPolicy: Always` locally and restoring `"Apollo11 Ignition ready"`.
+
+5. **Prove `kubelet` does NOT recreate a deleted bare Pod (`Break 2` → `Recover` → clean up):**
+
+```bash
+kubectl delete -f stages/ignition/pod.yaml --wait=true
+kubectl get pod apollo-shell || true
+kubectl apply -f stages/ignition/pod.yaml
+kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
+kubectl exec apollo-shell -- wget -qO- http://127.0.0.1:8080/
+kubectl delete -f stages/ignition/pod.yaml
+```
+
+Deleting the Pod removes it from `etcd`, so `kubelet` tears down the container and leaves it `NotFound`. Reapplying `stages/ignition/pod.yaml` runs the full `kube-apiserver` → `kube-scheduler` → `kubelet` pipeline again, assigns a new UID, and restores `"Apollo11 Ignition ready"` before cleanup.
 
 ## Check yourself
 
 <details>
-<summary>A Pod is <code>Pending</code> with a <code>FailedScheduling</code> event. Which component wrote it, and which one has not seen the Pod yet?</summary>
+<summary>A Pod stays <code>Pending</code> with zero events in <code>kubectl describe pod</code>. Which component should you check first?</summary>
 
-The scheduler wrote it: no node passed its filters. No kubelet has seen the Pod, because it is not assigned to any node.
+Check `kube-scheduler` (`kubectl -n kube-system get pods`). If the scheduler itself is stopped or crashing, no `Scheduled` or `FailedScheduling` event is ever written.
 </details>
 
 <details>
-<summary><code>kubectl apply</code> returned successfully. What has actually happened?</summary>
+<summary>Why are <code>kubelet</code> and <code>containerd</code> absent from <code>kubectl -n kube-system get pods</code>?</summary>
 
-The API server checked and stored the object. Nothing has been scheduled or started yet; that happens afterwards, as other components notice the stored object.
+They are OS-level `systemd` services running directly on each host (verified via `systemctl is-active kubelet containerd`). The `kubelet` cannot be scheduled as a regular Pod because it is the process responsible for bootstrapping static Pods and starting containers.
 </details>
 
 <details>
-<summary>The control plane is down. Can users still reach the app?</summary>
+<summary>Which component talks directly to <code>etcd</code>, and how do other components see updates?</summary>
 
-Yes, if the app's Pods were already running and traffic does not depend on new changes. The kubelets keep containers running. Nothing new can be scheduled, scaled or healed until the control plane returns.
-</details>
-
-<details>
-<summary>Which component can talk to etcd directly?</summary>
-
-Only the API server. Every other component, including <code>kubectl</code>, goes through it.
+Only `kube-apiserver` connects to `etcd`. All other components (`kube-scheduler`, `kube-controller-manager`, `kubelet`, `kube-proxy`, `kubectl`) communicate with `kube-apiserver` over HTTPS REST and long-lived Watch streams.
 </details>
 
 ## Where this leads
 
-You followed a "Pod" through the cluster without looking inside it. [Pods: more than a container](./pods) explains what a Pod is, why Kubernetes does not run bare containers, and what happens when one of its containers crashes.
+Every component in this architecture reads and writes versioned API objects through `kube-apiserver`. Before authoring or debugging workloads—starting with [Pods: more than a container](./pods) and continuing through [ReplicaSets](./replicasets) and [Deployments](./deployments)—read [Objects and the API server](./objects-and-api) to inspect the schema structure, admission pipeline, and cluster-native validation tools (`kubectl api-resources`, `kubectl explain`, `--dry-run=server`) shared by every Kubernetes resource. When you are ready to run the full cluster lab hands-on, continue to the [Ignition walkthrough](../../ignition).

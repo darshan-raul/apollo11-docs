@@ -7,13 +7,9 @@ sidebar_label: "Stage 3: Mission Data (Storage)"
 # Stage 3: Mission Data
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage3`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage3`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition) and the namespaces and edge from [Stage 2](./stage-2) (Envoy Gateway on MetalLB). Namespaces: `apollo-airlines-apps`, `apollo-airlines-ui`.
 - Concepts behind this stage: [Volume lifetimes](./learn/storage/volume-lifetimes) · [Claims and provisioning](./learn/storage/claims-and-provisioning) · [StatefulSets and headless DNS](./learn/storage/statefulsets-and-headless-dns) · [StatefulSet storage and operations](./learn/storage/statefulset-storage-and-operations) · [Initialization and seeding](./learn/storage/initialization-and-seeding) · [Recovery boundaries](./learn/storage/recovery-boundaries)
-:::
-
-:::caution[Unverified]
-The manifests and script descriptions below have been checked against the pinned repository snapshot. Commands and expected results have not been rerun on a live cluster for this documentation revision.
 :::
 
 ## Where we left off
@@ -35,44 +31,63 @@ The manifests and script descriptions below have been checked against the pinned
 | DNS for databases | One ClusterIP Service | The same ClusterIP Service **plus a headless Service** (`<db>-headless`) | Each Pod also gets its own DNS name |
 | Schema | Inside the `init-*-db` Job | **ConfigMap at `/docker-entrypoint-initdb.d`**, run by Postgres on first start only | Schema creation runs during first initialization; existing databases need migrations |
 | Seed data | Same Job as the schema | **Separate `seed-*-db` Jobs**, `ON CONFLICT DO NOTHING` | Data load is a re-runnable one-shot, separate from the structure |
-| Redis | `emptyDir`, no persistence | StatefulSet, PVC at `/data`, **AOF on** (`--appendonly yes`) | Redis can reload persisted state; every-second synchronization permits recent write loss on a crash |
+| Redis | `emptyDir`, no persistence | StatefulSet, PVC at `/data`, **AOF on** (`--appendonly yes`, `--appendfsync everysec`) | Redis reloads persisted state; every-second sync permits up to 1 s of recent write loss on crash |
+| Scheduled DB dumps | None | **In-cluster `CronJob/pg-backup`** + `1Gi` `pg-backups` PVC | Compresses daily `pg_dump` `.sql.gz` backups inside the cluster (still node-local; off-cluster DR comes in Stage 9) |
 | Edge | Envoy Gateway + MetalLB (substage 5) | **Same files**, in `k8s/gateway/` and `k8s/metallb/` | Nothing to relearn; Traefik and the substages are gone |
-| App Deployments | Read values via `configMapKeyRef` | Values inline (`DATABASE_URL`, ports, URLs); ConfigMap trimmed | Same values; app code unchanged |
+| App Deployments | Read values via `configMapKeyRef` | Values inline (`DATABASE_URL`, ports, URLs); `booking` adds `wait-for-booking-db` `initContainer` | `booking` blocks startup cleanly on separate `booking-db-0` Pod; app code unchanged |
 
 ## What's in the folder
 
 | Path | What it is | New or replaces |
 |---|---|---|
-| `k8s/config/` | Two namespaces (now labelled), ConfigMaps, Secrets, 13 ServiceAccounts | Same as Stage 2 |
+| `k8s/config/` | Two namespaces (now labelled), ConfigMaps, Secrets, **14 ServiceAccounts** (13 in `-apps` incl. `pg-backup`, 1 in `-ui`, token automount off) | Replaces Stage 2's 13 ServiceAccounts |
 | `k8s/apps/<db>/<db>-sts.yaml` | StatefulSet for each Postgres DB and Redis | Replaces `k8s/infra/<db>/<db>-dep.yaml` |
 | `k8s/apps/<db>/<db>-svc.yaml` | ClusterIP Service the apps use (`identity-db`, …) | Same as Stage 2 |
 | `k8s/apps/<db>/<db>-svc-headless.yaml` | Headless Service (`clusterIP: None`) | New |
 | `k8s/apps/<db>/<db>-init-script.yaml` | Schema SQL in a ConfigMap, mounted into Postgres | Replaces the schema half of `k8s/jobs/*-init-configmap.yaml` |
 | `k8s/jobs/seed-*-db.yaml` + `*-db-seed.yaml` | Seed Jobs and their SQL ConfigMaps | Replaces `init-*-db` Jobs |
-| `k8s/apps/<service>/` | The six app Deployments and Services | Same as Stage 2 (values inlined) |
+| `k8s/jobs/pg-backup-cronjob.yaml` | `pg-backups` 1Gi PVC + daily `pg-backup` `CronJob` (`0 2 * * *`) | New: in-cluster logical backups |
+| `k8s/apps/<service>/` | The six app Deployments and Services (`booking` includes `wait-for-booking-db` `initContainer`) | Same as Stage 2 (values inlined) |
 | `k8s/gateway/`, `k8s/metallb/` | Envoy Gateway and MetalLB | Copied from Stage 2 substages 4–5 |
-| `scripts/apply.sh` | Seven phases: config → apps and StatefulSets → wait → seed → MetalLB → Envoy Gateway → routes | Replaces Stage 2's `--substage` script |
-| `scripts/generate-certs.sh`, `verify.sh`, `verify-tls.sh`, `teardown.sh` | Certificate, checks, clean removal | Moved out of the Traefik folder |
+| `scripts/apply.sh` | Seven phases: config → apps and StatefulSets → wait → seed (+ backup CronJob) → MetalLB → Envoy Gateway → routes | Replaces Stage 2's `--substage` script (supports `--context`) |
+| `scripts/generate-certs.sh`, `verify.sh`, `verify-tls.sh`, `teardown.sh` | Certificate, checks, trusted-HTTPS workflow, clean removal (all accept `--context kind-apollo11\|kind-apollo11-dev`) | Moved out of the Traefik folder |
+| `../../learner-work/stage3/` | Author-Before-Bootstrap `booking-db` StatefulSet + Headless Service lab | Offline authoring practice before bootstrapping |
 
 ## Walkthrough
+
+### Practice before bootstrapping (`learner-work/stage3/`)
+
+Before deploying the full Stage 3 fleet, practice converting `booking-db` from a stateless `Deployment` + `emptyDir` into a `StatefulSet` + `Headless` Service in [`learner-work/stage3/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage3/README.md) and inspect the API fields you will write:
+
+```bash
+kubectl explain statefulset.spec.volumeClaimTemplates
+kubectl explain cronjob.spec.concurrencyPolicy
+
+mkdir -p learner-work/stage3/work
+cp learner-work/stage3/starter/* learner-work/stage3/work/
+# Convert booking-db-dep.yaml -> booking-db-sts.yaml (with PGDATA & volumeClaimTemplates)
+# and add booking-db-svc-headless.yaml in learner-work/stage3/work/
+bash learner-work/stage3/check.sh
+bash learner-work/stage3/check.sh --solution   # compare against the reference solution
+```
 
 ### Step 1: Replace Stage 2 and apply
 
 ```bash
-kubectl config current-context                # must be kind-apollo11
+kubectl config current-context                # must be kind-apollo11 (or pass --context kind-apollo11-dev)
 bash stages/stage2/scripts/teardown.sh        # Stage 3 is a snapshot, not a patch
-bash stages/stage3/scripts/apply.sh           # add --skip-build to reuse loaded images
+bash stages/stage3/scripts/apply.sh           # add --skip-build to reuse loaded images, or --context
 ```
 
-[`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/scripts/apply.sh) runs seven phases:
+[`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/scripts/apply.sh) runs seven phases:
 
 1. Namespaces, config, Secrets, ServiceAccounts.
 2. Everything under `k8s/apps/`: four StatefulSets, their Services and schema ConfigMaps, and the six app Deployments.
 3. Wait for each StatefulSet and its `-0` Pod to be Ready, then for the app Deployments.
-4. Run the three `seed-*-db` Jobs and wait for `Complete`.
+4. Run the three `seed-*-db` Jobs, wait for `Complete`, and apply `pg-backup-cronjob.yaml`.
 5. MetalLB and its IP pool.
 6. Envoy Gateway (server-side apply).
-7. GatewayClass, EnvoyProxy, the TLS Secret if missing, Gateway, ReferenceGrant, six HTTPRoutes. Then wait for `Programmed`.
+7. GatewayClass, EnvoyProxy, the TLS Secret if missing, Gateway, ReferenceGrant, eight HTTPRoutes. Then wait for `Programmed`.
 
 - **Why tear down Stage 2:** its `identity-db` Deployment and the new `identity-db` StatefulSet would both carry `app: identity-db`. The `identity-db` Service would send traffic to both an empty-dir database and the persistent one.
 - **Why the order:** on a successful first initialization, the Postgres entrypoint creates the schema before starting its normal network server. The script waits for workloads before launching seed Jobs. The `pg_isready` probe checks connection status, not tables: partial initialization or an incompatible existing schema can still make a seed fail. Inspect Job logs rather than treating Ready as schema validation.
@@ -80,7 +95,7 @@ bash stages/stage3/scripts/apply.sh           # add --skip-build to reuse loaded
 
 ### Step 2: Read one StatefulSet
 
-Open [`identity-db-sts.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml) and [`identity-db-svc-headless.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/apps/identity-db/identity-db-svc-headless.yaml):
+Open [`identity-db-sts.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml) and [`identity-db-svc-headless.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/apps/identity-db/identity-db-svc-headless.yaml):
 
 ```yaml
 # identity-db-sts.yaml (trimmed)
@@ -158,7 +173,7 @@ kubectl get jobs -n apollo-airlines-apps                                        
 kubectl exec -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity -tAc "SELECT count(*) FROM users;"   # 2
 ```
 
-From [`identity-db-init-script.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/apps/identity-db/identity-db-init-script.yaml), [`seed-identity-db.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/jobs/seed-identity-db.yaml) and [`identity-db-seed.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage3/k8s/jobs/identity-db-seed.yaml):
+From [`identity-db-init-script.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/apps/identity-db/identity-db-init-script.yaml), [`seed-identity-db.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/seed-identity-db.yaml), [`identity-db-seed.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/identity-db-seed.yaml), and [`booking-dep.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/apps/booking/booking-dep.yaml):
 
 The schema ConfigMap contains the initial table definitions. The Job runs the following command inside a separate PostgreSQL client container; this excerpt is copied from `seed-identity-db.yaml`:
 
@@ -180,7 +195,13 @@ command:
 
 - **Schema, via the entrypoint hook:** the official Postgres image runs every file in `/docker-entrypoint-initdb.d` **only when the data directory is empty**. A fresh volume gets the tables. Every later start logs "Skipping initialization" and leaves the data alone.
 - **Seed data, via a Job:** on a fresh install, two users, six airports, and 31 days of flights (186 rows). Later seed runs can add future departures as the date advances. `ON CONFLICT DO NOTHING` makes the Job safe to rerun. The booking seed is just `SELECT 1`: bookings are created at runtime.
-- **Why not an init container for the schema:** an init container must *finish* before the Postgres container starts. One that waits for `pg_isready` on `127.0.0.1` waits for a server that can't start until it exits. Neither moves. The comment at the top of the StatefulSet file records this.
+- **Same-Pod `initContainer` deadlock vs. cross-Pod `wait-for-booking-db`:** an `initContainer` must exit `0` before the kubelet starts the main `containers[]` in the **same** Pod. Running `pg_isready -h 127.0.0.1` inside `identity-db`'s own `initContainer` deadlocks (`Init:0/1` forever) because Postgres cannot start until init exits. By contrast, `booking-dep.yaml` runs `wait-for-booking-db` (`until pg_isready -h booking-db -p 5432 -U postgres`), which succeeds because `booking-db-0` lives in a **separate** Pod and becomes Ready independently:
+
+```bash
+kubectl get pods -n apollo-airlines-apps -l app=booking \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" init="}{.status.initContainerStatuses[0].name}{" ready="}{.status.initContainerStatuses[0].ready}{" exit="}{.status.initContainerStatuses[0].state.terminated.exitCode}{"\n"}{end}'
+```
+
 - **Why split schema from data:** the structure belongs to every copy of the database, so it travels with the Pod's first start. The data load is an operation you choose to run, so it stays a Job.
 - **Compared with Stage 2:** one `init-*-db` Job did both, once, with `restartPolicy: Never`. If its database came back empty, nothing recreated even the tables.
 
@@ -238,6 +259,42 @@ What each operation does to the data (all on `identity-db`):
 - **A PVC in use doesn't vanish at once:** a `kubectl delete pvc` sits in `Terminating` (the `kubernetes.io/pvc-protection` finalizer) until no Pod uses it.
 - **What would keep the data after a PVC delete:** `persistentVolumeReclaimPolicy: Retain`. The PV then becomes `Released` with data intact, and an administrator must recover and rebind it before reuse. Real protection is a backup you have restored at least once: [Recovery boundaries](./learn/storage/recovery-boundaries).
 
+**Redis AOF persistence (`redis-sts.yaml`):** [`redis-sts.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/apps/redis/redis-sts.yaml) passes split command arguments (`["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", "60", "100"]`) backed by `redis-data-redis-0` at `/data` (note each flag and value is its own array element; passing `"--appendonly yes"` as one string makes `redis-server` reject it). Prove a key survives Pod replacement:
+
+```bash
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli SET lab:persist ok
+sleep 2
+kubectl delete pod -n apollo-airlines-apps redis-0 --wait=true
+kubectl wait --for=condition=Ready pod/redis-0 -n apollo-airlines-apps --timeout=60s
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli GET lab:persist   # "ok"
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli DEL lab:persist
+```
+
+**PVC deletion data-loss boundary & re-seed recovery:** Scaling `flight-db` to `0`, deleting `pg-data-flight-db-0`, and scaling back to `1` destroys the `Delete`-policy PV; the entrypoint hook recreates empty tables (`0` flights), and you recover seeded rows by re-running `seed-flight-db`:
+
+```bash
+kubectl scale statefulset/flight-db -n apollo-airlines-apps --replicas=0
+kubectl delete pvc pg-data-flight-db-0 -n apollo-airlines-apps
+kubectl scale statefulset/flight-db -n apollo-airlines-apps --replicas=1
+kubectl wait --for=condition=Ready pod/flight-db-0 -n apollo-airlines-apps --timeout=60s
+kubectl exec -n apollo-airlines-apps flight-db-0 -- psql -U postgres -d flight -tAc 'SELECT count(*) FROM flights;'  # 0
+kubectl delete job seed-flight-db -n apollo-airlines-apps
+kubectl apply -f stages/stage3/k8s/jobs/seed-flight-db.yaml
+kubectl wait --for=condition=Complete job/seed-flight-db -n apollo-airlines-apps --timeout=60s
+kubectl exec -n apollo-airlines-apps flight-db-0 -- psql -U postgres -d flight -tAc 'SELECT count(*) FROM flights;'  # 186
+```
+
+**Scheduled logical backups (`CronJob/pg-backup`):** [`pg-backup-cronjob.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/pg-backup-cronjob.yaml) defines a `1Gi` `pg-backups` PVC and a daily `CronJob` (`schedule: "0 2 * * *"`, `concurrencyPolicy: Forbid`, `serviceAccountName: pg-backup`, `restartPolicy: OnFailure`) that runs `pg_dump` + `gzip` across `identity-db`, `flight-db`, and `booking-db` (pruning after `7` days / keeping the last `5` per database). Because `standard` uses `WaitForFirstConsumer`, `pvc/pg-backups` stays `Pending` until a backup Job Pod schedules. Trigger one manually and watch the PVC bind:
+
+```bash
+kubectl get pvc pg-backups -n apollo-airlines-apps            # Pending until first Job schedules
+kubectl create job --from=cronjob/pg-backup pg-backup-manual -n apollo-airlines-apps
+kubectl wait --for=condition=Complete job/pg-backup-manual -n apollo-airlines-apps --timeout=120s
+kubectl get pvc pg-backups -n apollo-airlines-apps            # now Bound (1Gi, ReadWriteOnce)
+kubectl logs job/pg-backup-manual -n apollo-airlines-apps     # identity-*.sql.gz, flight-*.sql.gz, booking-*.sql.gz
+kubectl delete job pg-backup-manual -n apollo-airlines-apps
+```
+
 ### Step 6: See the two DNS names
 
 ```bash
@@ -258,13 +315,21 @@ R identity-db-0.identity-db-headless    # the Pod IP, by Pod name
 ### Step 7: See that the volume also pins the Pod to a node
 
 ```bash
-kubectl get pod identity-db-0 -n apollo-airlines-apps -o wide          # NODE column
-kubectl get pv $(kubectl get pvc pg-data-identity-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.volumeName}') \
-  -o jsonpath='{.spec.nodeAffinity}{"\n"}'
+NODE=$(kubectl get pod identity-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
+PV=$(kubectl get pvc pg-data-identity-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.volumeName}')
+kubectl get pv "$PV" -o jsonpath='{.spec.nodeAffinity}{"\n"}'
+
+# Prove node pinning on multi-worker kind-apollo11 (skip on single-node kind-apollo11-dev):
+kubectl cordon "$NODE"
+kubectl delete pod identity-db-0 -n apollo-airlines-apps --wait=true
+kubectl get pod identity-db-0 -n apollo-airlines-apps            # Pending
+kubectl describe pod identity-db-0 -n apollo-airlines-apps | tail -n 15   # Unschedulable: node unschedulable / volume affinity conflict
+kubectl uncordon "$NODE"
+kubectl wait --for=condition=Ready pod/identity-db-0 -n apollo-airlines-apps --timeout=60s
 ```
 
 - **What it means:** a local-path PV can only be used on its node, so the scheduler must put `identity-db-0` there, every time.
-- **Why this way:** node affinity keeps the replacement attached to its existing files. If that node is unavailable or cordoned, a replacement `identity-db-0` cannot use another node's directory and may stay `Pending`. Read the Pod events: a cordoned node may be reported as unschedulable, while another node may show a volume affinity conflict. Restore access to the original node when possible. Recreating a claim allocates new storage and cannot recover the old files.
+- **Why this way:** node affinity keeps the replacement attached to its existing files. When `$NODE` is cordoned, `identity-db-0` stays `Pending` (`Unschedulable`) rather than moving to the second worker because the second worker cannot satisfy `PV.spec.nodeAffinity`. Uncordoning restores scheduling onto `$NODE`. (On single-node `kind-apollo11-dev`, there is no second worker to fail over against, so `verify.sh` skips this `cordon` drill there.)
 - **Compared with Stage 2:** an `emptyDir` database could start on any node, because it started empty anyway. Persistence on node-local disk trades freedom of placement for data that stays. Network-attached volumes (EBS, Persistent Disk) can move between nodes; that is a cloud topic for [Stage 9](./stage-9).
 
 ### Step 8: Check the edge and the full workflow
@@ -279,11 +344,11 @@ curl --fail-with-body --show-error --silent --max-time 15 \
   --cacert /tmp/apollo-ca.crt --resolve "identity.apollo.local:443:$GW" \
   -o /dev/null -w 'identity readyz=%{http_code}\n' \
   https://identity.apollo.local/readyz
-bash stages/stage3/scripts/verify-tls.sh
-bash stages/stage3/scripts/verify.sh
+bash stages/stage3/scripts/verify-tls.sh --context kind-apollo11
+bash stages/stage3/scripts/verify.sh --context kind-apollo11
 ```
 
-- **What you see:** `identity readyz=200` for a successful HTTPS request. `verify-tls.sh` checks trusted HTTPS, hostname rejection, login, populated search, booking, and cancellation. `verify.sh` also checks StatefulSets, PVCs, headless DNS, seed counts, and a booking surviving database Pod replacement.
+- **What you see:** `identity readyz=200` for a successful HTTPS request. `verify-tls.sh` checks trusted HTTPS, hostname rejection, login, populated search, booking, and cancellation. `verify.sh` runs **85 checks** on multi-worker `kind-apollo11` (**83** on single-worker `kind-apollo11-dev`), validating StatefulSets, PVCs, PV `nodeAffinity`, headless DNS, seed counts, booking survival across `booking-db-0` deletion, Redis AOF survival, `wait-for-booking-db` init status, `CronJob/pg-backup` execution, the multi-worker `cordon` proof, and `verify-tls.sh`.
 - **Why this way:** `--resolve` directs the hostname to MetalLB's current IP while preserving TLS hostname verification. (On Docker Desktop for macOS/Windows where MetalLB IPs are not host-routable, refer to [Local Gateway and browser access](./labs/local-access) for port-forwarding or containerized verification.) The certificate is read from this installation's Secret, since teardown and reapply can replace it. An HTTP redirect alone would not prove the HTTPS route works.
 - **Compared with Stage 2:** the access mechanism is the same, but the verifier now checks storage and a record surviving replacement. The built-in readiness endpoint alone does not prove data survival.
 - **Verification scope:** the verifier replaces `booking-db-0`, causing another brief database outage. Its booking check covers Pod replacement with the original volume; it does not prove backup restoration. See [Recovery boundaries](./learn/storage/recovery-boundaries).
@@ -310,7 +375,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | Probes are basic; a slow first start and a hung process look alike | The kubelet can't tell "starting" from "stuck" | [Stage 4](./stage-4): startup, liveness and readiness probes |
 | No resource requests or limits; no PodDisruptionBudgets | Placement lacks resource reservations; voluntary disruptions can interrupt service | [Stage 4](./stage-4): requests/limits, PDBs |
 | Data lives on one node's disk, one copy | Destruction of that node's storage loses the files | [Stage 9](./stage-9) (planned): cloud volumes |
-| No backup or restore | There is no recovery copy after volume deletion | [Stage 9](./stage-9) (planned): Velero |
+| No off-cluster backup or verified restore | `pg-backup` `CronJob` writes `.sql.gz` dumps to a node-local `1Gi` PVC, so node loss destroys both DBs and backups | [Stage 9](./stage-9) (planned): Velero |
 | Schema changes need a manual migration | Init scripts don't rerun on existing data | Not covered in the verified stages |
 | Dozens of YAML files applied by a script | Repeated values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
 | Any Pod can reach any database | No network rules between namespaces or tiers | Stage 8 (planned): NetworkPolicies |
@@ -324,18 +389,18 @@ The [troubleshooting page](./troubleshooting) has more.
 | Recovery | `restart:` on one host | None | ReplicaSet replaces Pods | Same | **Same Pod name, same volume** |
 | Namespaces | — | `default` | `apollo-airlines` | `apollo-airlines-apps` / `-ui` | Same |
 | Service discovery | Docker DNS | Pod IP only | Service + cluster DNS | Cross-namespace DNS names | **+ headless per-Pod names** |
-| External access | `ports:` | `kubectl port-forward` | NodePort | Envoy Gateway on a MetalLB IP | Same |
+| External access | `ports:` | `kubectl port-forward` | `ClusterIP` + `port-forward` | Envoy Gateway on a MetalLB IP | Same |
 | TLS | None | None | None | Wildcard cert at the Gateway | Same |
 | Config / secrets | `environment:` | Inline in `pod.yaml` | ConfigMap / Secret | One copy per namespace | Same |
 | Data | Named volume | — | `emptyDir` (ephemeral) | `emptyDir` (ephemeral) | **PVC per Pod (local-path, 1Gi)** |
-| Schema and seed | `init.sql` mount | — | One Job per DB | One Job per DB | **Entrypoint hook + seed Job** |
+| Schema and seed | `init.sql` mount | — | One Job per DB | One Job per DB | **Entrypoint hook + seed Job + `pg-backup` CronJob** |
 
 The teardown now also audits and removes owned Gateway API, Envoy Gateway and MetalLB cluster resources. If custom resources outside this stage still use those CRDs, it retains the shared definitions and exits with a list of those resources. Inspect that list before continuing; namespace deletion alone is not proof of a clean teardown.
 
 ## Clean up
 
 ```bash
-bash stages/stage3/scripts/teardown.sh     # deletes the namespaces; PVCs and their PVs go too
+bash stages/stage3/scripts/teardown.sh --context kind-apollo11     # deletes the namespaces; PVCs and their PVs go too
 kubectl get ns apollo-airlines-apps apollo-airlines-ui envoy-gateway-system metallb-system   # all NotFound
 kubectl get pv                             # no apollo claims left
 ```
@@ -347,8 +412,9 @@ Teardown deletes the data. That is intended: the next stage starts from its own 
 - Why `identity-db-0` comes back with its data when Stage 2's database did not.
 - How a StatefulSet's claim template becomes a PVC, a PV and a directory on one node.
 - Which operations retain the claim under Apollo's defaults, and why deleting a claim or destroying its backing storage loses files.
-- Why the schema runs from `/docker-entrypoint-initdb.d` and the seed runs as a Job, and why an init container would deadlock.
+- Why the schema runs from `/docker-entrypoint-initdb.d` and the seed runs as a Job, and why a same-Pod `initContainer` waiting on `127.0.0.1` deadlocks whereas `booking`'s `wait-for-booking-db` `initContainer` succeeds against `booking-db-0`.
+- Why `pvc/pg-backups` stays `Pending` under `WaitForFirstConsumer` until the `pg-backup` `CronJob` schedules a Job Pod, and why in-cluster node-local backups still do not replace off-cluster DR.
 - What a headless Service returns, and why the apps still use the normal one.
-- Why node-local storage pins a database Pod to one node.
+- Why node-local storage pins a database Pod to one node when you `cordon` it.
 
 **Next:** [Stage 4: Flight Control](./stage-4) teaches the kubelet to tell "starting" from "stuck" and explains resource reservations and disruption controls. The databases still have one member and node-local storage.

@@ -1,46 +1,54 @@
 ---
 title: "k9s: The Same Checks in a Terminal UI"
-description: "Repeat every inspection from Ignition and Stage 1 in k9s: nodes, control-plane Pods, the Deployment → ReplicaSet → Pod chain, Service endpoints, config and identity, Jobs, events, logs and rollout history."
+description: "Repeat Stage 1 inspections in k9s: nodes, control-plane Pods, ownership chains, ClusterIP Services and EndpointSlices, configuration and ServiceAccount identity, Jobs, events, logs, and rollout history."
 sidebar_label: "k9s tutorial"
 ---
 
 # k9s: the same checks in a terminal UI
 
 :::info[Page type · flight deck tutorial]
-- **Start state:** Stage 1 running on `kind-apollo11`. Optional: the `apollo11-sandbox` cluster from [Contexts and a second cluster](./contexts-and-clusters), to try context switching.
-- **Scope:** only the *checks* from [Ignition](../ignition) and [Stage 1](../stage-1). Nothing on this page changes the cluster; k9s runs in read-only mode throughout.
-- **Builds on:** [kubectl: zero to hero](./kubectl-zero-to-hero). Each section names the kubectl command it replaces.
+- **Start state:** Stage 1 running on `kind-apollo11` (or `kind-apollo11-dev`). Optional: the `apollo11-sandbox` cluster from [Contexts and a second cluster](./contexts-and-clusters) to practise switching contexts.
+- **Scope:** repeats the inspections from [Ignition](../ignition) and [Stage 1](../stage-1). `k9s` runs with `--readonly` throughout; only the reversible self-healing drill triggers a Pod delete via `kubectl` and proves recovery via `curl`.
+- **Builds on:** [kubectl: zero to hero](./kubectl-zero-to-hero). Each section notes the equivalent `kubectl` commands.
 :::
 
-:::caution[Unverified]
-Key bindings were checked against the k9s README (v0.50 series), not on a recorded run against the pinned commit. If a key does nothing in your version, press `?` for that screen's list.
+:::caution[UI keybinding note]
+Key bindings below follow the `k9s` `v0.50` series (`mise.toml` installs `k9s = "latest"`). They were not captured from a live screen recording against the pinned commit—if a key differs in your release, press `?` for that view's help.
 :::
 
-**You will be able to:** move through a cluster's objects by keyboard, follow ownership and wiring between them, and read events and logs without retyping names.
+**You will be able to:** navigate Kubernetes objects by keyboard, follow `ownerReferences` and Service wiring, inspect identity and Secret boundaries, and verify live recovery with `curl`.
 
-## Why a terminal UI
+## How `k9s` talks to the cluster — and what it does not do
 
-| | kubectl | k9s |
+| | `kubectl` | `k9s` |
 |---|---|---|
-| Model | One command, one snapshot | A live screen that keeps refreshing (every 2 s by default) |
-| Finding things | Type names, selectors, JSONPath | Type a view name, filter as you type, `Enter` to drill down |
-| Following links | Copy a name into the next command | Owner, Pods, containers, logs: one key each |
-| Scripting, CI, docs | **Yes** | No |
-| What it talks to | The API server, via your kubeconfig | The same API server, the same kubeconfig, the same permissions |
+| Request model | One HTTP request per command | `client-go` list/watch informers over HTTPS to `kube-apiserver` (2 s UI refresh) |
+| Navigation | Type resource names, selectors, JSONPath | Type `:resource`, `/` filter, `Enter` to drill down |
+| Relationships | Query `ownerReferences` / `EndpointSlice` separately | `Shift-J` (owner), `u` (used by), `:xray` |
+| Automation & scripts | **Yes** | No |
+| Auth & permissions | Active `kubeconfig` context | Same `kubeconfig`, same client cert, same RBAC |
 
-k9s doesn't know anything kubectl can't tell you. It saves typing, and its live refresh makes change visible: a Pod going from `Terminating` to a new `Running` Pod is something you watch happen rather than reconstruct from two snapshots.
+- **`--readonly` is a client-side UI lock, not RBAC:** Passing `--readonly` disables mutating hotkeys inside the `k9s` process, while `kube-apiserver` still authenticates the `kind-apollo11` admin certificate from `~/.kube/config`.
+- **`Shift-F` port-forward data path:** Pressing `Shift-F` on a Pod opens a SPDY/WebSocket stream `workstation -> kube-apiserver -> kubelet -> single Pod`, bypassing `kube-proxy` Service VIP load balancing and terminating when `k9s` exits.
+
+| Action in `k9s` | What it actually does | What it does NOT do |
+|---|---|---|
+| `--readonly` | Disables delete/edit/scale/shell actions in the TUI | Does **not** restrict server-side RBAC or hide Secrets (`x` still decodes base64 if your user can `get secrets`) |
+| `:secrets` + `x` | Base64-decodes `Opaque` Secret `.data` values locally | Does **not** mean Secrets are encrypted in transit/storage by `k9s` |
+| `:ctx` switch | Changes active cluster in `k9s` (and depending on version/config may update `current-context` in `~/.kube/config`) | Does **not** isolate shells like `export KUBECONFIG=...` in Stage 10 missions |
+| `y` (View YAML) | Displays live stored object YAML from `kube-apiserver` | Does **not** show OpenAPI field docs (use `kubectl explain`) or perform admission dry-runs (`kubectl diff`, `--dry-run=server`) |
+| `Shift-F` (`:pf`) | Forwards to one Pod via `kube-apiserver` | Does **not** test `kube-proxy` Service load balancing or replace `kubectl debug` ephemeral containers |
 
 ## Install and launch
 
 ```bash
-mise use -g k9s          # or: brew install k9s · winget install k9s · see k9scli.io for others
+mise use -g k9s          # or: brew install k9s · winget install k9s
 k9s version
 k9s --context kind-apollo11 -n apollo-airlines --readonly
 ```
 
-- **`--readonly`** turns off every key that would change the cluster (delete, edit, scale, shell). Use it on this page, and on any cluster you only came to look at.
-- **`--context` / `-n`** pick the starting context and namespace. Without them k9s uses `current-context` and its namespace, like kubectl.
-- **Quit** with `:q` or `Ctrl-C`.
+- **`--context` / `-n`:** Select the starting context and namespace without relying on `current-context`.
+- **Quit:** `:q` or `Ctrl-C`.
 
 ### Read the screen
 
@@ -55,162 +63,154 @@ k9s --context kind-apollo11 -n apollo-airlines --readonly
 │ booking-6c9f7d…-2xk4q     1/1    Running    0         10.244.1.12  apollo… │
 ```
 
-- **Top left:** context, cluster and user. This is the first thing to check, every time. It is the k9s version of `kubectl config current-context`.
-- **Top middle:** numbered namespaces. `0` = all namespaces, `1`… = recently used ones.
-- **Top right:** the keys that work on this screen. They change from view to view.
-- **Title bar:** the view, its namespace and the row count. A filter shows up here too.
+- **Top left:** `Context`, `Cluster`, `User`—always verify this first, just like `kubectl config current-context`.
+- **Top middle:** Namespace shortcuts (`0` = all namespaces).
+- **Top right:** Active view hotkeys.
 
-### The keys you need
+### Essential keys
 
-| Key | Does |
+| Key | Action |
 |---|---|
-| `:` + name, `Enter` | Open a view: `:pods`, `:deploy`, `:rs`, `:svc`, `:jobs`, `:cm`, `:secrets`, `:sa`, `:events`, `:nodes`, `:ns`, `:ctx`. Any resource name or short name works, e.g. `:endpointslices` |
-| `:pods kube-system` · `:pods app=booking` | A view plus a namespace, or plus a label selector, in one go |
-| `/` + text | Filter rows by name (regex). `/-l app=booking` filters by label. `Esc` clears |
-| `Enter` | Drill down: Deployment → its Pods, Pod → its containers, Node → its Pods |
-| `Esc` | Back up one level |
-| `d` · `y` | Describe · YAML of the selected row |
-| `l` · `p` | Logs · previous container's logs |
-| `Shift-J` | Jump to the selected object's owner |
-| `u` | On a ConfigMap, Secret or ServiceAccount: what uses it |
-| `:xray deploy apollo-airlines` | A tree of Deployments → ReplicaSets → Pods → containers, with the ConfigMaps, Secrets and ServiceAccounts each one uses |
-| `?` | Every key for the current view |
-| `Ctrl-A` | Every view name and alias |
+| `:` + resource, `Enter` | Switch view (`:pods`, `:deploy`, `:rs`, `:svc`, `:endpointslices`, `:jobs`, `:cm`, `:secrets`, `:sa`, `:events`, `:nodes`, `:ns`, `:ctx`) |
+| `:pods kube-system` · `:pods app=booking` | Open a view scoped to a namespace or label selector |
+| `/` + text | Filter rows (`/-l app=booking` filters by label; `Esc` clears) |
+| `Enter` / `Esc` | Drill down (`Deployment` → `Pods`, `Node` → `Pods`) / back up |
+| `d` · `y` | Describe (`Events:` included) · stored YAML (pair with `kubectl explain <field>` for schema docs) |
+| `l` · `p` | Container logs · previous terminated container logs |
+| `Shift-J` | Jump to owner (`metadata.ownerReferences`) |
+| `u` | On a ConfigMap, Secret, or ServiceAccount: Pods referencing it |
+| `:xray deploy apollo-airlines` | Tree view: `Deployment -> ReplicaSet -> Pod -> container` with mounted ConfigMaps, Secrets, and ServiceAccounts |
+| `?` · `Ctrl-A` | Help for current view · list all API views (compare with `kubectl api-resources`) |
 
-## Check 1: which cluster, which nodes
+## Check 1: cluster context and nodes
 
-*From Ignition Step 1. kubectl: `kubectl config get-contexts`, `kubectl get nodes -L node-role,workload`.*
+*Ignition cluster check — `kubectl`: `kubectl config get-contexts`, `kubectl get nodes -L node-role,workload`.*
 
-1. `:ctx` lists every context in your kubeconfig. The current one is marked. If you created the sandbox, both `kind-apollo11` and `kind-apollo11-sandbox` appear.
-2. `:nodes` shows the three Apollo nodes with status, roles, version and age.
-3. Select `apollo11-worker` and press `y`: under `metadata.labels` you find `node-role: worker` and `workload: app`, set by `kind-config.yaml`.
-4. Press `Enter` on a worker: the Pods scheduled on that node, across all namespaces. `Esc` to go back.
+1. `:ctx` lists kubeconfig contexts (`kind-apollo11`, plus `kind-apollo11-sandbox` if created).
+2. `:nodes` lists the 3 nodes in `kind-apollo11` (`apollo11-control-plane`, `apollo11-worker`, `apollo11-worker2`). *(If you deployed on single-node `kind-apollo11-dev` via `kind-config-single.yaml`, only `apollo11-dev-control-plane` appears, labeled `node-role=control-plane,workload=app`.)*
+3. Select `apollo11-worker` and press `y`: `metadata.labels` shows `node-role: worker` and `workload: app`.
+4. Press `Enter` on a node to list all Pods scheduled onto it across namespaces. CPU/memory metrics show `n/a` until `metrics-server` is installed in Stage 7.
 
-- **What it replaces:** `kubectl get pods -A --field-selector spec.nodeName=apollo11-worker`. Node → Pods is one key here.
-- **CPU and memory columns** show `n/a` on the kind cluster: there is no metrics-server yet. That arrives with autoscaling in Stage 7.
+## Check 2: control-plane static Pods and DaemonSets
 
-## Check 2: the control-plane components
-
-*From Ignition Step 2. kubectl: `kubectl -n kube-system get pods -o wide`, `kubectl -n kube-system get daemonsets`.*
+*Ignition architecture check — `kubectl`: `kubectl -n kube-system get pods -o wide`, `kubectl -n kube-system get daemonsets`.*
 
 1. `:pods kube-system`.
-2. Look for the four static Pods whose names end in `-apollo11-control-plane`: `etcd-…`, `kube-apiserver-…`, `kube-controller-manager-…`, `kube-scheduler-…`.
-3. Select `kube-apiserver-apollo11-control-plane` and press `Shift-J`: the owner is the **Node** `apollo11-control-plane`, not a controller. That is what "static Pod, mirrored by the kubelet" looks like.
-4. `:ds` (DaemonSets): `kube-proxy` and `kindnet` show `DESIRED 3 / READY 3`, one per node. `Enter` on one lists its three Pods, one per node.
+2. Inspect the four static Pods (`etcd-…`, `kube-apiserver-…`, `kube-controller-manager-…`, `kube-scheduler-…`). Select `kube-apiserver-…` and press `Shift-J`: its owner is the **Node**, proving kubelet mirrors static Pod manifests from `/etc/kubernetes/manifests/`.
+3. `:ds` (`DaemonSets`): `kube-proxy` and `kindnet` show `DESIRED 3 / READY 3` on a 3-node cluster (`1/1` on `kind-apollo11-dev`).
 
-## Check 3: the ownership chain
+## Check 3: Deployment → ReplicaSet → Pod ownership chain
 
-*From Stage 1 Step 3. kubectl: `kubectl get deploy,rs,pods -l app=booking` and the `ownerReferences` custom-columns query.*
+*Stage 1 ownership check — `kubectl`: `kubectl get deploy,rs,pods -l app=booking`.*
 
-1. `:deploy` in `apollo-airlines`. Every app shows `READY 2/2`.
-2. Select `booking`, press `Enter`: the two booking Pods. The Deployment → Pods step went through the ReplicaSet without you naming it.
-3. Select one Pod, press `Shift-J`: k9s jumps to its owner, the **ReplicaSet** `booking-<hash>`. Press `y` on it and read `metadata.ownerReferences`: `kind: Deployment, name: booking`.
-4. `:rs` and `/booking`: the ReplicaSet with `DESIRED 2 CURRENT 2 READY 2`.
-5. `:xray deploy apollo-airlines`, then `/booking`: the whole chain as one tree, Deployment → ReplicaSet → Pods → container, with the ConfigMap, Secret and ServiceAccount hanging off the Pods. This is the closest thing to `kubectl tree` without a plugin.
+1. `:deploy` in `apollo-airlines`: all 6 app Deployments show `READY 2/2`; all 4 infra Deployments (`identity-db`, `flight-db`, `booking-db`, `redis`) show `1/1`.
+2. Select `booking`, press `Enter` to list its 2 Pods. Select one Pod and press `Shift-J` to jump to `ReplicaSet/booking-<hash>`, then press `y` to inspect `metadata.ownerReferences` pointing to `Deployment/booking`.
+3. Run `:xray deploy apollo-airlines` and filter `/booking` to view the full hierarchy including `apollo-airlines-config`, `apollo-airlines-secrets`, and `ServiceAccount/booking`.
 
-- **What it shows:** the same chain as the kubectl query, walked in the other direction: Pod → ReplicaSet → Deployment.
-- **Pod names:** the prefix of every booking Pod is the ReplicaSet's name. k9s doesn't hide that; it just saves you copying it.
+## Check 4: how Stage 1 `ClusterIP` Services select Pods
 
-### Optional: watch self-healing live
+*Stage 1 Service & EndpointSlice check — `kubectl`: `kubectl get svc booking`, `kubectl get endpointslice -l kubernetes.io/service-name=booking`.*
 
-Leave k9s on `:pods` with `/-l app=booking`. In another terminal, run the self-healing command from Stage 1 Step 8 (this is the only line on this page that changes anything, and it is the one the walkthrough already ran):
+1. `:svc`, select `booking`. All **10 Stage 1 Services** (6 apps + 3 Postgres + Redis) show **`TYPE ClusterIP`** with a virtual `CLUSTER-IP`, `PORT(S) 8082/TCP` for `booking`, and **zero `nodePort`s** (`NodePort 30080–30084` is introduced in Stage 2 Substage 2).
+2. Press `d` on `booking`: `Selector: app=booking` and `Endpoints:` lists two `<pod-ip>:8082` pairs.
+3. `:endpointslices`, filter `/booking`, press `y`: confirm two ready endpoints (`conditions.ready: true`) matching the `IP` column in `:pods`.
+4. Check `notification` (`8084/TCP`) and `frontend` (`3000/TCP`): likewise `TYPE ClusterIP` with no node port.
 
-```bash
-kubectl delete -n apollo-airlines --wait=false \
-  $(kubectl get pod -n apollo-airlines -l app=booking -o name | head -1)
+```text
+# Equivalent kubectl verification (ClusterIP and Pod IPs vary per run)
+$ kubectl -n apollo-airlines get svc booking notification
+NAME           TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+booking        ClusterIP   10.96.45.18    <none>        8082/TCP   5m
+notification   ClusterIP   10.96.91.204   <none>        8084/TCP   5m
 ```
 
-- **What you see in k9s:** the deleted Pod turns to `Terminating`, a new row appears with a new name in `ContainerCreating`, then `Running` with `READY 0/1`, then `1/1`. The count never stays below two for long.
-- **Compared with kubectl:** `kubectl get pods -w` prints the same transitions as separate lines. k9s updates the rows in place, so the "two replicas" invariant is visible.
+If a Service's `Endpoints` shows `<none>` while Pods are `Running`, either `spec.selector` mismatches Pod labels or the container's `/readyz` probe is failing.
 
-## Check 4: how the Service finds Pods
+## Check 5: configuration and ServiceAccount identity
 
-*From Stage 1 Step 4. kubectl: `kubectl get svc booking`, `kubectl get endpointslice -l kubernetes.io/service-name=booking -o wide`, `kubectl get pods -l app=booking -o wide`.*
+*Stage 1 config & identity check — `kubectl`: `kubectl get sa -n apollo-airlines`, `kubectl auth can-i ...`.*
 
-1. `:svc`, select `booking`. The row shows `TYPE NodePort`, the `CLUSTER-IP`, and ports `8082►30082`.
-2. Press `d`. In the describe output, `Selector: app=booking` and `Endpoints:` with two `IP:8082` entries.
-3. `:endpointslices`, then `/booking`. Press `y`: each entry under `endpoints:` has an address and `conditions.ready: true`.
-4. `:pods`, `/-l app=booking`. The `IP` column matches the addresses in the EndpointSlice.
-5. Do the same for `notification`: `:svc` shows `ClusterIP`, no node port. Only booking calls it.
+1. `:pods`, select a `booking` Pod, press `d`: under `Environment:`, variables reference `apollo-airlines-config` (`ConfigMap`) and `apollo-airlines-secrets` (`Secret`), while `Volumes:` shows **no** `kube-api-access-*` token projection mount.
+2. `:cm`, select `apollo-airlines-config`, press `d` to inspect keys (`PORT_BOOKING`, `*_SERVICE_URL`, `REDIS_URL`). Press `u` (*used by*) to list every Pod mounting or reading it (recall env vars are read only at container startup).
+3. `:secrets`, select `apollo-airlines-secrets`, press `x` to decode `POSTGRES_PASSWORD` and `JWT_SECRET`. Anyone permitted to read Secrets in the namespace can decode base64 values—Stage 8 addresses this with Vault/ESO and stricter RBAC.
+4. `:sa`: shows 13 Apollo ServiceAccounts plus `default`. Select `booking` and press `y`: confirm **`automountServiceAccountToken: false`**. Stage 1 creates zero `Role` or `RoleBinding` objects (RBAC arrives in planned Stage 8). Prove API denial with `kubectl`:
 
-- **The silent-failure check:** if a Service's describe shows `Endpoints: <none>` while its Pods are `Running`, the selector or readiness is wrong. That is row one of Stage 1's "When something looks wrong" table, found in three keystrokes.
+```bash
+kubectl auth can-i get pods --as=system:serviceaccount:apollo-airlines:booking -n apollo-airlines
+```
 
-## Check 5: configuration and identity
+```text
+no
+```
 
-*From Stage 1 Step 5. kubectl: the env JSONPath query on `deploy/booking`, `kubectl get pod … -o jsonpath='{…serviceAccountName}'`.*
+## Check 6: idempotent seed Jobs
 
-1. `:pods`, select a booking Pod, press `d`. Under `Environment:` every variable lists its source, e.g. `FLIGHT_SERVICE_URL: <set to the key 'FLIGHT_SERVICE_URL' of config map 'apollo-airlines-config'>` and `JWT_SECRET: <set to the key 'JWT_SECRET' in secret 'apollo-airlines-secrets'>`. Further up: `Service Account: booking`.
-2. `:cm`, select `apollo-airlines-config`, press `d`: every key and value.
-3. `:secrets`, select `apollo-airlines-secrets`, press `x` (decode). The password and JWT key appear in plain text.
-4. `:sa`: thirteen ServiceAccounts, one per workload and Job, plus `default`.
-5. Back on `:cm` (or `:secrets`), select `apollo-airlines-config` and press `u` (*used by*): every Pod that reads it. This is the list of Pods that need a restart when the ConfigMap changes, because env vars are only read at start-up.
+*Stage 1 init Job check — `kubectl`: `kubectl get jobs`, `kubectl logs job/init-booking-db`.*
 
-- **What step 3 proves:** a Secret is base64, not encrypted. Anyone who can read Secrets in this namespace can read the password, in any tool. That is exactly the limitation Stage 1 hands to Stage 8.
-- **No k9s equivalent** for `kubectl auth can-i --as=…`. Permission questions stay a kubectl job.
+1. `:jobs`: `init-identity-db`, `init-flight-db`, and `init-booking-db` show `COMPLETIONS 1/1`.
+2. Press `Enter` on `init-booking-db` → `Completed` Pod → `l` to read `pg_isready` waits and `psql -v ON_ERROR_STOP=1` execution. Back on the Job, `d` confirms `Backoff Limit: 3`.
 
-## Check 6: the seed Jobs
+## Check 7: the 5-rung evidence ladder and rollout history
 
-*From Stage 1 Step 6. kubectl: `kubectl get jobs`, `kubectl logs job/init-booking-db`.*
+*Ignition troubleshooting ladder & Stage 1 failed-rollout drill:*
 
-1. `:jobs`. Three `init-*-db` Jobs, each `COMPLETIONS 1/1`.
-2. Select `init-booking-db`, press `Enter`: its Pod, with status `Completed`.
-3. Press `l` on that Pod: the `pg_isready` wait lines, then the `psql` output from loading `init.sql`.
-4. Back on the Job, press `d`: `Pods Statuses: 0 Active / 1 Succeeded / 0 Failed`, `Backoff Limit: 3`.
-
-## Check 7: the evidence ladder on one Pod
-
-*From Ignition Step 6. The five rungs, each one key away:*
-
-| Rung | kubectl | k9s |
+| Rung | `kubectl` | `k9s` |
 |---|---|---|
-| 1. Snapshot | `kubectl get pod <pod> -o wide` | The `:pods` row: `READY`, `STATUS`, `RESTARTS`, `IP`, `NODE` |
-| 2. Events | `kubectl events --for pod/<pod>` | `d`, scroll to `Events:`; or `:events` for the whole namespace, newest first |
-| 3. Spec and conditions | `kubectl describe pod <pod>` | `d` (conditions, probes, mounts) · `y` (the stored object) |
-| 4. Logs | `kubectl logs <pod>` / `--previous` | `l` / `p`. In the log view: `s` toggles autoscroll, `w` wraps lines, `t` adds timestamps |
-| 5. Live endpoint | `kubectl port-forward svc/booking 18082:8082` | On the Pod, `Shift-F`, accept the suggested port. `:pf` lists active forwards. Then `curl localhost:<port>/readyz` |
+| 1. Snapshot | `kubectl get pod <pod> -o wide` | `:pods` row (`READY`, `STATUS`, `RESTARTS`, `IP`, `NODE`) |
+| 2. Events | `kubectl events --for pod/<pod>` | `d` → `Events:`, or `:events` |
+| 3. Spec & conditions | `kubectl describe pod <pod>` · `get -o yaml` | `d` (conditions/probes) · `y` (YAML) |
+| 4. Logs | `kubectl logs <pod>` / `--previous` | `l` / `p` (`s` autoscroll, `w` wrap, `t` timestamps) |
+| 5. Live endpoint | `kubectl port-forward svc/booking 18082:8082` + `curl` | `Shift-F` on Pod (`:pf` lists tunnels), then `curl` |
 
-- **Port-forwards live as long as the k9s session.** Quit k9s and they close.
-- **Port-forward and `--readonly`:** a port-forward changes no object, but if `Shift-F` is disabled in read-only mode in your version, run `kubectl port-forward` in another terminal instead.
-- **Status colours:** k9s colours rows by health (for example, errors in red, Pods still starting in another colour). Use colour to spot a row, then read the `STATUS` column; don't rely on colour alone.
+After running Stage 1's failed-rollout drill on `search` (`search:missing-stage1-demo` → `rollout undo`), open `:rs` and filter `/search`: the original ReplicaSet is back at `DESIRED 2 / READY 2` with the highest `deployment.kubernetes.io/revision` annotation, while the broken ReplicaSet sits at `0`.
 
-## Check 8: rollout history
+## Inspect, break, recover, and prove behavior live
 
-*From Stage 1 Step 8, after the bad `search` image and the `rollout undo`. kubectl: `kubectl get rs -l app=search`, `kubectl rollout history deploy/search`.*
+Keep `k9s` open on `:pods` filtered with `/-l app=booking`. In another terminal, inspect, delete one `booking` Pod, watch `k9s` reconcile, and prove HTTP readiness returns `200`:
 
-1. `:rs`, `/search`. Two ReplicaSets: the original, back at `DESIRED 2`, and the one created for `search:missing-stage1-demo`, now at `0`.
-2. Select each and press `y`: under `metadata.annotations`, `deployment.kubernetes.io/revision`. After the undo, the original ReplicaSet carries the *highest* revision number: `rollout undo` re-promoted it rather than creating a third ReplicaSet.
-3. `:deploy`, select `search`, `d`: `OldReplicaSets` and `NewReplicaSet` name both, and the `Events:` section shows the scale-up and scale-down sequence.
+```bash
+# 1. Inspect baseline Pods
+kubectl -n apollo-airlines get pods -l app=booking
 
-## Switch to the sandbox
+# 2. Break: terminate one booking Pod asynchronously
+VICTIM=$(kubectl -n apollo-airlines get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
+kubectl -n apollo-airlines delete pod "$VICTIM" --wait=false
 
-If you created `apollo11-sandbox`:
+# 3. Recover: wait for ReplicaSet controller to restore 2 Ready Pods
+kubectl -n apollo-airlines rollout status deploy/booking --timeout=60s
 
-1. `:ctx`, select `kind-apollo11-sandbox`, `Enter`. The header's `Context:` changes. Depending on your k9s version and settings, this may also write `current-context` to your kubeconfig, like `kubectl config use-context`, so run `kubectl config current-context` afterwards before trusting a bare kubectl command.
-2. `:deploy` with `0` (all namespaces): only CoreDNS and the local-path provisioner, plus whatever you created in the `practice` namespace.
-3. `:ctx` back to `kind-apollo11` before you leave.
+# 4. Prove behavior (beyond Pod Running status): port-forward ClusterIP Service and query /readyz
+kubectl -n apollo-airlines port-forward svc/booking 18082:8082 >/dev/null 2>&1 &
+PF_PID=$!
+sleep 2
+curl -fsS http://127.0.0.1:18082/readyz
+echo
+kill "$PF_PID"
+```
 
-To look at a second cluster *without* switching anything, open another terminal and start a second k9s with `k9s --context kind-apollo11-sandbox`.
+```text
+# Watch in k9s: old row transitions Running -> Terminating, new booking-<hash> enters ContainerCreating -> Running 1/1
+# Behavioral proof output:
+{"status":"ready"}
+```
 
-## Common misconceptions
+## Switch to the sandbox and Stage 2+ namespaces
 
-| Wrong belief | Correction |
-|---|---|
-| "k9s shows more than kubectl can" | It shows the same API objects. Anything in k9s has a kubectl command behind it |
-| "Read-only k9s is safe on any cluster" | It is safe from *k9s* changing things. It still reads Secrets (`x` decodes them) if your user may read them |
-| "A k9s context switch only affects k9s" | It can write `current-context` to the shared kubeconfig, which kubectl, Helm and the Stage scripts read. Check before you switch tools |
+- **Sandbox (`apollo11-sandbox`):** Press `:ctx`, select `kind-apollo11-sandbox`, press `Enter`, then `:deploy` + `0` (all namespaces) to view `practice`. Run `kubectl config current-context` afterwards to check whether `k9s` updated `~/.kube/config`, or launch a separate session with `k9s --context kind-apollo11-sandbox`.
+- **Stage 2+ note:** From Stage 2 onward, `apollo-airlines` splits into `apollo-airlines-apps` and `apollo-airlines-ui`; use `0` (all namespaces) or `:pods apollo-airlines-apps`.
 
 ## Check yourself
 
 <details>
-<summary>A Service has Pods that are `Running`, but callers get errors. What do you look at in k9s, in order?</summary>
+<summary>A Service has `Running` Pods, but callers fail. What is the fastest sequence in `k9s`?</summary>
 
-`:svc`, `d` on the Service: is `Endpoints` empty? If yes, compare its `Selector` with the Pods' labels (`:pods`, `y`), then check the Pods' `READY` column; `0/1` means readiness is failing, and `d` on the Pod shows the probe and its events.
+Open `:svc` and press `d` on the Service to check whether `Endpoints:` is `<none>`. If empty, compare `Selector` against the Pods' labels (`:pods`, `y`) and check the `READY` column (`0/1` means `/readyz` is failing—press `d` on the Pod for probe events).
 </details>
 
 <details>
-<summary>From a booking Pod, how many keystrokes to reach the Deployment that owns it?</summary>
+<summary>Does `k9s --readonly` prevent a user from reading Secrets or allow safe use of an admin kubeconfig?</summary>
 
-`Shift-J` reaches the ReplicaSet; its YAML (`y`) names the Deployment in `ownerReferences`; `:deploy` then `/booking` takes you there. kubectl needs a JSONPath query per hop.
+No. `--readonly` only disables mutating keystrokes in the `k9s` TUI. Your `kubeconfig` user still determines what `kube-apiserver` returns, and `:secrets` + `x` still decodes base64 Secrets.
 </details>
 
-**Next:** [Headlamp](./headlamp) does the same checks in a browser-style UI, with a map of how the objects connect.
+**Next:** [Headlamp](./headlamp) repeats these checks in a graphical UI with a live relationship map.

@@ -7,7 +7,7 @@ sidebar_label: "Ignition (First Cluster)"
 # Ignition: your first cluster
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/ignition`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/ignition) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/ignition`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: [Launchpad](./launchpad). Stop it first (`docker compose down` in `stages/launchpad`). You need Docker, `kind`, `kubectl` and `curl`.
 - Concepts behind this stage: [Why Kubernetes?](./learn/cluster/why-orchestration) · [Architecture and the basic flow](./learn/cluster/architecture) · [Pods](./learn/cluster/pods) · [The controller loop](./learn/cluster/controller-loop) · [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Objects and the API server](./learn/cluster/objects-and-api)
 :::
@@ -48,7 +48,7 @@ Ignition does not move Apollo yet. It builds a **cluster** (a group of machines,
 
 ### Step 1: Create the cluster
 
-Read [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/ignition/kind-config.yaml) first:
+Read [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/kind-config.yaml) first:
 
 ```yaml
 # kind-config.yaml (trimmed)
@@ -61,8 +61,8 @@ networking:
 nodes:
   - role: control-plane
     extraPortMappings:                  # host ports opened now, used later
-      - {containerPort: 30080, hostPort: 30080}   # …30084: Stage 1 NodePorts
-      - {containerPort: 30443, hostPort: 30443}   # Stage 2 entry point
+      - {containerPort: 30080, hostPort: 30080}   # …30084: Stage 2 NodePorts / Traefik HTTP
+      - {containerPort: 30443, hostPort: 30443}   # Stage 2 Traefik HTTPS
   - role: worker
     labels: {node-role: worker, workload: app}
   - role: worker
@@ -78,10 +78,10 @@ docker ps --filter label=io.x-k8s.kind.cluster=apollo11 --format '{{.Names}}'
 
 - **What you see:** three nodes `Ready`, and three Docker containers: `apollo11-control-plane`, `apollo11-worker`, `apollo11-worker2`.
 - **What kind is:** "Kubernetes in Docker". Each node is a Docker container with a kubelet and container runtime inside it.
-- **Why the port mappings now:** kind can only map host ports when the cluster is created. Stage 1 and Stage 2 need them, so they are set up front.
+- **Why the port mappings now:** kind can only map host ports when the cluster is created. Stage 2's NodePort and Traefik substages need them, so they are set up front.
 - **Why the `workload: app` label:** Stages 4 and 7 use it to steer where Pods are placed.
 - **Compared with Launchpad:** still one physical machine. If the Docker host stops, every "node" stops. kind teaches the roles, not real availability.
-- **Small machine?** Use `stages/ignition/kind-config-single.yaml` instead (context `kind-apollo11-dev`). Never run both: their host ports overlap.
+- **Small machine?** Use `stages/ignition/kind-config-single.yaml` instead (context `kind-apollo11-dev`), which creates 1 control-plane node labeled `node-role=control-plane,workload=app`. Never run both clusters at once: their host ports overlap. `kind-apollo11-dev` works for Ignition and Stage 1–2 basics, whereas Stage 3's multi-worker `cordon` proof (`verify.sh`) skips on single-node, and Stage 4's placement/topology-spread checks and Stage 7's multi-worker scaling labs assume the 2-worker `kind-apollo11` cluster.
 
 ### Step 2: See the components
 
@@ -91,16 +91,16 @@ kubectl -n kube-system get pods -o wide
 kubectl -n kube-system get daemonsets
 ```
 
-| Component | Runs on | What it does | Where you see its work |
-|---|---|---|---|
-| `kube-apiserver` | control plane | The only front door. Validates every request, fills in defaults, stores objects | `kubectl` accepts or rejects your manifest |
-| `etcd` | control plane | Key-value store holding every object. Only the API server talks to it | Nothing directly |
-| `kube-scheduler` | control plane | Picks a node for each Pod without one | `Scheduled` / `FailedScheduling` events; writes `spec.nodeName` |
-| `kube-controller-manager` | control plane | Runs controllers that compare desired vs actual (Deployments, Jobs, …) | Creates and deletes objects. Does nothing for a bare Pod |
-| `kubelet` | every node | Runs the Pods bound to its node, reports their status | `Pulling`, `Pulled`, `Created`, `Started`, `BackOff` events |
-| `containerd` | every node | The container runtime the kubelet calls | Real containers (`crictl ps`) |
-| `kube-proxy`, `kindnet` | every node (DaemonSet) | Service forwarding; Pod networking (the CNI) | Used from Stage 1 |
-| CoreDNS | Deployment in `kube-system` | In-cluster DNS names | Used from Stage 1 |
+| Component | Runs on | What it does | What it does NOT do | Where you see its work |
+|---|---|---|---|---|
+| `kube-apiserver` | control plane | The only front door. Validates every request, fills in defaults, stores objects | Does not schedule Pods or launch containers | `kubectl` accepts or rejects your manifest |
+| `etcd` | control plane | Key-value store holding every object. Only the API server talks to it | Makes no scheduling or reconciliation decisions | Nothing directly |
+| `kube-scheduler` | control plane | Picks a node for each Pod without one | Does not pull images or start containers | `Scheduled` / `FailedScheduling` events; writes `spec.nodeName` |
+| `kube-controller-manager` | control plane | Runs controllers that compare desired vs actual (Deployments, Jobs, …) | Does not talk to `etcd` directly; does nothing for a bare Pod | Creates and deletes objects |
+| `kubelet` | every node | Runs the Pods bound to its node, reports their status | Does not replace a deleted bare Pod or reschedule across nodes | `Pulling`, `Pulled`, `Created`, `Started`, `BackOff` events |
+| `containerd` | every node | The container runtime the kubelet calls | Does not read Kubernetes objects or YAML | Real containers (`crictl ps`) |
+| `kube-proxy`, `kindnet` | every node (DaemonSet) | Service forwarding; Pod networking (the CNI) | `kindnet` does not enforce `NetworkPolicy` | Used from Stage 1 |
+| CoreDNS | Deployment in `kube-system` | In-cluster DNS names | Does not route traffic packets itself | Used from Stage 1 |
 
 ```text
 kubectl
@@ -147,7 +147,7 @@ kubectl delete pod apollo-shell
 
 ### Step 4: Move to a manifest
 
-[`pod.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/ignition/pod.yaml) is the same Pod, written down:
+[`pod.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/pod.yaml) is the same Pod, written down:
 
 ```yaml
 apiVersion: v1
@@ -176,6 +176,8 @@ spec:
 ```
 
 ```bash
+kubectl api-resources --namespaced=true | head -n 15
+kubectl explain pod.spec.restartPolicy
 kubectl apply --dry-run=client -f stages/ignition/pod.yaml
 kubectl apply --dry-run=server -f stages/ignition/pod.yaml -o yaml \
   | grep -E 'dnsPolicy|schedulerName|terminationGracePeriodSeconds|priority:|tolerations|serviceAccountName|enableServiceLinks|qosClass'
@@ -184,6 +186,7 @@ kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
 ```
 
 - **What it is:** a *declarative* description: "this is what should exist". You can review it, keep it in Git and apply it again.
+- **Schema discovery (`api-resources` and `explain`):** `kubectl api-resources` lists every resource type the API server knows; `kubectl explain pod.spec.restartPolicy` queries the cluster's live OpenAPI schema so you never have to guess valid fields or enum values.
 - **Client vs server dry run:** `--dry-run=client` checks the YAML locally. `--dry-run=server` runs it through the API server, so you see what would be stored.
 - **What the server adds:** fields you never wrote, each with a default: `schedulerName: default-scheduler`, `dnsPolicy: ClusterFirst`, `serviceAccountName: default`, tolerations for not-ready nodes, `qosClass: BestEffort` (no resource requests; Stage 4 changes this).
 - **Why `wait "${server_pid}"`:** it ties the container's life to the HTTP server. If the server dies, the container exits, and the kubelet sees it. Step 7 uses this.
@@ -346,7 +349,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | A deleted Pod stays deleted | Recovery needs a person, exactly like Compose | [Stage 1](./stage-1): Deployments and ReplicaSets |
 | Only one copy of the workload | One Pod failing is a full outage | [Stage 1](./stage-1): `replicas` |
 | The Pod has only an IP, and a new Pod gets a new one | Nothing can find it by name | [Stage 1](./stage-1): Services and cluster DNS |
-| Access only via `port-forward` | A debugging tunnel, not a way to serve users | [Stage 1](./stage-1) NodePort, then [Stage 2](./stage-2) |
+| Access only via `port-forward` | A debugging tunnel, not a way to serve users | [Stage 1](./stage-1) `ClusterIP` + `port-forward`; [Stage 2](./stage-2) adds `NodePort`, Ingress, and Gateway API |
 | Config written inline in the command | No separation of config, secrets and image | [Stage 1](./stage-1): ConfigMaps and Secrets |
 | No resource requests (`BestEffort`) | The scheduler places Pods blind; first to be evicted | [Stage 4](./stage-4): requests and limits |
 | All nodes are containers on one Docker host | Teaches roles, not availability | Stage 9 (planned): a cloud cluster |
@@ -366,12 +369,12 @@ The [troubleshooting page](./troubleshooting) has more.
 ## Clean up
 
 ```bash
-bash stages/ignition/scripts/verify.sh                          # optional: the automated check
+bash stages/ignition/scripts/verify.sh                          # optional: runs all 14 automated checks
 kubectl delete -f stages/ignition/pod.yaml --ignore-not-found   # verify.sh leaves one apollo-shell behind
 kubectl get pods                                                # No resources found
 ```
 
-- `verify.sh` repeats the crash, delete and re-apply sequence. It refuses to run unless the context is `kind-apollo11` or `kind-apollo11-dev`.
+- `verify.sh` repeats the crash, delete and re-apply sequence across **14 checks** (`14/14`). It refuses to run unless the context (passed as an optional positional argument such as `kind-apollo11` or `kind-apollo11-dev`, or read from `current-context`) is one of those two clusters.
 - Keep the cluster: Stage 1 deploys onto it.
 - To remove it entirely: `kind delete cluster --name apollo11` (or `apollo11-dev`), then check `kind get clusters`.
 

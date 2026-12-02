@@ -24,130 +24,110 @@ export type Zone = {
 export const zones: Zone[] = [
   {
     title: 'Fundamentals',
-    blurb: 'What every Kubernetes engineer reaches for: run it, see it, ship it, scale it, secure it.',
+    blurb: 'Runnable local path (Launchpad → Stage 7): containers, cluster tooling, networking, delivery, observability, and scaling.',
     categories: [
       {
-        title: 'Networking',
+        title: 'Containers & Cluster',
         tools: [
-          {name: 'Envoy Gateway', role: 'Gateway API', href: 'https://gateway.envoyproxy.io/', badge: 'EG'},
-          {name: 'MetalLB', role: 'Bare-metal LB', href: 'https://metallb.universe.tf/', badge: 'MLB'},
-          {name: 'Traefik', role: 'Ingress controller', href: 'https://traefik.io/traefik/', logo: 'traefik.png'},
-          {name: 'Linkerd', role: 'Service mesh', href: 'https://linkerd.io/', logo: 'linkerd.svg'},
+          {name: 'Docker', role: 'Containers & Compose', href: 'https://www.docker.com/', badge: 'DOC'},
+          {name: 'kind', role: 'Local cluster', href: 'https://kind.sigs.k8s.io/', logo: 'kind.png', wide: true},
+          {name: 'kubectl', role: 'Kubernetes CLI', href: 'https://kubernetes.io/docs/reference/kubectl/', badge: 'KCTL'},
+          {name: 'PostgreSQL', role: 'StatefulSet databases', href: 'https://www.postgresql.org/', badge: 'PG'},
+          {name: 'Redis', role: 'Queue & search cache', href: 'https://redis.io/', badge: 'RDS'},
+        ],
+      },
+      {
+        title: 'Visualization & Inspection',
+        tools: [
+          {name: 'k9s', role: 'Terminal dashboard', href: 'https://k9scli.io/', logo: 'k9s.png', wide: true},
+          {name: 'Headlamp', role: 'UI dashboard', href: 'https://headlamp.dev/', logo: 'headlamp.svg'},
+          {name: 'Grafana', role: 'Unified dashboards', href: 'https://grafana.com/oss/grafana/', logo: 'grafana.svg'},
+        ],
+      },
+      {
+        title: 'Networking & Edge',
+        tools: [
+          {name: 'CoreDNS', role: 'Cluster DNS', href: 'https://coredns.io/', badge: 'DNS'},
+          {name: 'Traefik', role: 'Transitional Ingress', href: 'https://traefik.io/traefik/', logo: 'traefik.png'},
+          {name: 'MetalLB', role: 'Bare-metal LoadBalancer', href: 'https://metallb.universe.tf/', badge: 'MLB'},
+          {name: 'Envoy Gateway', role: 'Canonical Gateway API', href: 'https://gateway.envoyproxy.io/', badge: 'EG'},
+        ],
+      },
+      {
+        title: 'Packaging, CI & GitOps',
+        tools: [
+          {name: 'Helm', role: 'Canonical packaging', href: 'https://helm.sh/', logo: 'helm.svg'},
+          {name: 'Kustomize', role: 'Overlay comparison', href: 'https://kustomize.io/', logo: 'kustomize.png'},
+          {name: 'GitHub Actions', role: 'CI & GHCR builds', href: 'https://github.com/features/actions', logo: 'github-actions.svg'},
+          {name: 'Trivy', role: 'Image vulnerability gate', href: 'https://trivy.dev/', logo: 'trivy.png'},
+          {name: 'Argo CD', role: 'Optional GitOps track', href: 'https://argo-cd.readthedocs.io/', logo: 'argo.svg'},
         ],
       },
       {
         title: 'Observability',
         tools: [
-          {name: 'Prometheus', role: 'Metrics', href: 'https://prometheus.io/', logo: 'prometheus.svg'},
-          {name: 'OpenTelemetry', role: 'Tracing SDK & Collector', href: 'https://opentelemetry.io/', logo: 'opentelemetry.svg'},
-          {name: 'Grafana Alloy', role: 'Log & telemetry agent', href: 'https://grafana.com/oss/alloy/', badge: 'ALLOY'},
+          {name: 'Prometheus', role: 'Metrics & alerts', href: 'https://prometheus.io/', logo: 'prometheus.svg'},
+          {name: 'OpenTelemetry', role: 'SDK & Collector', href: 'https://opentelemetry.io/', logo: 'opentelemetry.svg'},
+          {name: 'Grafana Alloy', role: 'Log collector (pods/log)', href: 'https://grafana.com/oss/alloy/', badge: 'ALLOY'},
           {name: 'Grafana Loki', role: 'Log storage', href: 'https://grafana.com/oss/loki/', logo: 'loki.png'},
-        ],
-      },
-      {
-        title: 'Management tools',
-        tools: [
-          {name: 'Docker', role: 'Containers & Compose', href: 'https://www.docker.com/', badge: 'DOC'},
-          {name: 'kind', role: 'Local cluster', href: 'https://kind.sigs.k8s.io/', logo: 'kind.png', wide: true},
-          {name: 'kubectl', role: 'Kubernetes CLI', href: 'https://kubernetes.io/docs/reference/kubectl/', badge: 'KCTL'},
-          {name: 'Portainer', role: 'Container management', href: 'https://www.portainer.io/', logo: 'portainer.svg'},
-        ],
-      },
-      {
-        title: 'Visualization',
-        tools: [
-          {name: 'k9s', role: 'Terminal dashboard', href: 'https://k9scli.io/', logo: 'k9s.png', wide: true},
-          {name: 'Headlamp', role: 'UI dashboard', href: 'https://headlamp.dev/', logo: 'headlamp.svg'},
-          {name: 'Grafana', role: 'Unified dashboards', href: 'https://grafana.com/oss/grafana/', logo: 'grafana.svg'},
           {name: 'Grafana Tempo', role: 'Distributed tracing', href: 'https://grafana.com/oss/tempo/', badge: 'TEMPO'},
         ],
       },
       {
-        title: 'Packaging and templating',
+        title: 'Performance & Scaling',
         tools: [
-          {name: 'Kustomize', role: 'Patching', href: 'https://kustomize.io/', logo: 'kustomize.png'},
-          {name: 'Helm', role: 'Templating', href: 'https://helm.sh/', logo: 'helm.svg'},
-        ],
-      },
-      {
-        title: 'Deployment',
-        tools: [
-          {name: 'GitHub Actions', role: 'Pipelines', href: 'https://github.com/features/actions', logo: 'github-actions.svg'},
-          {name: 'Argo CD', role: 'GitOps', href: 'https://argo-cd.readthedocs.io/', logo: 'argo.svg'},
-        ],
-      },
-      {
-        title: 'Scaling',
-        tools: [
+          {name: 'k6', role: 'Load baseline', href: 'https://k6.io/', badge: 'k6'},
+          {name: 'Metrics Server', role: 'Pod resource metrics', href: 'https://github.com/kubernetes-sigs/metrics-server', badge: 'MS'},
           {name: 'HPA', role: 'Horizontal Pod scaling', href: 'https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/', logo: 'hpa.png'},
-          {name: 'VPA', role: 'Vertical Pod scaling', href: 'https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler', badge: 'VPA'},
-        ],
-      },
-      {
-        title: 'Security',
-        tools: [
-          {name: 'Sealed Secrets', role: 'Encrypted secrets in Git', href: 'https://github.com/bitnami-labs/sealed-secrets', badge: 'SS'},
-          {name: 'Open Policy Agent', role: 'Policy as code', href: 'https://www.openpolicyagent.org/', logo: 'opa.png'},
-          {name: 'cert-manager', role: 'Certificates', href: 'https://cert-manager.io/', logo: 'cert-manager.svg'},
-          {name: 'Trivy', role: 'Vulnerability scanning', href: 'https://trivy.dev/', logo: 'trivy.png'},
+          {name: 'VPA', role: 'Vertical recommendations', href: 'https://github.com/kubernetes/autoscaler/tree/master/vertical-pod-autoscaler', badge: 'VPA'},
         ],
       },
     ],
   },
   {
     title: 'Advanced',
-    blurb: 'What a platform team adds once the basics hold: recovery, cost, autoscaling clusters and defence in depth.',
+    blurb: 'Planned and optional stages (Stages 8–11): enforced security, AWS/EKS lifecycle, Stage 10 missions (CloudNativePG & Falco live), and specializations.',
     categories: [
       {
-        title: 'Storage',
+        title: 'Security & Policy (Stage 8 planned)',
         tools: [
-          {name: 'Velero', role: 'Backup and restore', href: 'https://velero.io/', logo: 'velero.png', wide: true},
-          {name: 'Rook', role: 'Storage management', href: 'https://rook.io/', logo: 'rook.svg'},
-          {name: 'Harbor', role: 'Artifact registry', href: 'https://goharbor.io/', logo: 'harbor.svg'},
-        ],
-      },
-      {
-        title: 'Platform',
-        tools: [
-          {name: 'Crossplane', role: 'Infrastructure as code', href: 'https://www.crossplane.io/', logo: 'crossplane.svg'},
-          {name: 'Kubespray', role: 'Cluster provisioning', href: 'https://kubespray.io/', logo: 'kubespray.svg'},
-          {name: 'Slim', role: 'Image minification', href: 'https://github.com/slimtoolkit/slim', logo: 'slimtoolkit.svg'},
-          {name: 'Kubeshark', role: 'Traffic analysis', href: 'https://www.kubeshark.co/', logo: 'kubeshark.svg', wide: true},
-        ],
-      },
-      {
-        title: 'Progressive delivery',
-        tools: [
-          {name: 'Argo Rollouts', role: 'Canary and blue-green', href: 'https://argoproj.github.io/rollouts/', logo: 'argo.svg'},
-        ],
-      },
-      {
-        title: 'Costs',
-        tools: [
-          {name: 'OpenCost', role: 'Cost monitoring', href: 'https://www.opencost.io/', logo: 'opencost.png', wide: true},
-          {name: 'Goldilocks', role: 'Right-sizing requests', href: 'https://goldilocks.docs.fairwinds.com/', logo: 'goldilocks.svg', wide: true},
-        ],
-      },
-      {
-        title: 'Autoscaling and events',
-        tools: [
-          {name: 'Karpenter', role: 'Cluster autoscaling', href: 'https://karpenter.sh/', logo: 'karpenter.png', wide: true},
-          {name: 'KEDA', role: 'Event-driven scaling', href: 'https://keda.sh/', logo: 'keda.svg'},
-          {name: 'Argo Events', role: 'Events and webhooks', href: 'https://argoproj.github.io/events/', logo: 'argo.svg'},
-          {name: 'Chaos Mesh', role: 'Chaos engineering', href: 'https://chaos-mesh.org/', logo: 'chaosmesh.svg'},
-        ],
-      },
-      {
-        title: 'Security',
-        tools: [
-          {name: 'Keycloak', role: 'Auth provider', href: 'https://www.keycloak.org/', logo: 'keycloak.svg'},
-          {name: 'Kubescape', role: 'Benchmarking', href: 'https://kubescape.io/', logo: 'kubescape.svg'},
+          {name: 'Calico', role: 'Enforced NetworkPolicy', href: 'https://docs.tigera.io/calico/latest/about/', badge: 'CAL'},
           {name: 'Vault', role: 'Secrets store', href: 'https://developer.hashicorp.com/vault', logo: 'vault.png'},
           {name: 'External Secrets', role: 'Secret operator', href: 'https://external-secrets.io/', badge: 'ESO'},
-          {name: 'Reloader', role: 'Rollout on config change', href: 'https://github.com/stakater/Reloader', badge: 'RLD'},
-          {name: 'Kyverno', role: 'Policy engine', href: 'https://kyverno.io/', badge: 'KYV'},
-          {name: 'TruffleHog', role: 'Secret scanning', href: 'https://trufflesecurity.com/trufflehog', logo: 'trufflehog.png', wide: true},
-          {name: 'Falco', role: 'Runtime security', href: 'https://falco.org/', logo: 'falco.svg'},
+          {name: 'Reloader', role: 'Rollout on secret rotation', href: 'https://github.com/stakater/Reloader', badge: 'RLD'},
+          {name: 'Kyverno', role: 'Admission policy engine', href: 'https://kyverno.io/', badge: 'KYV'},
+          {name: 'Cosign', role: 'Image signing', href: 'https://docs.sigstore.dev/', badge: 'COS'},
+        ],
+      },
+      {
+        title: 'Cloud & Recovery (Stage 9 planned)',
+        tools: [
+          {name: 'Terraform', role: 'AWS infrastructure IaC', href: 'https://developer.hashicorp.com/terraform', badge: 'TF'},
+          {name: 'Amazon EKS', role: 'Managed Kubernetes', href: 'https://aws.amazon.com/eks/', badge: 'EKS'},
+          {name: 'Cluster Autoscaler', role: 'Node group scaling', href: 'https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler', badge: 'CA'},
+          {name: 'cert-manager', role: 'Automated TLS', href: 'https://cert-manager.io/', logo: 'cert-manager.svg'},
+          {name: 'Velero', role: 'Backup and restore', href: 'https://velero.io/', logo: 'velero.png', wide: true},
+        ],
+      },
+      {
+        title: 'Operations Missions (Stage 10)',
+        tools: [
+          {name: 'CloudNativePG', role: 'HA PostgreSQL (live mission)', href: 'https://cloudnative-pg.io/', badge: 'CNPG'},
+          {name: 'Falco', role: 'Runtime eBPF (live mission)', href: 'https://falco.org/', logo: 'falco.svg'},
+          {name: 'Linkerd', role: 'Service mesh (planned)', href: 'https://linkerd.io/', logo: 'linkerd.svg'},
+          {name: 'Argo Rollouts', role: 'Canary & blue-green (planned)', href: 'https://argoproj.github.io/rollouts/', logo: 'argo.svg'},
+          {name: 'Kubeshark', role: 'Traffic inspection (planned)', href: 'https://www.kubeshark.co/', logo: 'kubeshark.svg', wide: true},
+          {name: 'Chaos Mesh', role: 'Chaos experiments (planned)', href: 'https://chaos-mesh.org/', logo: 'chaosmesh.svg'},
+        ],
+      },
+      {
+        title: 'Specializations (Stage 11 planned)',
+        tools: [
+          {name: 'KEDA', role: 'Event-driven scaling', href: 'https://keda.sh/', logo: 'keda.svg'},
+          {name: 'k3s', role: 'Edge & homelab cluster', href: 'https://k3s.io/', badge: 'K3S'},
+          {name: 'Backstage', role: 'Developer portal', href: 'https://backstage.io/', badge: 'BS'},
+          {name: 'Kubecost', role: 'Cost visibility', href: 'https://www.kubecost.com/', badge: 'KC'},
+          {name: 'Cluster API', role: 'Declarative clusters', href: 'https://cluster-api.sigs.k8s.io/', badge: 'CAPI'},
         ],
       },
     ],

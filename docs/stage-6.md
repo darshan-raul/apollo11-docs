@@ -7,13 +7,13 @@ sidebar_label: "Stage 6: Mission Ops (Observability)"
 # Stage 6: Mission Operations
 
 :::info[Page type · stage walkthrough]
-- Repo folder: [`stages/stage6`](https://github.com/darshan-raul/Apollo11/tree/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
+- Repo folder: [`stages/stage6`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the Stage 5 Helm chart and the `kind-apollo11` cluster. Tear down Stage 5 first. Namespaces: `apollo-airlines-apps`, `apollo-airlines-ui`, and new `apollo-observability`. Allow about 8 GB of free RAM.
 - Concepts behind this stage: [Signals and metrics](./learn/observability/signals-and-metrics) · [How signals leave a service](./learn/observability/instrumenting-services) · [Discovery and collection](./learn/observability/discovery-and-collection) · [Queries, alerts and objectives](./learn/observability/queries-alerts-and-objectives) · [Logs](./learn/observability/logs) · [Distributed traces](./learn/observability/traces) · [Correlating a booking](./learn/observability/correlating-a-booking)
 :::
 
-:::caution[Verification status]
-`stages/stage6/SIGNALS.md` describes this ordered path as implemented, noting that a clean end-to-end lifecycle run is still required before it replaces the older all-in-one installer (`apply.sh --mode helm --env dev`). If a step here differs from what you see, trust the output and record it.
+:::info[Verification status]
+`stages/stage6/SIGNALS.md`'s ordered path ran live on 2026-10-24 (`34/35` passed: the single failure was a first-trace warm-up race in substage 5, after which subsequent traces succeeded) and full `verify.sh` passed `212/212` (Helm/dev) and `201/201` (Kustomize/dev). Allow ~8 GB free RAM on a quiet host; Argo CD live convergence on 6c/16GB remains open.
 :::
 
 ## Where we left off
@@ -40,24 +40,24 @@ Stage 6 adds the three signals that answer these questions:
 
 | Concern | Stage 5 | Stage 6 | Why it's better |
 |---|---|---|---|
-| What the code emits | `/metrics` placeholder JSON; the log field `trace_id` actually holds the `X-Request-ID` | Real Prometheus counters and histograms; OpenTelemetry spans; `trace_id` in log lines | The apps now produce data worth collecting |
+| What the code emits | `/metrics` placeholder JSON; `trace_id` holds `X-Request-ID` | Real Prometheus counters and histograms; OpenTelemetry spans; **both `request_id` (`X-Request-ID`) and `trace_id` / `span_id`** in JSON log lines | The apps now produce metrics, spans, and separated correlation IDs |
 | Collecting metrics | Nothing | **Prometheus**, run by the **Prometheus Operator**, finds apps through **ServiceMonitors** | Scrapes every backend every 30 s and keeps 30 days of history |
 | Looking at metrics | `curl` one Pod | **Grafana** with five provisioned dashboards | Shared views across all services, over time |
 | "Is booking OK?" | A judgement call | **Booking SLO** as recording rules plus a burn-rate alert | Health becomes a number: error ratio and remaining error budget |
-| Logs | `kubectl logs`, one Pod, lost with the Pod | **Alloy** on every node ships logs to **Loki** | Search all services at once, after Pods are gone |
+| Logs | `kubectl logs`, one Pod, lost with the Pod | **Alloy** (`loki.source.kubernetes` via Kubernetes API) ships logs to **Loki** | Search all services at once, after Pods are gone |
 | Following one request | Not possible | **OpenTelemetry Collector** forwards spans to **Tempo** | One booking shows as one trace across four services |
-| Joining signals | — | Shared `trace_id` in spans and log lines | Go from "error rate rose" to "this request" to "what the service said" |
+| Joining signals | — | Shared `trace_id` in spans and log lines (plus `request_id` in logs) | Go from "error rate rose" to "this request" to "what the service said" |
 | Delivery | Three Argo CD Applications | Four: dev/staging/prod plus one shared `apollo11-observability` | The shared observability namespace is owned once, not three times |
 
 ## What's in the folder
 
 | Path | What it is | New or replaces |
 |---|---|---|
-| `code/{booking,flight,search,notification}/main.go`, `code/identity/main.py` | Same services, now instrumented: Prometheus metrics, OpenTelemetry tracing, `traceparent` on outbound calls | Replaces Stage 5's code (which had placeholder `/metrics`) |
+| `code/{booking,flight,search,notification}/main.go`, `code/identity/main.py` | Same services, now instrumented: Prometheus metrics, OpenTelemetry tracing, `traceparent` on outbound calls, `request_id` + `trace_id` logging | Replaces Stage 5's code (which had placeholder `/metrics`) |
 | `bundles/prometheus-operator-v0.93.0.yaml` | Operator CRDs and controller | New. Kept outside the chart so Helm's release Secret stays under Kubernetes' 1 MiB object limit |
 | `helm/apollo11/templates/observability/` | Prometheus, ServiceMonitors, rules, Grafana + dashboards, Loki + Alloy, Tempo, OTel Collector, Grafana HTTPRoute | New |
 | `helm/apollo11/templates/apps/*.yaml` | App templates: Service gains an `app` label and a named `http` port; Pods get `OTEL_*` env vars | Changed from Stage 5 |
-| `helm/apollo11/values.yaml` | New `observability:` block (images, retention, storage, resources) | Extends Stage 5's values |
+| `helm/apollo11/values.yaml` | New `observability:` block (images, retention, `1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki, resources) | Extends Stage 5's values |
 | `overlays/` | Plain-manifest Kustomize path, now including observability | Same role as Stage 5 |
 | `argocd/applications/observability.yaml` | Fourth Argo CD Application for the shared stack | New |
 | `scripts/apply.sh` | Installer. `--without-observability` installs only the Stage 5-compatible baseline | Extends Stage 5's |
@@ -65,6 +65,8 @@ Stage 6 adds the three signals that answer these questions:
 | `scripts/slo-lab.sh` | A bounded, self-restoring booking outage | New |
 | `scripts/trace-test.sh` | Makes/cancels a booking, checks its four-service Tempo trace and polls Loki for matching logs | New |
 | `scripts/edge-probe.sh`, `observability-lab.sh` | Trusted HTTPS edge Probe; reversible route failure/recovery and firing/resolved delivery | New |
+| `scripts/fault-drill.sh` | Blind troubleshooting capstone across 4 observability fault drills (`--list`, `--inject`, `--verify`, `--restore`) | New |
+| `../../learner-work/stage6/` | Author-Before-Bootstrap `flight` `ServiceMonitor`, `PrometheusRule`, and `promtool test rules` lab | Offline authoring practice before bootstrapping |
 | `OBSERVABILITY.md` | Alert delivery, silences, edge routing and Grafana correlation walkthrough | New |
 | `SIGNALS.md` | The ordered signal path this page follows | New |
 
@@ -85,7 +87,7 @@ kubectl exec -n apollo-airlines-apps deploy/search -- \
   wget -qO- http://127.0.0.1:8083/metrics | grep '^http_requests_total' | head -3
 ```
 
-The apps are instrumented already. Only the collectors are missing. The key part of [`booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/code/booking/main.go):
+The apps are instrumented already. Only the collectors are missing. The key part of [`booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/code/booking/main.go):
 
 ```go
 // booking/main.go (trimmed)
@@ -115,11 +117,13 @@ httpRequestsTotal.WithLabelValues(service, c.Request.Method, path, status).Inc()
 ```bash
 bash stages/stage6/scripts/signals-lab.sh render 1 helm | grep -E '^kind:' | sort | uniq -c   # look first, changes nothing
 bash stages/stage6/scripts/signals-lab.sh apply 1 helm
+kubectl explain servicemonitor.spec
+kubectl explain prometheusrule.spec
 kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
 curl -s localhost:19090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"' | sort
 ```
 
-[`signals-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/scripts/signals-lab.sh) installs the Operator bundle, then applies the observability objects for the chosen substage. Two objects do the work:
+[`signals-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/scripts/signals-lab.sh) installs the Operator bundle, then applies the observability objects for the chosen substage. Two objects do the work:
 
 ```yaml
 # servicemonitors/booking-sm.yaml
@@ -140,10 +144,11 @@ spec:
   serviceMonitorSelector:
     matchLabels: {app.kubernetes.io/part-of: apollo-airlines}
   retention: "30d"
-  storage: {volumeClaimTemplate: ...}       # metrics survive a Prometheus restart (Stage 3's PVCs again)
+  storage: {volumeClaimTemplate: ...}       # 1Gi PVC: metrics survive a Prometheus restart (Stage 3's PVCs again)
 ```
 
 - **What happens:** the Operator watches ServiceMonitors, writes Prometheus's scrape config from them, and Prometheus scrapes each matching Service's endpoints every 30 s. You should see five targets `up`: booking, flight, identity, notification, search.
+- **Negative boundary:** a `ServiceMonitor` is ignored silently unless its metadata labels match `Prometheus.spec.serviceMonitorSelector` (`app.kubernetes.io/part-of: apollo-airlines`), its namespace matches `serviceMonitorNamespaceSelector`, and the target Service defines a matching named port (`http`, not a raw numeric port).
 - **Why a ServiceMonitor, not a list of URLs:** Pods come and go. A ServiceMonitor selects by label, exactly like a Service selects Pods in Stage 1. New Pods are scraped without anyone editing config.
 - **Annotations too:** the chart also adds `prometheus.io/scrape` annotations to Pods. This Operator-managed Prometheus does not read them. ServiceMonitors are what it uses.
 - **Watch out:** a ServiceMonitor object is a *request* to scrape. It proves nothing on its own. Only a target `up` with samples advancing proves collection:
@@ -164,7 +169,7 @@ kubectl port-forward -n apollo-observability svc/grafana 13000:3000 >/dev/null 2
 curl -s localhost:13000/api/health
 ```
 
-Open `http://localhost:13000` (`admin` / `apollo-admin`, from `observability.grafana` in [`values.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/helm/apollo11/values.yaml)). Grafana is also routed through the Stage 2 Envoy Gateway at `grafana.apollo.local`.
+Open `http://localhost:13000` (`admin` / `apollo-admin`, from `observability.grafana` in [`values.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/values.yaml)). Grafana is also routed through the Stage 2 Envoy Gateway at `grafana.apollo.local`.
 
 | Dashboard (folder `Apollo11`) | Shows |
 |---|---|
@@ -190,7 +195,7 @@ First, two terms:
 - **SLO (service level objective):** a target for how often something should work. Here: **99.5% of eligible booking-creation requests succeed**.
 - **Error budget:** the 0.5% that may fail. Spending it faster than planned is the warning sign.
 
-The rules are in [`prometheus/rules.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/helm/apollo11/templates/observability/prometheus/rules.yaml):
+The rules are in [`prometheus/rules.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/templates/observability/prometheus/rules.yaml):
 
 ```yaml
 # group apollo.booking-slo (trimmed)
@@ -212,7 +217,7 @@ The rules are in [`prometheus/rules.yaml`](https://github.com/darshan-raul/Apoll
 - **Why two windows in the alert:** the 5-minute window reacts quickly. The 1-hour window confirms it isn't a blip. 14.4× is the burn speed that would use the whole budget far too early. The [objectives chapter](./learn/observability/queries-alerts-and-objectives) explains burn rates.
 - **The other rules:** `ApolloServiceDown` (`up == 0` for 2 m), `ApolloErrorRateHigh` (5xx above 5% per service), `ApolloBookingLatencyP95High` (p95 above 500 ms).
 
-Now see the number move. Read [`slo-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/scripts/slo-lab.sh) first: it saves flight's replica count, scales flight to 0, sends real booking attempts for 150 s (each gets a 502), restores flight, then makes and cancels one recovery booking. It restores flight on exit even if interrupted.
+Now see the number move. Read [`slo-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/scripts/slo-lab.sh) first: it saves flight's replica count, scales flight to 0, sends real booking attempts for 150 s (each gets a 502), restores flight, then makes and cancels one recovery booking. It restores flight on exit even if interrupted.
 
 ```bash
 Q() { curl -sG localhost:19090/api/v1/query --data-urlencode "query=$1" | jq -c '.data.result'; }
@@ -239,7 +244,7 @@ curl -sG localhost:13100/loki/api/v1/query_range \
   --data-urlencode 'limit=5' | jq -r '.data.result[].values[][1]'
 ```
 
-Alloy is the per-node collector. Its config in [`loki/alloy.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/helm/apollo11/templates/observability/loki/alloy.yaml):
+Alloy is the per-node collector. Its config in [`loki/alloy.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/templates/observability/loki/alloy.yaml):
 
 ```alloy
 discovery.kubernetes "pods" {
@@ -247,17 +252,24 @@ discovery.kubernetes "pods" {
   selectors { role = "pod"  field = "spec.nodeName=" + sys.env("NODE_NAME") }   # only Pods on my node
 }
 discovery.relabel "pod_logs" {
-  rule { source_labels = ["__meta_kubernetes_namespace"]     target_label = "namespace" }
-  rule { source_labels = ["__meta_kubernetes_pod_label_app"] target_label = "service" }   # the app label again
-  rule { source_labels = ["__meta_kubernetes_pod_name"]      target_label = "pod" }
+  targets = discovery.kubernetes.pods.targets
+  rule { source_labels = ["__meta_kubernetes_namespace"]          regex = "apollo-airlines-(.*-)?(apps|ui)"; action = "keep" }
+  rule { source_labels = ["__meta_kubernetes_namespace"]          target_label = "namespace" }
+  rule { source_labels = ["__meta_kubernetes_pod_label_app"]      target_label = "service" }   # the app label again
+  rule { source_labels = ["__meta_kubernetes_pod_name"]           target_label = "pod" }
+  rule { source_labels = ["__meta_kubernetes_pod_container_name"] target_label = "container" }
+}
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pod_logs.output
+  forward_to = [loki.write.local.receiver]
 }
 loki.write "local" { endpoint { url = "http://loki.apollo-observability.svc.cluster.local:3100/loki/api/v1/push" } }
 ```
 
-- **What happens:** each Alloy Pod reads container logs for Pods on its own node, attaches `namespace`, `service`, `pod` and `container` labels, and pushes them to Loki. Loki keeps them on a PVC (`retention: 168h` in values).
-- **Why a DaemonSet:** logs live on the node that ran the container. One collector per node covers every Pod, including ones scheduled later.
-- **Why Loki indexes only labels:** labels pick the streams; `|= "text"` then searches inside them. That keeps the index small. As with metrics, don't make IDs into labels.
-- **What's in a line:** the apps write JSON with `timestamp`, `level`, `service`, `trace_id`, `span_id`, `message`. In Stage 6, `trace_id` is filled from the request's span, so log lines can be joined to traces (Step 7).
+- **What happens:** each Alloy (`grafana/alloy:v1.18.0`) Pod streams container logs via the **Kubernetes `pods/log` API** (`loki.source.kubernetes`, replacing end-of-life Promtail without needing host `/var/log/pods` mounts), filters to `apollo-airlines-(.*-)?(apps|ui)` namespaces on its own node, attaches `namespace`, `service`, `pod`, and `container` labels, and pushes them to Loki. Loki keeps them on a `1Gi` PVC (`retention: 168h` in `values.yaml`).
+- **Why a DaemonSet:** scoping each collector Pod via `spec.nodeName` balances log streaming per node across every Pod, including ones scheduled later.
+- **Why Loki indexes only labels:** labels pick the streams; `|= "text"` or `| json | request_id="..."` then searches inside them. That keeps the index small. As with metrics, don't make IDs into labels.
+- **What's in a line:** all five backend services emit JSON with `timestamp`, `level`, `service`, `request_id` (`X-Request-ID`), `trace_id`, `span_id`, `message`. In Stage 6, you can correlate in Loki by either `trace_id` or `request_id` (Step 7).
 - **Compared with Stage 5:** `kubectl logs` read one Pod's current container. Here you query every service at once, and lines from deleted Pods are still there.
 - **Watch out:** finding *old* lines proves nothing about *current* collection. To test the pipeline, look for a request you just made.
 
@@ -268,7 +280,7 @@ bash stages/stage6/scripts/signals-lab.sh apply 5 helm
 bash stages/stage6/scripts/trace-test.sh             # prints trace_id=... services=...
 ```
 
-A **span** is one timed operation (an incoming request, or one outgoing call). A **trace** is all spans that share one `trace_id`. The code that keeps one booking in one trace, from [`booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/code/booking/main.go):
+A **span** is one timed operation (an incoming request, or one outgoing call). A **trace** is all spans that share one `trace_id`. The code that keeps one booking in one trace, from [`booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/code/booking/main.go):
 
 ```go
 r.Use(otelgin.Middleware("booking"))      // reads an incoming traceparent header, starts a server span
@@ -282,7 +294,7 @@ func callService(parent context.Context, url, method, body, requestID string, ..
 }
 ```
 
-The Pods send spans to the Collector (`OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector.apollo-observability.svc.cluster.local:4317`, set by the app templates). The Collector config, [`otel-collector/config.yaml`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/helm/apollo11/templates/observability/otel-collector/config.yaml):
+The Pods send spans to the Collector (`OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector.apollo-observability.svc.cluster.local:4317`, set by the app templates). The Collector config, [`otel-collector/config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/templates/observability/otel-collector/config.yaml):
 
 ```yaml
 receivers:  {otlp: {protocols: {grpc: {endpoint: 0.0.0.0:4317}, http: {endpoint: 0.0.0.0:4318}}}}
@@ -300,7 +312,7 @@ curl -s localhost:13200/api/traces/$TRACE_ID \
   | jq -r '[.batches[].resource.attributes[] | select(.key=="service.name").value.stringValue] | unique'
 ```
 
-- **What happens:** [`trace-test.sh`](https://github.com/darshan-raul/Apollo11/blob/f6211e679f8ed66a5a19033ac49a3bfc3a506eab/stages/stage6/scripts/trace-test.sh) logs in as the seeded passenger, books with a generated `traceparent`, waits until Tempo holds one trace containing booking, identity, flight and notification, then cancels the booking and checks the seat comes back.
+- **What happens:** [`trace-test.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/scripts/trace-test.sh) logs in as the seeded passenger, books with a generated `traceparent`, waits until Tempo holds one trace containing booking, identity, flight and notification, then cancels the booking and checks the seat comes back.
 - **Why every service must forward `traceparent`:** each hop only knows the trace it was handed. If one service builds its outbound request from a fresh context, the next service starts a new trace and the chain breaks. The README lists this as a lesson from building the stage.
 - **Why a Collector in between:** apps send to one nearby endpoint and don't need to know about Tempo. Batching, memory limits and the backend choice live in one config.
 - **Tracing is out of band:** if the Collector can't reach Tempo, bookings keep working and traces are silently lost. That is good for passengers, and a reason to check traces as their own pipeline.
@@ -328,9 +340,9 @@ curl -sG localhost:13100/loki/api/v1/query_range \
 | Trace | *Where* in the call chain one request failed or waited | What the code was thinking |
 | Log | *Why*, in the service's own words (`Booking created`, `User check failed`) | Rates and trends |
 
-- **What joins them:** the `trace_id`. It is in every span, and booking writes it into its log lines. Time is the join between metrics and the other two.
-- **The usual order:** a metric or alert tells you something is wrong → a trace from that window shows which hop → logs for that `trace_id` give the detail.
-- **Compared with Stage 5:** the log field `trace_id` used to hold the `X-Request-ID`. Now it holds the real OpenTelemetry trace ID. The request ID still travels between services as a header, but is no longer written into log lines, so search Loki by trace ID.
+- **What joins them:** the `trace_id` and `request_id`. `trace_id` is in every span and log line, and `request_id` (`X-Request-ID`) travels alongside it across all five backend services. Time is the join between metrics and the other two.
+- **The usual order:** a metric or alert tells you something is wrong → a trace from that window shows which hop → logs for that `trace_id` or `request_id` (`{namespace="apollo-airlines-apps"} | json | request_id="<id>"`) give the detail.
+- **Compared with Stage 5:** Stage 5 wrote `X-Request-ID` into the `trace_id` log field because OpenTelemetry wasn't wired yet. Stage 6 separates them cleanly: `trace_id` holds the OpenTelemetry trace ID and `request_id` holds `X-Request-ID` across all five backends, so you can correlate in Loki by either field.
 - **Watch out:** not every failure logs. In the Step 4 drill, booking returns `502 Flight service unavailable` without writing a log line. The trace's failed `booking → flight` span is the evidence.
 - The [correlation chapter](./learn/observability/correlating-a-booking) walks through more cases, including a notification failure under a successful booking.
 
@@ -390,6 +402,35 @@ trust ConfigMap with the observability namespace.
 Explain why internal success can coexist with edge failure, how a rule differs
 from notification routing, and what a silence suppresses.
 
+## Offline practice and blind troubleshooting
+
+### Practice before bootstrapping (`learner-work/stage6/`)
+
+Before deploying the full observability stack, practice authoring `flight`'s `ServiceMonitor`, `PrometheusRule` (recording + alert rules), and a `promtool test rules` unit test offline in [`learner-work/stage6/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage6/README.md):
+
+```bash
+mkdir -p learner-work/stage6/work
+cp learner-work/stage6/starter/*.yaml learner-work/stage6/work/
+# Complete servicemonitor.yaml, prometheusrule.yaml, and rules_test.yaml
+bash learner-work/stage6/check.sh
+bash learner-work/stage6/check.sh --solution   # verify against the reference solution
+```
+
+### Blind troubleshooting (`fault-drill.sh`)
+
+Once the full Stage 6 stack is running, diagnose live telemetry and discovery failures without knowing the cause upfront using [`fault-drill.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/scripts/fault-drill.sh):
+
+```bash
+bash stages/stage6/scripts/fault-drill.sh --list
+bash stages/stage6/scripts/fault-drill.sh --inject --context kind-apollo11
+# Follow Status -> Events -> Detail -> Logs -> Behavior (record in learner-work/EVIDENCE_TEMPLATE.md)
+bash stages/stage6/scripts/fault-drill.sh --verify --context kind-apollo11
+# Or reset cleanly:
+bash stages/stage6/scripts/fault-drill.sh --restore --context kind-apollo11
+```
+
+Available drill IDs (`--inject-id <name>`): `servicemonitor-namespace-selector`, `notification-bad-redis-url`, `prometheusrule-label`, and `otel-collector-endpoint`.
+
 ## When something looks wrong
 
 | You see | Likely cause | First command |
@@ -426,9 +467,9 @@ The [troubleshooting page](./troubleshooting) has more.
 | Unit of deployment | Compose service | Bare Pod | Deployment | Deployment | + StatefulSet | Same | Helm release | Same, + observability |
 | Recovery | `restart:` | None | ReplicaSet | Same | Same | + probes restart / drain | + Argo CD self-heal | Same |
 | Service discovery | Docker DNS | Pod IP | Service + DNS | + cross-namespace DNS | + headless Services | Same | Same | + ServiceMonitors |
-| Entry point | `ports:` | `port-forward` | NodePort | DNS → NodePort → Traefik + TLS → MetalLB → Envoy Gateway API | Envoy Gateway | Same | Same | + `grafana.apollo.local` |
+| Entry point | `ports:` | `port-forward` | `ClusterIP` + `port-forward` | DNS → NodePort → Traefik + TLS → MetalLB → Envoy Gateway API | Envoy Gateway | Same | Same | + `grafana.apollo.local` |
 | Config / secrets | `environment:` | Inline | ConfigMap / Secret | Same | Same | Same | Rendered from values | + `observability:` values |
-| Data | Named volume | — | `emptyDir` | `emptyDir` | PVCs | Same | Same | + PVCs for Prometheus, Grafana, Loki, Tempo |
+| Data | Named volume | — | `emptyDir` | `emptyDir` | PVCs | Same | Same | + `1Gi` PVCs for Prometheus, Grafana, Loki, Tempo |
 | Health checks | Compose healthcheck | None | Liveness + readiness | Same | Same | Startup / liveness / readiness | Same | + SLO and alerts |
 | Resources | None | None | None | None | None | Requests = limits, PDBs | Per-env values | Same |
 | How it's deployed | `docker compose up` | `kubectl apply` | `apply.sh` | Same | Same | Same | Helm / Kustomize / Argo CD | Same, + `signals-lab.sh` |
@@ -439,9 +480,9 @@ The [troubleshooting page](./troubleshooting) has more.
 
 ```bash
 pkill -f 'port-forward' || true
-bash stages/stage6/scripts/verify.sh --mode helm      # optional: the full automated check
-bash stages/stage6/scripts/teardown.sh --purge        # add --mode kustomize if you used it
-kubectl get ns | grep apollo                          # nothing
+bash stages/stage6/scripts/verify.sh --mode helm --env dev   # 212/212 Helm/dev checks (201/201 Kustomize/dev)
+bash stages/stage6/scripts/teardown.sh --purge               # add --mode kustomize if you used it
+kubectl get ns | grep apollo                                 # nothing
 ```
 
 `--purge` removes the app, UI and observability namespaces, their PVCs, the controllers and the Operator CRDs. The kind cluster stays for Stage 7.

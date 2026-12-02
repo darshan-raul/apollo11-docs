@@ -6,85 +6,271 @@ description: "One booking traced through edge, Service, Pods, dependencies, stor
 
 # Capstone: follow a passenger's booking
 
-**You will be able to:** explain, for one `POST /api/bookings`, who acts at each hop, what evidence proves it, and what that mechanism does not guarantee.
+:::info[What you will learn]
+By the end of this capstone walkthrough, you will be able to:
+- Trace a single `POST /api/bookings` request end to end across **edge routing, Service discovery, inter-service auth, PostgreSQL persistence, async Redis fan-out, delivery, telemetry, and autoscaling**.
+- Strictly separate **control-plane configuration** (`Gateway`, `HTTPRoute`, `Service`, `EndpointSlice`, `ServiceMonitor`) from **data-plane traffic** (Envoy listener, kernel iptables/IPVS rules, TCP sockets, Postgres WAL).
+- Classify evidence from weakest (API acceptance) to strongest (passenger-visible HTTP + database state) and state exactly what each layer **does not** prove.
+- Reason accurately about the hardest distributed failure case: a `booking` Pod terminating mid-request after reserving a seat or committing a row.
+:::
 
-## Why a walkthrough
+## Why one booking exercises seven subsystems in 150ms
 
-Each chapter taught one mechanism in isolation. A passenger's booking is where they all meet. The skill is not naming every object from memory: it is telling a coherent causal story, and knowing for each claim **what evidence supports it and what it leaves unproven**.
+Every preceding chapter isolated one Kubernetes mechanism—Deployments, Services, Envoy Gateway, StatefulSets, probes, Helm/Argo CD, OpenTelemetry/Prometheus/Loki, and Redis/HPA. Real production incidents never arrive labeled with a single chapter name.
 
-Throughout, keep one distinction in mind. *Configuration* (Gateway, HTTPRoute, Service, EndpointSlice) is stored data that programs the running parts; the *traffic* (a packet) flows through the running parts: proxy, kernel rules, Pods. Mixing the two is the most common source of confusion.
+When a passenger clicks **Book Flight** in the Apollo Airlines UI, one HTTPS request triggers **seven Kubernetes subsystems** and **seven running components** (`frontend`, `booking`, `identity`, `flight`, `booking-db`, `notification`, `redis`) in under 150 milliseconds. If that booking returns `502 Bad Gateway` or times out after the seat was decremented, your job is to tell a coherent causal story across every hop—and know which command proves which claim.
 
-## The path, hop by hop
+## Separating etcd API state from live Envoy, kernel, and Postgres traffic
 
-| # | Hop | Mechanism | Evidence | Does **not** prove |
-|---|---|---|---|---|
-| 1 | Browser → edge | DNS and the `Host` header reach a load-balancer address and a running Gateway proxy. Gateway and HTTPRoute are configuration | Gateway `Programmed`, route `Accepted`, **a live response** | Accepted config ≠ proxy listening ≠ this request matched |
-| 2 | Edge → Pod | Proxy → Service ClusterIP → node rules → a **ready** Pod chosen from the EndpointSlice | Ready endpoints; the request succeeds | A packet never passes through an API object |
-| 3 | Application work | booking calls identity, flight, writes to booking-db, then notification asynchronously, each call starting from booking's own network view | A trace, and logs sharing its `trace_id` | `Ready=True` does not mean this call succeeds |
-| 4 | Storage | The reservation lives in Postgres on a PVC; a StatefulSet ordinal remounts its own claim | New Pod UID, same claim, DB opens, the app returns the booking | Backup or replication |
-| 5 | Recovery | Kubelet restarts containers; a ReplicaSet replaces Pods | `restartCount` versus a UID change | The outcome of the interrupted request |
-| 6 | Delivery | CI → image → manifest → rollout (Helm, Kustomize, Argo) | `imageID`, rollout status, Argo Synced + Healthy | That rollback undoes writes or emails |
-| 7 | Telemetry | Metric = scope, trace = location, log = detail | `trace_id` joins trace to log | Context survives if any hop drops `traceparent` |
-| 8 | Scaling | Cache, HPA, VPA advice, node capacity | A baseline before and after | More Pods do not fix a slow DB; a cache can be stale |
+Before tracing the request, lock in one rule: **packets never traverse Kubernetes API objects.**
+
+- `Gateway`, `HTTPRoute`, and `ReferenceGrant` are etcd records watched by the Envoy Gateway controller, which compiles them into Envoy xDS configuration pushed to the running Envoy data-plane Pod.
+- `Service` and `EndpointSlice` are etcd records watched by `kube-proxy` on each node, which programs Linux kernel rules (`iptables` / `IPVS`)—or watched directly by Envoy when routing to Pod IPs.
+- `ServiceMonitor` is an etcd record watched by the Prometheus Operator to generate scrape config; Prometheus itself performs the HTTP `GET /metrics` scrape.
 
 ```mermaid
 flowchart LR
-  B[Browser] --> E[Edge proxy] --> S[Booking Service] --> P[Ready booking Pod]
-  P --> I[identity]
-  P --> F[flight]
-  P --> D[(booking-db)]
-  P -.async.-> N[notification]
-  R[Gateway / HTTPRoute] -.configures.-> E
-  EP[EndpointSlice] -.configures.-> S
+  subgraph CP["Control Plane (Configuration Data in etcd)"]
+    GW["Gateway + HTTPRoute<br/>(booking.apollo.local)"]
+    EPS["Service + EndpointSlice<br/>(Ready Pod IPs)"]
+    SM["ServiceMonitor<br/>(Scrape Config)"]
+  end
+
+  subgraph DP["Data Plane (Live Packets & Processes)"]
+    B["Passenger Browser<br/>(frontend UI)"] --> E["Envoy Gateway Proxy Pod<br/>(MetalLB IP :443 TLS / :80)"]
+    E --> K["booking Service Rules<br/>(port 8082)"]
+    K --> P["Ready booking Pod<br/>(Go/Gin :8082)"]
+    P -- "1. GET /api/users/:id<br/>(Passenger JWT)" --> I["identity :8080"]
+    P -- "2. GET /api/flights/:id<br/>3. PATCH /seats (SERVICE JWT)" --> F["flight :8081"]
+    P -- "4. INSERT INTO bookings" --> D[("booking-db-0<br/>PostgreSQL 15 + 1Gi PVC")]
+    P -. "5. async POST /api/notify" .-> N["notification :8084"]
+    N -. "LPUSH notifications:queue" .-> R[("redis-0 :6379")]
+  end
+
+  GW -. "xDS push" .-> E
+  EPS -. "programs rules" .-> K
+  SM -. "configures scrape" .-> PROM["Prometheus"]
+  PROM -. "GET /metrics" .-> P
 ```
 
-## The interrupted request
+## Tracing POST /api/bookings hop by hop
 
-The hardest case to reason about is a Pod that dies mid-request:
+### Exact application call sequence (`stages/stage6/code/booking/main.go`)
+
+In Stages 4–7, Envoy Gateway's `apollo-gateway` terminates TLS on port `443` using `apollo-edge-tls` (Stages 5–7; `apollo-tls-secret` in Stages 2.5–4) while keeping the `:80` HTTP listener (and Stage 2.5's `09-httproute-https-redirect.yaml` redirects `redirect.apollo.local` with `301` to HTTPS). When `POST https://booking.apollo.local/api/bookings` arrives with `Authorization: Bearer <passenger-jwt>` and JSON body `{"flightId": "<uuid>"}`:
+
+1. **Edge → Envoy → `booking` Pod (Stages 2 & 4):**
+   - DNS resolves `booking.apollo.local` to the MetalLB IP (local `kind`) or cloud NLB (Stage 9 planned).
+   - Envoy terminates TLS on `:443`, matches `Host: booking.apollo.local` against `HTTPRoute/booking` (`apollo-airlines-apps`), and forwards plain HTTP inside the cluster to a **Ready** Pod IP from `booking`'s `EndpointSlice` (only Pods passing `/healthz/ready` appear as ready endpoints; `/readyz` is kept for compatibility).
+2. **Passenger verification (`booking` → `identity:8080`):**
+   - `booking` validates the JWT signature (`JWT_SECRET` from `apollo-airlines-secrets`), extracts `userID`, and calls `GET http://identity:8080/api/users/<userID>`, forwarding `Authorization`, `X-Request-ID`, and W3C `traceparent` headers.
+3. **Flight check & seat reservation (`booking` → `flight:8081`):**
+   - `booking` calls `GET http://flight:8081/api/flights/<flightID>` and rejects `CANCELLED`, `DEPARTED`, or `ARRIVED` flights (`422`).
+   - `booking` mints a short-lived (5-minute) HS256 `SERVICE` JWT (`sub: "booking-service"`, `role: "SERVICE"`) and calls `PATCH http://flight:8081/api/flights/<flightID>/seats` with `{"delta": -1}`.
+4. **Durable write (`booking` → `booking-db:5432`, Stage 3):**
+   - `booking` generates reference `AA-<year>-<6-hex>` and executes `INSERT INTO bookings (booking_reference, user_id, flight_id, status) VALUES ($1, $2, $3, 'CONFIRMED') RETURNING ...` against `booking-db-0` (backed by a 1Gi PVC).
+   - **Compensating action:** If the SQL insert fails after the seat was already decremented, `booking` calls `PATCH .../seats` with `{"delta": 1}` using `context.WithoutCancel(c.Request.Context())` so a client disconnect does not leak the reserved seat.
+5. **Async notification (`booking` → `notification:8084` → `redis:6379`):**
+   - `booking` spawns a goroutine (`context.WithoutCancel`) calling `POST http://notification:8084/api/notify` (`"type": "BOOKING_CONFIRMED"`), which executes `LPUSH notifications:queue` in Redis (`stages/stage7/code/notification/main.go`), and immediately returns `201 Created` to the passenger.
+6. **Observability & scaling (Stages 6 & 7):**
+   - `booking` increments `http_requests_total` (with Prometheus label `service="booking"`), records `http_request_duration_ms`, updates `db_connections_active`, emits structured JSON logs containing `"service":"booking-service"`, `trace_id`, `span_id`, and `request_id` (collected by Alloy → Loki), and exports OTLP gRPC spans to `otel-collector:4317` (Tempo).
+   - Under load, `search` serves cached responses from Redis while HPA (`search-hpa`) adjusts `search` replicas (using its `300s` scale-down stabilization window to evaluate recent recommendations rather than a fixed sleep; `booking` itself has no HPA).
+
+### Evidence matrix across all eight layers
+
+| # | Layer | Active Mechanism | Strong Evidence | What It Does **Not** Prove |
+|---|---|---|---|---|
+| 1 | **Edge** | DNS + MetalLB/NLB + Envoy Gateway (`HTTPRoute/booking`) | `Gateway` `Programmed=True`, `HTTPRoute` `Accepted=True`, **and** live HTTPS response | `Accepted=True` does not prove Envoy is reachable externally |
+| 2 | **Service** | CoreDNS (`booking.apollo-airlines-apps.svc.cluster.local`) + `EndpointSlice` + `kube-proxy` | Ready Pod IP in `EndpointSlice` + successful TCP/HTTP response | Packet never visits `Service` or `EndpointSlice` objects |
+| 3 | **App Calls** | `booking` → `identity` → `flight` (with `SERVICE` JWT) → `notification` | Single Tempo trace with child spans + Loki logs sharing `trace_id` | `/healthz/ready=200` does not guarantee this specific flight has seats |
+| 4 | **Storage** | StatefulSet `booking-db-0` + headless Service + 1Gi PVC | New Pod UID after restart still mounts same PVC and returns `AA-...` row | Does not prove backups, PITR, or multi-AZ replication |
+| 5 | **Lifecycle** | `kubelet` restart vs. ReplicaSet replacement + `preStop` inside `terminationGracePeriodSeconds` | `restartCount` (same UID) vs. new Pod UID; graceful drain with 0 dropped in-flight requests | Does not prove the outcome of a hard-killed in-flight request |
+| 6 | **Delivery** | GitHub Actions → GHCR → Helm/Kustomize → Argo CD (Stage 5) | Running Pod `imageID` digest + `rollout status` + Argo `Synced` & `Healthy` | Rollback reverts Deployment config, **not** committed SQL rows or queued notifications |
+| 7 | **Telemetry** | Prometheus (metrics), Tempo (traces), Loki (logs) (Stage 6) | `trace_id` joins Tempo span waterfall directly to JSON log lines | Correlation breaks if any hop drops `traceparent` |
+| 8 | **Scaling** | Redis cache + `search-hpa` + VPA recommendations (Stage 7) | Before/after k6 latency + cache `HIT/MISS` + `search-hpa` desired/current replicas | Scaling app Pods cannot fix a saturated PostgreSQL StatefulSet |
+
+## The hardest failure: a Pod dies mid-request
+
+Kubernetes self-healing restores **compute capacity**, not the transactional outcome of an interrupted HTTP request:
 
 ```mermaid
 sequenceDiagram
-  participant C as Client
-  participant P as Booking Pod
-  participant D as DB
-  participant R as ReplicaSet
-  C->>P: create booking
-  P->>D: write
-  P--xC: Pod dies before the response
-  R->>R: sees a missing replica, creates a new Pod
-  Note over C,D: Did the write commit? A client retry needs an idempotency rule
+  participant C as Passenger / Browser
+  participant E as Envoy Gateway
+  participant P as booking Pod (Old UID)
+  participant F as flight Service
+  participant D as booking-db-0
+  participant RS as ReplicaSet Controller
+
+  C->>E: POST /api/bookings {"flightId": "..."}
+  E->>P: Forward request (traceparent + X-Request-ID)
+  P->>F: PATCH /api/flights/:id/seats {"delta": -1}
+  F-->>P: 200 OK (seat reserved)
+  P->>D: INSERT INTO bookings (...)
+  D-->>P: COMMIT (row persisted on PVC)
+  P--xE: Pod OOMKilled / SIGKILL before writing HTTP 201
+  E-->>C: 502 Bad Gateway / connection reset
+  RS->>RS: Observed replicas (1) < Desired (2)
+  RS->>RS: Create replacement booking Pod (New UID)
+  Note over C,D: Row exists in booking-db, seat is taken, but client saw 502.<br/>Safe client retry requires an idempotency key!
 ```
 
-Infrastructure recovery restores **capacity**, not the outcome of one in-flight request. Retrying safely needs application-level *idempotency* (a repeat must not create a second booking or send a second email).
+During a planned rollout or node drain, Stage 4's `preStop` hook and graceful `SIGTERM` handler (both executing *within* `terminationGracePeriodSeconds`, not in addition to it) allow in-flight requests to finish before the socket closes. During an abrupt crash (`SIGKILL` / `OOMKilled` / power loss), only **application-level idempotency** (for example, an `Idempotency-Key` header checked against a unique constraint in `booking-db`) prevents a blind retry from creating a duplicate booking and decrementing a second seat.
 
-## Evidence layers, weakest to strongest
+## Proving a live booking across Gateway, API, Prometheus, and Loki
 
-1. The API accepted the object.
-2. A controller reports convergence (counts, conditions).
-3. Endpoints are ready and the proxy route is accepted.
-4. A **real request** returns the passenger-visible result.
+Before running live requests, you can verify the exact Kubernetes API schemas tying routing, endpoints, and graceful termination together—and remember that `kubectl apply --dry-run=server` validates schema admission against `kube-apiserver`, not live data-plane traffic:
 
-## Self-assessment
+```bash
+# 0. Inspect the API schemas behind edge routing, endpoint readiness, and drain timing
+kubectl api-resources | grep -E 'httproute|endpointslice'
+kubectl explain httproute.spec.rules.backendRefs
+kubectl explain endpointslice.endpoints.conditions
+kubectl explain pod.spec.terminationGracePeriodSeconds
+```
 
-Explain one booking and score one point per row; aim for 8 or more before the capstone walkthrough.
+Now trace a real booking across Kubernetes state, HTTPS response, Prometheus, and Loki:
+
+```bash
+# 1. Verify Envoy route acceptance and ready booking endpoints
+kubectl get httproute booking -n apollo-airlines-apps
+kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking
+```
+
+```text
+NAME      HOSTNAMES                  AGE
+booking   ["booking.apollo.local"]   25m
+
+NAME            ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+booking-9k2m4   IPv4          8082    10.244.1.14,10.244.2.19 25m
+```
+
+```bash
+# 2. Execute a real HTTPS booking against Envoy Gateway with local TLS verification
+gateway_ip=$(kubectl get svc -n envoy-gateway-system \
+  -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
+  -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')
+
+curl -sS -i --cacert /tmp/apollo-ca.crt \
+  --resolve "booking.apollo.local:443:${gateway_ip}" \
+  -X POST https://booking.apollo.local/api/bookings \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "X-Request-ID: req-capstone-001" \
+  -d "{\"flightId\": \"${FLIGHT_ID}\"}"
+```
+
+```text
+HTTP/2 201
+content-type: application/json; charset=utf-8
+x-request-id: req-capstone-001
+
+{"id":"c9a4...","bookingReference":"AA-2026-7F3A1C","flightId":"...","status":"CONFIRMED","createdAt":"2026-10-24T12:15:02Z"}
+```
+
+```bash
+# 3. Correlate in logs (extract trace_id from booking JSON logs)
+kubectl logs -n apollo-airlines-apps -l app=booking --tail=20 | grep "req-capstone-001"
+```
+
+```json
+{"timestamp":"2026-10-24T12:15:02Z","level":"INFO","service":"booking-service","request_id":"req-capstone-001","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","message":"Booking created","ref":"AA-2026-7F3A1C"}
+```
+
+Notice the naming distinction between metrics and logs in `stages/stage6/code/booking/main.go`: `metricsMiddleware("booking")` emits Prometheus label **`service="booking"`** (used in `grafana/dashboard-booking.yaml`), while `logContext(..., "booking-service", ...)` emits **`"service":"booking-service"`** in JSON logs.
+
+```promql
+# 4. Verify request volume and latency in Prometheus (scope)
+sum(rate(http_requests_total{service="booking",path="/api/bookings",status="201"}[5m]))
+```
+
+```logql
+# 5. Pivot in Loki using the exact trace_id across all Apollo services (detail)
+{namespace="apollo-airlines-apps"} | json | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"
+```
+
+### The evidence ladder (weakest to strongest)
+
+1. **API accepted:** `kubectl apply --dry-run=server` or `helm upgrade` returned no schema error.
+2. **Controller converged:** Deployment `AVAILABLE == DESIRED`, StatefulSet `1/1`, `Gateway` `Programmed=True`, `HTTPRoute` `Accepted=True`.
+3. **Endpoints ready:** `EndpointSlice` lists active Pod IPs passing `/healthz/ready`.
+4. **Live behavioral proof:** `POST /api/bookings` returns `201 Created`, the `AA-...` row is readable from `booking-db` (and survives Pod deletion), and its `trace_id` correlates cleanly across Tempo and Loki.
+
+## Diagnosing booking failures by HTTP status and layer
+
+| Symptom on `POST /api/bookings` | Likely Failing Layer | First Diagnostic Command | Fix |
+|---|---|---|---|
+| `404 Not Found` from Envoy | `HTTPRoute/booking` host mismatch or detached `parentRef` | `kubectl describe httproute booking -n apollo-airlines-apps` | Fix `hostnames` (`booking.apollo.local`) or `parentRefs` (`apollo-gateway`) |
+| `503 Service Unavailable` from Envoy | Zero ready endpoints in `booking` `EndpointSlice` (`/healthz/ready` failing) | `kubectl describe pod -l app=booking -n apollo-airlines-apps` | Inspect `/healthz/ready` dependency (`booking-db`, `identity`, `flight`) |
+| `502 Bad Gateway` with `{"error":"Failed to reserve seat"}` | `booking` → `flight` `PATCH /seats` failed (`JWT_SECRET` mismatch or `flight` down) | `kubectl logs -l app=flight -n apollo-airlines-apps --tail=30` | Verify `JWT_SECRET` matches across `identity`, `flight`, and `booking` |
+| `500 Internal Server Error` (`Booking insert failed`) | `booking-db-0` unreachable or PVC full/unmounted | `kubectl logs booking-db-0 -n apollo-airlines-apps` + `kubectl get pvc` | Restore `booking-db-0` health; check logs that compensating `delta: +1` seat restore ran |
+| Trace splits into disconnected spans in Tempo | Missing `traceparent` header forwarding on an outbound HTTP call | Inspect `addTraceparent` / `otelgin` instrumentation in `stages/stage6/code/booking/main.go` and `traceparent` propagation across services | Inject W3C `TraceContext` propagator headers on outgoing HTTP requests |
+
+## End-to-end Kubernetes misconceptions
+
+- **"Packets flow through `HTTPRoute` and `EndpointSlice` objects."** They do not. Those are control-plane API resources consumed by Envoy Gateway and `kube-proxy` to program in-memory proxy tables and kernel packet-forwarding rules.
+- **"Rolling back a bad Helm release undoes the broken bookings it wrote."** `helm rollback` (or Argo CD reverting a Git commit) only restores Kubernetes manifests and container images; it never rolls back committed PostgreSQL rows or deletes messages already pushed via `LPUSH notifications:queue` in Redis.
+- **"`preStop` gives me extra shutdown time on top of `terminationGracePeriodSeconds`."** `preStop` runs *inside* `terminationGracePeriodSeconds`. If `preStop` sleeps for 25s and `terminationGracePeriodSeconds` is 30s, `booking` gets only 5s after `SIGTERM` before `SIGKILL`.
+- **"Stage 8 security controls and Stage 9 cloud controls are already active in this local walkthrough."** Be honest about scope: Stages 1–7 are verified runnable on `kind`; Stage 8 (*Command Module*) and Stage 9 (*Lunar Orbit*) remain planned in `ROADMAP.md`.
+
+## Check your understanding
+
+<details>
+<summary>1. During <code>POST /api/bookings</code>, <code>flight</code> succeeds in decrementing the seat (<code>delta: -1</code>), but the subsequent <code>INSERT INTO bookings</code> fails because <code>booking-db-0</code> briefly restarted. What does Apollo's <code>booking</code> service do, and why does it use <code>context.WithoutCancel</code>?</summary>
+
+`booking` executes a compensating `PATCH /api/flights/:id/seats` with `{"delta": 1}` to release the reserved seat. It wraps the request context in `context.WithoutCancel(c.Request.Context())` so that even if the passenger's browser closes the HTTP connection in frustration, the compensating refund call still completes instead of being canceled mid-flight.
+</details>
+
+<details>
+<summary>2. A <code>booking</code> Pod is killed by <code>OOMKilled</code>. A minute later, <code>kubectl get pods</code> shows <code>booking-7f8d9c-x2k4p</code> with <code>RESTARTS: 1</code> and the <strong>same</strong> Pod name and UID. Which controller acted, and what would be different if the entire worker node had been deleted?</summary>
+
+Because the Pod object remained intact and only the container exited, the node's **kubelet** restarted the container in place (`restartCount` incremented, same Pod UID and IP). If the worker node were deleted, the **ReplicaSet controller** would create a brand-new Pod with a new name, new UID, and new IP on a surviving node.
+</details>
+
+<details>
+<summary>3. Your team rolls out a buggy <code>booking:v2</code> image that writes rows with an incorrect status, then runs <code>helm rollback</code> to <code>v1</code>. Argo CD reports <code>Synced</code> and <code>Healthy</code>. Is the incident over?</summary>
+
+**No.** Rolling back restores the `v1` Deployment spec so *new* bookings behave correctly, but it does **not** repair the corrupted rows already committed to `booking-db-0`'s PVC or retract notifications already pushed to `notifications:queue` in Redis. Data remediation must be performed separately against PostgreSQL.
+</details>
+
+<details>
+<summary>4. You want to know (a) whether <code>POST /api/bookings</code> error rates spiked across all replicas, (b) which downstream service added 800ms of latency to one slow booking, and (c) the exact PostgreSQL error string for that booking. Which signal answers each question?</summary>
+
+- **(a) Scope / aggregate rate:** **Prometheus metrics** (`http_requests_total` with `service="booking"` by `status`).
+- **(b) Location / hop-by-hop latency:** **Tempo distributed trace** (parent span in `booking` + child client spans to `identity`, `flight`, `booking-db`).
+- **(c) Exact failure detail:** **Loki structured JSON logs** (`"service":"booking-service"`) filtered by the `trace_id` copied from the slow Tempo trace.
+</details>
+
+## Self-assessment rubric
+
+Before moving to the hands-on lab, explain one `POST /api/bookings` out loud and score 1 point per row (aim for **8+ / 10**):
 
 | Criterion | You can… |
 |---|---|
-| Client location | Name the client of every call and what `localhost` means for it |
-| Config versus traffic | Separate API objects and controllers from processes and packets |
-| Acceptance | Cite evidence the API accepted the object |
-| Convergence | Name the controller and the evidence observed ≈ desired |
-| Useful behaviour | Verify a passenger-facing result, not just `Running` |
-| Identity and state | State what restart versus replacement keeps, and where the reservation lives |
-| Failure boundary | Name one failure the mechanism does not survive |
-| Change and rollback | Say what rollback restores and what it cannot reverse |
-| Telemetry | Pick a signal for a question and correlate a real request ID |
-| Status honesty | Label Stage 8 and 9 controls as planned |
+| Client location | Name the client of every hop and what `localhost` means from its network namespace |
+| Config vs. traffic | Separate etcd API objects and controllers from Envoy processes, kernel rules, and TCP packets |
+| Acceptance | Cite exact evidence the API server accepted the manifest |
+| Convergence | Name the reconciling controller and the status condition proving observed ≈ desired |
+| Useful behavior | Verify a passenger-facing `201 Created` + persisted row, not merely `Pod Running` |
+| Identity & state | Distinguish kubelet container restart (same UID) from ReplicaSet replacement (new UID) and StatefulSet PVC reattachment |
+| Failure boundary | Explain what happens when `booking` dies after `COMMIT` but before `201` (and why idempotency matters) |
+| Change & rollback | State what `helm rollback` / Argo CD restores and what committed side effects it cannot undo |
+| Telemetry | Pick metrics vs. traces vs. logs for a question and join them via `trace_id` |
+| Status honesty | Accurately identify Stages 1–7 as runnable and Stages 8–9 as planned |
 
 <details>
 <summary>Model answer</summary>
 
-The browser resolves the booking hostname and reaches a running edge proxy. An accepted HTTPRoute is configuration evidence, not proof of traffic; a live HTTP response verifies the listener and match. The proxy forwards to the booking Service and node rules select a ready Pod from endpoint information. Booking calls identity and flight from its own network environment and stores the reservation in its database. If the Pod disappears, a controller creates a replacement with a new UID, but that does not prove the interrupted request completed: I would verify the reservation through the application and use the same request or trace ID in logs and traces. A rollback restores workload configuration, not a sent notification or a committed database write.
+The passenger browser resolves `booking.apollo.local` to the edge address and sends `POST /api/bookings` over HTTPS (TLS terminated on Envoy Gateway `:443` via `apollo-edge-tls`) with a passenger JWT and `X-Request-ID`. `Gateway` and `HTTPRoute` are control-plane configuration compiled into Envoy's running listeners; a live HTTPS response proves the listener and route match. Envoy forwards to a Ready `booking` Pod IP selected from `booking`'s `EndpointSlice` (never passing through API objects). From its own Pod network namespace, `booking` calls `identity:8080` (forwarding the passenger JWT and `traceparent`), checks and reserves a seat on `flight:8081` using a 5-minute `SERVICE` JWT, writes the `CONFIRMED` row into `booking-db-0`'s PostgreSQL PVC (with a compensating seat restore if the insert fails), and asynchronously notifies `notification:8084` / `LPUSH notifications:queue` in Redis. If `booking` crashes mid-request, kubelet restarts the container (same UID) or the ReplicaSet replaces the Pod (new UID), restoring capacity—not proving whether the interrupted request committed. I verify the booking state via the API/DB and correlate Prometheus error rates (`service="booking"`), Tempo spans, and Loki JSON logs (`"service":"booking-service"`) by `trace_id`. A Helm or Argo CD rollback restores Deployment manifests, not committed database writes or queued notifications. Security enforcement (Stage 8) and live AWS/EKS operations (Stage 9) remain planned.
 </details>
 
-Next: the hands-on [Core Capstone](../../capstone).
+## Where this leads
+
+Put this mental model to the test in the hands-on [Core Capstone](../../capstone).
+
+## References
+
+- [Kubernetes Documentation: Service, Load Balancing, and Networking](https://kubernetes.io/docs/concepts/services-networking/)
+- [Kubernetes Documentation: Pod Lifecycle & Termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
+- [Gateway API Specification](https://gateway-api.sigs.k8s.io/)
+- [W3C Trace Context Specification](https://www.w3.org/TR/trace-context/)

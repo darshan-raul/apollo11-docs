@@ -42,7 +42,7 @@ sidebar_label: "Flight Plan & Overview"
 
 ## The toolkit
 
-The cloud-native tools the course meets along the way. **Fundamentals** are what every Kubernetes engineer reaches for; **Advanced** is what a platform team adds once those hold. Which stage uses which tool, and what is runnable today, is on [Mission Status](./status). Each logo links to the project's own site.
+The cloud-native tools Apollo11 teaches. **Fundamentals** covers the runnable Launchpad → Stage 7 stack; **Advanced** covers the planned Stage 8–9 security/cloud stack and Stage 10–11 optional missions (CloudNativePG and Falco are live today). Which stage uses which tool, and what is verified, is on [Mission Status](./status). Each logo links to the project's own site.
 
 import ToolMap from '@site/src/components/ToolMap';
 

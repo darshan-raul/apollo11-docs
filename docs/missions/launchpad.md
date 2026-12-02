@@ -5,24 +5,72 @@ sidebar_label: "Mission briefing"
 
 # Launchpad: containers on one machine
 
-**Problem:** run all ten Apollo components together on one host, and know what survives a restart.
+:::info[Module overview]
+- **Status:** Runnable local lab (`Apollo11/stages/launchpad`)
+- **Prerequisites:** Basic Linux shell, Git, and YAML fluency
+- **Estimated study time:** 2.5–3.5 hours (5 chapters + Compose walkthrough)
+- **Architectural shift:** Ten uncoordinated source repositories → a reproducible 10-container Docker Compose stack with isolated networks, named volumes, dependency-aware readiness, and non-root read-only containers
+:::
 
-## Chapters
+## The mission problem
 
-1. [Process, image, container](../learn/containers/process-image-container): what actually runs vs what is stored.
-2. [Images and runtime configuration](../learn/containers/images-and-configuration): what is baked in vs injected at start.
-3. [Networks and clients](../learn/containers/networks-and-clients): why `localhost` differs for browser and backend.
-4. [State and dependencies](../learn/containers/state-and-dependencies): volumes, health, and startup order.
-5. [Least privilege for containers](../learn/containers/least-privilege): non-root, read-only, no capabilities.
+Apollo Airlines is not one binary. It is six application services (`identity`, `flight`, `booking`, `search`, `notification`, and `frontend`) backed by three PostgreSQL 15 databases (`identity-db`, `flight-db`, `booking-db`) and `redis`. Running them directly on a laptop mixes Python and Go toolchains, binds conflicting ports, leaks environment variables across terminals, and leaves database state scattered across host directories.
 
-## Ready for the walkthrough when you can answer
+Before Kubernetes enters the picture, you need a clean mental model of what a container actually is on a Linux host: an isolated process started from an immutable image, wired into a virtual bridge network, attached to explicit volumes for state, and restricted to least-privilege kernel capabilities. Everything Kubernetes orchestrates later is built on these primitives.
 
-- Rebuilding an image: does a running container change?
-- Which data survives `docker compose down`? Which does not?
-- Why does the frontend call `localhost:8080` but booking calls `identity:8080`?
-- Name one dependency that makes booking unready while its process is alive.
+## What changes in this module
 
-## Walkthrough
+```mermaid
+flowchart LR
+  B["Browser (host)<br/>localhost:3000 / 8080-8083"] --> FE["frontend (NGINX :3000)"]
+  B --> APP
+  subgraph DC["Docker Compose bridge network"]
+    direction TB
+    APP["6 App Containers<br/>non-root · read-only rootfs · cap_drop ALL"]
+    INFRA["3 PostgreSQL 15 + Redis 7"]
+    VOL[("Named Volumes<br/>survive compose down")]
+    APP -->|"service DNS<br/>identity:8080, flight:8081"| INFRA
+    INFRA --> VOL
+  end
+```
 
-- Setup: [Prepare your launchpad](../labs/setup)
-- Walkthrough: [Launchpad](../launchpad), run from `Apollo11/stages/launchpad`
+### Runtime primitives introduced
+
+| Primitive | Role in Apollo Airlines | Where it lives |
+|---|---|---|
+| **OCI Images** | Immutable build artifacts for all 6 app services (`identity` Python/FastAPI, 4 Go/Gin APIs, React/NGINX `frontend`) | Built from `stages/launchpad/code/*/Dockerfile` |
+| **Bridge Network & DNS** | Lets `booking` resolve `identity:8080` and `flight:8081` while the host browser uses mapped `localhost` ports | Declared in `stages/launchpad/docker-compose.yml` |
+| **Named Volumes** | Persists PostgreSQL 15 data across `docker compose down` / `up` cycles until explicit `-v` removal | Mounted into `identity-db`, `flight-db`, `booking-db` |
+| **Health & Readiness Endpoints** | Distinguishes process liveness (`/healthz`) from downstream DB/service reachability (`/readyz`) | Exposed by every backend service |
+| **Container Hardening** | Non-root runtime UIDs, `read_only: true`, `/tmp` tmpfs, `no-new-privileges`, `cap_drop: ALL` | Enforced in Compose & Dockerfiles |
+
+## Chapter roadmap
+
+| # | Chapter | Focus | Est. Time |
+|---|---|---|---|
+| 1 | [Process, image, container](../learn/containers/process-image-container) | Linux namespaces, cgroups, immutable image layers vs writable container runtime state | 25 min |
+| 2 | [Images and runtime configuration](../learn/containers/images-and-configuration) | Build-time artifacts (`VITE_*`, compiled binaries) vs start-time env injection (`.env`) | 25 min |
+| 3 | [Networks and clients](../learn/containers/networks-and-clients) | Why the browser hits `localhost:8080` while `booking` resolves `identity:8080` on the bridge | 25 min |
+| 4 | [State and dependencies](../learn/containers/state-and-dependencies) | Named volumes vs anonymous storage, `/healthz` vs `/readyz`, and startup ordering | 30 min |
+| 5 | [Least privilege for containers](../learn/containers/least-privilege) | Non-root runtime UIDs, read-only root filesystems, `/tmp` tmpfs, `no-new-privileges`, `cap_drop: ALL` | 25 min |
+
+## Hands-on walkthrough & lab track
+
+1. **Prepare your environment:** Complete [Prepare your launchpad](../labs/setup) to verify Docker, Compose, and local tooling.
+2. **Run the lab:** Follow the [Launchpad walkthrough](../launchpad) from `Apollo11/stages/launchpad`.
+
+In the walkthrough you will:
+- **Build & deploy** all 10 Apollo components with `docker compose up -d --build` and verify container hardening (`scripts/verify.sh` runs 74 checks).
+- **Inspect** container processes, bridge DNS resolution, JWT propagation from `booking` to `identity` and `flight`, and Prometheus `/metrics` output.
+- **Break** `booking-db` while the stack is live and watch `booking` stay alive on `/healthz` while failing `/readyz` with HTTP 503.
+- **Recover** the database, verify persisted bookings survive container recreation, and observe the boundary between `docker compose down` and `docker compose down -v`.
+
+## Readiness gate: before you move on
+
+You are ready for Ignition when you can answer these without checking notes:
+
+1. If you rebuild the `booking` image while the old container is running, does the running process change? What must happen for the new layer to execute?
+2. Which Apollo data survives `docker compose down`, and which command actually deletes the PostgreSQL named volumes?
+3. Why does the React `frontend` call `localhost:8080`, while `booking` calls `identity:8080` inside the same stack?
+4. Name one failure condition that causes `booking` to return `200` on `/healthz` and `503` on `/readyz`.
+5. Why does Launchpad keep Dozzle behind an optional `tools` profile even when the Docker socket is mounted read-only?

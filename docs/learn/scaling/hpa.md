@@ -7,104 +7,354 @@ description: "The HPA feedback loop, the replica formula, why requests define ut
 
 *Stage 7 · Orbital Maneuvering*
 
-**You will be able to:** predict the replica count the HPA will choose, and explain why a missing CPU request makes it blind.
+:::info[What you will learn]
+- How the `kube-controller-manager` HPA control loop collects CPU metrics via `metrics-server` (`metrics.k8s.io/v1beta1`) and updates `Deployment.spec.replicas`.
+- How to compute `desiredReplicas` from the HPA formula, the 10% deadband tolerance, and why `actual CPU / requested CPU` makes `resources.requests.cpu` mandatory.
+- How `behavior.scaleUp` and `behavior.scaleDown.stabilizationWindowSeconds` actually work (a trailing sliding-window maximum, not a fixed sleep).
+- How to observe real scale-out and scale-in on Apollo Airlines `search` and diagnose `<unknown>` targets or `Pending` scaled Pods.
+:::
 
-When ticket sales open, search traffic can jump tenfold. A person changing `replicas` by hand reacts too slowly and forgets to scale back. We want the replica count to follow demand automatically: more Pods when busy, fewer when quiet.
+## Why manual kubectl scale fails under search traffic spikes
 
-## Scale out against a measured target
+Even with Redis caching enabled, `search` still performs TLS/HTTP parsing, JSON serialization, OpenTelemetry tracing, and Prometheus metric updates on every request. During a fare sale, traffic to `search` can surge 5×–10× in seconds and then drop back to baseline an hour later.
 
-A **supermarket opening more checkouts** when queues build and closing them when quiet, using a clear rule such as "keep the average checkout about 70% busy".
+Manually running `kubectl scale deployment/search --replicas=6` fails in both directions: humans react too slowly during spikes (causing latency breaches and dropped requests) and forget to scale back down afterward (wasting cluster CPU and memory). Kubernetes solves this with the **HorizontalPodAutoscaler (HPA)**, a closed-loop controller that continuously reconciles `Deployment.spec.replicas` against observed load.
 
-The **HorizontalPodAutoscaler (HPA)** is a controller that does this for a Deployment. It periodically measures average CPU use across the Pods, compares it with the target, and sets `spec.replicas` accordingly.
+## How kube-controller-manager, metrics-server, and requests.cpu compute desiredReplicas
+
+The HPA controller runs inside `kube-controller-manager` and executes a reconciliation loop every **15 seconds** by default (`--horizontal-pod-autoscaler-sync-period`).
 
 ```mermaid
 flowchart LR
-  K[kubelets] --> MS[metrics-server: metrics.k8s.io] --> H[HPA controller]
-  H -->|sets spec.replicas| D[Deployment] --> RS[ReplicaSet] --> N[Pods need node capacity]
+  C["kubelet / cAdvisor<br/>(per-container CPU usage)"] -->|"scrapes /metrics/resource"| MS["metrics-server<br/>(kube-system)"]
+  MS -->|"serves metrics.k8s.io/v1beta1"| API["kube-apiserver<br/>(aggregated API)"]
+  API -->|"polls every 15s"| HPA["HPA Controller<br/>(kube-controller-manager)"]
+  HPA -->|"patches spec.replicas"| D["Deployment/search<br/>(apollo-airlines-apps)"]
+  D --> RS["ReplicaSet"]
+  RS --> P["Pods scheduled onto nodes<br/>(requires allocatable CPU + spread)"]
 ```
 
-## The scaling formula
+Notice the separation between **control path** and **data path**:
+1. **Control path (metrics & replica reconciliation):**
+   - Each node's **kubelet** exposes container CPU/memory usage via cAdvisor.
+   - **`metrics-server`** (`registry.k8s.io/metrics-server/metrics-server:v0.8.1`, rendered by `templates/autoscaling/metrics-server-install.yaml` from `bundles/metrics-server-install.yaml` with `--kubelet-insecure-tls` and `--metric-resolution=15s`) scrapes kubelets and registers an **`APIService` (`v1beta1.metrics.k8s.io`)** via API aggregation—not a CRD stored in `etcd`. You can verify that registration directly with `kubectl get apiservice v1beta1.metrics.k8s.io`.
+   - The **HPA controller** inside `kube-controller-manager` polls `metrics.k8s.io/v1beta1` for all `Ready` Pods matching `Deployment/search`'s selector, computes `desiredReplicas`, applies `behavior` policies and `[minReplicas, maxReplicas]` bounds, and patches `Deployment/search` via the `/scale` subresource.
+   - The **Deployment** and **ReplicaSet** controllers create or terminate Pods, and `kube-scheduler` places new Pods onto eligible worker nodes.
+2. **Data path (client traffic):** Envoy Gateway routes requests to `Service/search` (`EndpointSlice` endpoints) only **after** a newly scheduled `search` Pod passes `/healthz/startup` and `/healthz/ready`. Scaling `Deployment.spec.replicas` does not immediately add data-plane capacity until readiness succeeds.
 
-The decision is a simple proportion:
+### The scaling formula and 10% tolerance deadband
+
+On each 15-second tick, the HPA computes:
 
 ```text
-desired = ceil( current replicas × currentMetric ÷ targetMetric )
+desiredReplicas = ceil( currentReplicas × (currentMetricValue ÷ targetMetricValue) )
 ```
 
-Then it is clamped to `[minReplicas, maxReplicas]` and shaped by `behavior` policies. Example: 2 Pods at 140% of target 70% ⇒ `ceil(2 × 140 ÷ 70) = 4`.
+Before acting, the controller checks the ratio `currentMetricValue / targetMetricValue` against a built-in **tolerance deadband** (default `0.1`, i.e., `±10%`):
+- If `0.9 ≤ ratio ≤ 1.1` (for example, `64%` to `76%` against a `70%` target), the HPA **does nothing** to avoid constant churn from minor metric noise.
+- Otherwise, it computes `desiredReplicas`, clamps it to `[minReplicas, maxReplicas]`, and filters it through `spec.behavior`.
 
-### Utilisation is relative to the request
-
-"CPU utilisation" is not a percentage of the machine. It is actual usage **divided by the Pod's CPU request**:
+**Worked example:** `search` has `2` replicas, target is `70%`, and average CPU utilization hits `140%`:
 
 ```text
-utilisation % = actual CPU ÷ requested CPU
+ratio           = 140 / 70 = 2.0  (outside [0.9, 1.1])
+desiredReplicas = ceil(2 × 2.0) = 4
 ```
 
-| Actual | Request | Utilisation (target 80%) | Reaction |
+### Why CPU utilization is relative to `resources.requests.cpu`
+
+HPA CPU utilization is **not** a percentage of node CPU or container `limits.cpu`. It is strictly:
+
+```text
+utilization % = (actual Pod CPU usage ÷ Pod requested CPU) × 100
+```
+
+In `stages/stage7/helm/apollo11/values.yaml`, `search` uses the `default` tier (`cpu: 100m`, `memory: 128Mi`). Look at how changing only the CPU request alters HPA behavior for the exact same `80m` of actual load against a `70%` target:
+
+| Actual CPU | `requests.cpu` | Computed utilization | HPA reaction (target `70%`) |
 |---|---|---|---|
-| 80m | 100m | 80% | Stable |
-| 80m | 500m | 16% | Scales **down** (the request is oversized) |
-| 80m | 50m | 160% | Scales **up** hard |
-| 80m | none | `<unknown>` | **Blind:** no division possible, no scaling |
+| `80m` | `100m` (Apollo default) | `80%` (`ratio = 1.14`) | Scales **up** (`ceil(2 × 1.14) = 3`) |
+| `80m` | `500m` (oversized) | `16%` (`ratio = 0.23`) | Scales **down** toward `minReplicas` |
+| `80m` | `50m` (undersized) | `160%` (`ratio = 2.29`) | Scales **up** aggressively (`ceil(2 × 2.29) = 5`) |
+| `80m` | *(omitted)* | `<unknown>` | **Blind:** division undefined; `ScalingActive=False`, no scaling occurs |
 
-So requests are not decoration: they feed the scheduler, the QoS class and the HPA all at once.
+If *any* container inside a multi-container Pod (including a sidecar) omits `resources.requests.cpu`, the HPA cannot compute Pod CPU utilization and stops scaling that Deployment.
 
-### Apollo's search HPA
+### Stabilization windows: sliding-window max, not a fixed sleep
 
-*Source: `templates/autoscaling/search-hpa.yaml`*
+Traffic rarely falls in a clean step function. If the HPA scaled down on the very first 15-second tick where CPU dipped below `70%`, it would terminate Pods only to recreate them 30 seconds later (**flapping**), paying cold-start latency and dropping connections on every cycle.
 
-| Setting | Value |
-|---|---|
-| Range | dev 1–3; chart default 2–10 |
-| Target | 70% CPU (prod 60%) |
-| Scale up | immediate; add up to 100% or 4 Pods per 30 s (the larger) |
-| Scale down | 300 s stabilisation; at most 50% per 60 s |
-
-### Why scale down slowly
-
-Traffic is bumpy. If the HPA removed Pods the instant load dipped, it would add them back a minute later and thrash (**flapping**). The **stabilisation window** remembers the highest recommendation over the last 5 minutes and uses that, so Pods are removed only after demand has stayed low.
+Apollo11 configures asymmetric `behavior` in `search-hpa.yaml`: **scale up fast, scale down slowly**.
 
 ```mermaid
 flowchart LR
-  R[recent recommendations 10, 7, 4] --> W{within window?}
-  W -->|yes| High[use the highest: 10]
-  W -->|expired| Low[allow lower]
+  T0["t = 0s: rec = 6"] --> W["Trailing 300s window<br/>recommendations: [6, 4, 2, 2, 2]"]
+  T1["t = 60s: rec = 4"] --> W
+  T2["t = 120s..285s: rec = 2"] --> W
+  W -->|"scaleDown picks MAX<br/>in trailing 300s"| D1["Until t = 300s:<br/>stabilized desired = 6 (no scale-in)"]
+  W -->|"at t = 315s, rec=6 expires;<br/>window is [4, 2, 2, 2]"| D2["stabilized desired = 4<br/>(rate-limited: <=50% per 60s)"]
 ```
 
-## What it cannot do
+:::warning[Stabilization is a sliding window, not a sleep timer]
+`scaleDown.stabilizationWindowSeconds: 300` does **not** mean "sleep 300 seconds and then jump straight to `minReplicas`." On every 15-second tick, the HPA records its raw recommendation and chooses the **highest** recommendation observed within the trailing 300 seconds. As older peaks expire out of the window, the stabilized target steps down smoothly—and is then further capped by the rate-limit policy (`at most 50% of current replicas per 60s`).
+:::
 
-- **Create node capacity.** If nodes are full, extra replicas stay `Pending` (`Insufficient cpu`).
-- **Fix a non-CPU bottleneck** such as database connections or a slow dependency.
+## Inside search-hpa.yaml and search's scheduling constraints
 
-## Evidence
+### Schema discovery and Author-Before-Bootstrap (`learner-work/stage7/`)
+
+Before inspecting the Helm template, discover the `autoscaling/v2` HPA schema from the API server and compare what `kubectl autoscale --dry-run=client` generates against declarative YAML:
 
 ```bash
-kubectl get hpa search-hpa -n apollo-airlines-apps
-kubectl describe hpa search-hpa -n apollo-airlines-apps | sed -n '/Conditions:/,/Events:/p'
-kubectl get pods -n apollo-airlines-apps -l app=search -w
+kubectl api-resources | grep horizontalpodautoscalers
+kubectl explain hpa.spec --api-version=autoscaling/v2
+kubectl explain hpa.spec.behavior.scaleDown --api-version=autoscaling/v2
+
+# Imperative scaffolding omits spec.behavior — which is why Apollo11 uses declarative YAML
+kubectl autoscale deployment search -n apollo-airlines-apps \
+  --cpu-percent=70 --min=2 --max=10 --dry-run=client -o yaml
 ```
 
-## Common misconceptions
+To practice authoring the full `autoscaling/v2` contract before deploying Stage 7, copy `learner-work/stage7/starter/search-hpa.yaml` to `learner-work/stage7/work/search-hpa.yaml`, fill in `spec.scaleTargetRef`, `spec.metrics`, and `spec.behavior`, and validate offline against `learner-work/stage7/solution/search-hpa.yaml` with:
 
-- **"The HPA scales on how busy the node is."** It uses usage relative to the Pod's request.
-- **"`<unknown>` means leave it alone."** It means a required input is missing.
-- **"More replicas always help."** Only if CPU on these Pods is the bottleneck and there is room to run them.
+```bash
+bash learner-work/stage7/check.sh
+```
 
-## Check yourself
+Below is the real Helm template from `stages/stage7/helm/apollo11/templates/autoscaling/search-hpa.yaml`:
+
+```yaml
+# Source: stages/stage7/helm/apollo11/templates/autoscaling/search-hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: search-hpa
+  namespace: {{ .Values.namespaces.apps }}        # apollo-airlines-apps
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: search
+  minReplicas: {{ .Values.autoscaling.search.minReplicas }} # dev: 1 | default/staging: 2 | prod: 3
+  maxReplicas: {{ .Values.autoscaling.search.maxReplicas }} # dev: 3 | default/staging: 10 | prod: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.search.targetCPU }} # dev/staging: 70 | prod: 60
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300             # Use highest recommendation in trailing 5 min
+      policies:
+        - type: Percent
+          value: 50                               # Remove at most 50% of current replicas per 60s
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 0               # React immediately to CPU spikes (no smoothing)
+      policies:
+        - type: Percent
+          value: 100                              # Double replicas every 30s...
+          periodSeconds: 30
+        - type: Pods
+          value: 4                                # ...or add up to 4 Pods every 30s
+          periodSeconds: 30
+      selectPolicy: Max                           # Pick whichever policy allows MORE Pods (fast scale-up)
+```
+
+### Environment overrides across Apollo11
+
+| Setting | `values-dev.yaml` | `values.yaml` / `values-staging.yaml` | `values-prod.yaml` |
+|---|---|---|---|
+| `minReplicas` | `1` | `2` | `3` |
+| `maxReplicas` | `3` | `10` | `20` |
+| `targetCPU` | `70%` | `70%` | `60%` (more headroom for burst absorption) |
+| `search` `requests.cpu` | `100m` | `100m` | `100m` |
+
+### What HPA does NOT do
+
+| What HPA does | What HPA does NOT do |
+|---|---|
+| Polls `metrics.k8s.io/v1beta1` every `15s` and patches `Deployment/search` `/scale` | Does **not** scrape kubelets or store metrics itself (requires `metrics-server` and `APIService v1beta1.metrics.k8s.io`) |
+| Adjusts `spec.replicas` within `[minReplicas, maxReplicas]` | Does **not** add worker node CPU/RAM or override `topologySpreadConstraints` (`DoNotSchedule`) / `ResourceQuota` (`Pending` Pods stay `Pending`) |
+| Scales Pod count horizontally | Does **not** resize Pod `resources.requests` or `limits` (that is VPA's domain) |
+| Divides actual Pod CPU by summed container `resources.requests.cpu` | Cannot compute utilization if **any** container (including a sidecar) omits `resources.requests.cpu` (`<unknown>`) |
+| Adds `search` replicas when `search` CPU rises | Does **not** fix downstream `flight` or `flight-db` saturation on uncached queries |
+| Smooths sustained surges via `behavior` policies | Does **not** react to sub-second micro-bursts faster than `15s` metrics resolution + `15s` HPA sync + Pod `startupProbe`/`readinessProbe` |
+
+## Observing live scale-out, topology spread, and metrics-server failure
+
+### 1. Inspect the active HPA and `metrics-server`
+
+```bash
+export KUBE_CONTEXT=kind-apollo11
+kube() { kubectl --context "$KUBE_CONTEXT" "$@"; }
+
+kube top pods -n apollo-airlines-apps -l app=search
+kube get hpa search-hpa -n apollo-airlines-apps
+kube describe hpa search-hpa -n apollo-airlines-apps | sed -n '/Metrics:/,/Events:/p'
+```
+
+Expected output:
+
+```text
+NAME                      CPU(cores)   MEMORY(bytes)
+search-6c8f9d7b4f-k2m9p   2m           19Mi
+
+NAME         REFERENCE           TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+search-hpa   Deployment/search   cpu: 2%/70%   1         3         1          14m
+```
+
+```text
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  2% (2m) / 70%
+Min replicas:                                          1
+Max replicas:                                          3
+Deployment pods:                                       1 current / 1 desired
+Conditions:
+  Type            Status  Reason              Message
+  ----            ------  ------              -------
+  AbleToScale     True    ReadyForNewScale    recommended size matches current size
+  ScalingActive   True    ValidMetricFound    the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  True    TooFewReplicas      the desired replica count is less than the minimum replica count
+```
+
+### 2. Trigger observable scale-out and scale-in
+
+Apollo11 provides a reversible lab script (`stages/stage7/scripts/scaling-lab.sh`) that checks for `>= 2` nodes labeled `node-role=worker`, temporarily lowers `targetCPU` to `10%`, `scaleDown.stabilizationWindowSeconds` to `30s`, and `scaleDown.policies[0].periodSeconds` from `60` to `15` (saving original values in annotations), deploys a 4-replica in-cluster `search-load` HTTP generator, observes scale-out and scale-in, and restores the chart policy automatically via `trap`:
+
+```bash
+bash stages/stage7/scripts/scaling-lab.sh --context kind-apollo11 run
+```
+
+Expected progression:
+
+```text
+==> Temporarily tuning the HPA for a short local demonstration
+Production values: CPU target=70%, scale-down window=300s
+Lab values:        CPU target=10%, scale-down window=30s
+
+==> Starting bounded in-cluster HTTP load
+deployment "search-load" successfully rolled out
+
+==> Watching for HPA scale-out
+    0s  ready replicas=1  search-hpa   Deployment/search   cpu: 2%/10%    1   3   1   15m
+   20s  ready replicas=1  search-hpa   Deployment/search   cpu: 38%/10%   1   3   3   16m
+   30s  ready replicas=3  search-hpa   Deployment/search   cpu: 18%/10%   1   3   3   16m
+
+==> Stopping load and watching scale-in to minReplicas=1
+    0s  ready replicas=3  search-hpa   Deployment/search   cpu: 14%/10%   1   3   3   16m
+   40s  ready replicas=3  search-hpa   Deployment/search   cpu: 2%/10%    1   3   2   17m
+   70s  ready replicas=1  search-hpa   Deployment/search   cpu: 2%/10%    1   3   1   17m
+
+==> Cleaning up the load generator and restoring cluster settings
+Lab state removed. The chart-defined HPA policy is restored.
+```
+
+### 3. Break: blind the HPA by stopping `metrics-server`
+
+Simulate a missing or broken `metrics-server` to observe the exact `APIService` and HPA failure signatures, registering an `EXIT` trap first so an interrupted terminal still restores `metrics-server`:
+
+```bash
+trap 'kube scale deployment/metrics-server -n kube-system --replicas=1' EXIT
+kube scale deployment/metrics-server -n kube-system --replicas=0
+sleep 20
+kube get apiservice v1beta1.metrics.k8s.io
+kube get hpa search-hpa -n apollo-airlines-apps
+kube describe hpa search-hpa -n apollo-airlines-apps | grep -A 6 'Conditions:'
+```
+
+Expected output:
+
+```text
+NAME                     SERVICE                      AVAILABLE                      AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   False (MissingEndpoints)       20m
+
+NAME         REFERENCE           TARGETS             MINPODS   MAXPODS   REPLICAS   AGE
+search-hpa   Deployment/search   cpu: <unknown>/70%  1         3         1          19m
+```
+
+```text
+Conditions:
+  Type           Status  Reason                   Message
+  ----           ------  ------                   -------
+  AbleToScale    True    SucceededGetScale        the HPA controller was able to get the target's current scale
+  ScalingActive  False   FailedGetResourceMetric  the HPA was unable to compute the replica count: failed to get cpu utilization: unable to get metrics for resource cpu: unable to fetch metrics from resource metrics API: the server is currently unable to handle the request (get pods.metrics.k8s.io)
+```
+
+Notice that `AbleToScale` is still `True` (HPA can read `Deployment/search`), while `APIService v1beta1.metrics.k8s.io` flips to `False (MissingEndpoints)` and `ScalingActive` flips to `False` with `FailedGetResourceMetric`—the exact diagnostic distinction between an RBAC/target problem and an aggregated metrics-API outage.
+
+### 4. Recover: restore `metrics-server` and prove `ScalingActive=True`
+
+```bash
+kube scale deployment/metrics-server -n kube-system --replicas=1
+kube rollout status deployment/metrics-server -n kube-system --timeout=120s
+trap - EXIT
+sleep 20
+kube get apiservice v1beta1.metrics.k8s.io
+kube get hpa search-hpa -n apollo-airlines-apps
+```
+
+Expected output:
+
+```text
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        22m
+
+NAME         REFERENCE           TARGETS       MINPODS   MAXPODS   REPLICAS   AGE
+search-hpa   Deployment/search   cpu: 2%/70%   1         3         1          21m
+```
+
+## Diagnosing `<unknown>` targets, `Pending` replicas, and thrashing
+
+| Symptom | Root cause | Diagnostic command | Fix |
+|---|---|---|---|
+| `TARGETS` shows `<unknown>/70%` and `FailedGetResourceMetric` | `metrics-server` is missing, crashing, or failing TLS verification against `kind` kubelets | `kubectl -n kube-system logs -l k8s-app=metrics-server` | Ensure `metrics-server` is running with `--kubelet-insecure-tls` on `kind` |
+| `TARGETS` shows `<unknown>/70%` and `FailedComputeMetricsReplicas` | One or more containers in `Deployment/search` omit `resources.requests.cpu` | `kubectl -n apollo-airlines-apps get deploy search -o jsonpath='{.spec.template.spec.containers[*].resources}'` | Define `resources.requests.cpu` on every container in the Pod spec |
+| HPA raises `DESIRED` replicas, but Pods stay `Pending` | Worker nodes lack allocatable CPU, or `topologySpreadConstraints` (`DoNotSchedule`) cannot be satisfied | `kubectl -n apollo-airlines-apps describe pod -l app=search \| grep -A 5 Events:` | Add worker capacity or verify `>= 2` workers exist for hostname spread |
+| Cached `search` never scales out during `k6/capacity.js` | Efficient Redis hits keep CPU below `70%` of `100m` even at 200 req/s | `kubectl -n apollo-airlines-apps top pods -l app=search` | This is a valid finding, not a broken HPA; report actual CPU vs. target |
+| Pods thrash up and down every minute | `scaleDown.stabilizationWindowSeconds` set too low (e.g., `0`) for bursty traffic | `kubectl -n apollo-airlines-apps get hpa search-hpa -o yaml` | Restore `stabilizationWindowSeconds: 300` and rate-limit `scaleDown.policies` |
+
+## HPA assumptions that break autoscaling
+
+- **"HPA CPU percentage is a percentage of the node's CPU."** False. It is `actual Pod CPU ÷ Pod resources.requests.cpu`. Oversizing requests makes the HPA think the Pod is idle and scale down prematurely.
+- **"`<unknown>` means the workload is idle and safe to ignore."** False. `<unknown>` means a required input (`metrics-server` data or `requests.cpu`) is missing, so autoscaling is completely disabled.
+- **"`stabilizationWindowSeconds: 300` sleeps for 5 minutes before scaling down."** False. It continuously evaluates the maximum recommended replica count over the trailing 300-second window.
+- **"HPA scales faster if I lower `minReplicas`."** Lowering `minReplicas` reduces baseline capacity and increases the chance of saturation during the 30–60 seconds it takes metrics to propagate and new Pods to pass readiness probes.
+
+## Check your understanding
 
 <details>
-<summary>2 replicas, 140% vs target 70%. Desired?</summary>
+<summary>1. <code>search</code> currently has 3 replicas, <code>targetCPU</code> is 70%, <code>maxReplicas</code> is 10, and average CPU utilization jumps to 150%. What is the raw desired replica count, and will <code>search-hpa.yaml</code>'s <code>scaleUp</code> policy allow jumping there in one step?</summary>
 
-`ceil(2 × 140 ÷ 70) = 4` (capped at `maxReplicas`).
+Raw formula: `ceil(3 × 150 ÷ 70) = ceil(6.43) = 7`. In `search-hpa.yaml`, `scaleUp` has `selectPolicy: Max` over `Percent: 100` (allows adding `+3` → `6`) and `Pods: 4` (allows adding `+4` → `7`). Because `selectPolicy: Max` picks the larger allowance (`+4`), the HPA scales from `3` directly to `7` in one step.
 </details>
 
 <details>
-<summary>Why a 300 s scale-down window?</summary>
+<summary>2. A developer adds an observability sidecar to <code>Deployment/search</code> without setting <code>resources.requests.cpu</code> on the sidecar. What happens to <code>search-hpa</code>?</summary>
 
-To avoid removing Pods during short dips and then re-adding them.
+`search-hpa` flips to `TARGETS: cpu: <unknown>/70%` and sets `ScalingActive=False` (`FailedComputeMetricsReplicas: missing request for cpu`). Because HPA computes Pod utilization by summing actual usage across all containers and dividing by the sum of all container requests, a single container missing a CPU request blinds the HPA for the entire Pod.
+</details>
+
+<details>
+<summary>3. Traffic drops to zero at <code>t = 0s</code> after peaking at 6 replicas. At <code>t = 180s</code>, why are there still 6 replicas of <code>search</code>?</summary>
+
+Because `scaleDown.stabilizationWindowSeconds` is `300`, the `6`-replica recommendation from `t = 0s` is still inside the trailing 300-second window. The HPA selects the highest recommendation in that window (`6`), so it will not begin scaling down until that peak expires after `t = 300s`—and then it will remove at most 50% per 60 seconds.
+</details>
+
+<details>
+<summary>4. Why does <code>stages/stage7/scripts/scaling-lab.sh</code> refuse to run on a single-worker <code>kind</code> cluster?</summary>
+
+In `stages/stage7/helm/apollo11/values.yaml`, `search` carries a `topologySpreadConstraints` rule with `maxSkew: 1`, `topologyKey: kubernetes.io/hostname`, `whenUnsatisfiable: DoNotSchedule`, and `nodeTaintsPolicy: Honor`. With `DoNotSchedule` and `maxSkew: 1`, spreading beyond 1 replica requires at least two eligible worker nodes labeled `node-role=worker`. Notice also why `nodeTaintsPolicy: Honor` matters: without `Honor` (the default `Ignore`), the tainted `control-plane` node would count as a 3rd domain with `0` `search` Pods, so placing a 3rd replica across two workers (`[1, 1, 0]` → `[2, 1, 0]`) would create `skew = 2 > maxSkew: 1` and leave the 3rd Pod `Pending`. With `Honor`, only tolerated worker nodes count (`[1, 1]` → `[2, 1]`, `skew = 1`).
 </details>
 
 ## Where this leads
 
-The HPA changes how many Pods; the VPA considers how big each Pod should be. Combining them needs care.
+The HPA scales *how many* Pods run, but every calculation depends on `resources.requests.cpu` being accurate. Next, [VPA and capacity planning](./vpa-and-capacity.md) shows how the Vertical Pod Autoscaler recommends right-sized requests in `Off` mode without fighting the HPA, and why real node capacity bounds both controllers.
+
+### Further reading
+
+- [Kubernetes Docs: Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+- [Kubernetes Docs: HPA Algorithm Details](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#algorithm-details)
+- [Stage 7 HPA Manifest (`stages/stage7/helm/apollo11/templates/autoscaling/search-hpa.yaml`)](https://github.com/darshan-raul/Apollo11)

@@ -30,11 +30,11 @@ const sidebars: SidebarsConfig = {
         'missions/ignition',
         'learn/cluster/why-orchestration',
         'learn/cluster/architecture',
+        'learn/cluster/objects-and-api',
         'learn/cluster/pods',
         'learn/cluster/controller-loop',
         'learn/cluster/replicasets',
         'learn/cluster/deployments',
-        'learn/cluster/objects-and-api',
         {type: 'doc', id: 'ignition', label: 'Ignition walkthrough'},
       ],
     },
@@ -43,7 +43,8 @@ const sidebars: SidebarsConfig = {
       items: [
         'missions/liftoff',
         'learn/workloads/services-and-readiness',
-        'learn/workloads/configuration-and-identity',
+        'learn/workloads/configmaps-and-secrets',
+        'learn/workloads/workload-identity-and-namespaces',
         'learn/workloads/jobs-and-initialization',
         'learn/workloads/rollouts-and-rollback',
         'learn/workloads/ephemeral-state',
@@ -66,8 +67,9 @@ const sidebars: SidebarsConfig = {
         'learn/networking/pod-network-and-cni',
         'learn/networking/service-control-and-data-paths',
         'learn/networking/dns-and-namespaces',
-        'learn/networking/nodeport-and-loadbalancer',
+        'learn/networking/nodeport',
         'learn/networking/ingress-and-tls',
+        'learn/networking/metallb-and-loadbalancer',
         'learn/networking/gateway-api',
         {type: 'doc', id: 'stage-2', label: 'Stage 2 walkthrough'},
       ],
@@ -136,7 +138,7 @@ const sidebars: SidebarsConfig = {
       ],
     },
     {
-      type: 'category', label: 'Command Module · Security', collapsed: true,
+      type: 'category', label: 'Command Module · Security (Planned)', collapsed: true,
       items: [
         'missions/command-module',
         'learn/security/identity-and-authorization',
@@ -147,7 +149,7 @@ const sidebars: SidebarsConfig = {
       ],
     },
     {
-      type: 'category', label: 'Lunar Orbit · Cloud & Recovery', collapsed: true,
+      type: 'category', label: 'Lunar Orbit · Cloud & Recovery (Planned)', collapsed: true,
       items: [
         'missions/lunar-orbit',
         'learn/cloud/local-to-cloud',
@@ -163,7 +165,13 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category', label: 'Beyond the Mission', collapsed: true,
-      items: ['stage-10', 'labs/cloudnativepg', 'labs/falco', 'stage-11', 'status'],
+      items: [
+        {type: 'doc', id: 'stage-10', label: 'Stage 10: Optional Missions (2 Live + Planned)'},
+        'labs/cloudnativepg',
+        'labs/falco',
+        'stage-11',
+        'status',
+      ],
     },
     {
       type: 'category', label: 'Flight Kit & Reference', collapsed: true,
