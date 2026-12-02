@@ -23,25 +23,34 @@ The engineering boundary splits inputs into two phases:
 - **Build time (`docker build`):** Assembles the application code, language dependencies, system certificates, non-root user, and entrypoint binary into one immutable digest (`sha256:...`).
 - **Run time (`docker run` / `docker compose up`):** Injects environment-specific URLs, credentials, ports, and feature flags when starting a container from that exact image.
 
-```mermaid
-flowchart LR
-  subgraph BT["Build time (once per release)"]
-    direction TB
-    code["source code + .dockerignore"] --> build["docker build"]
-    deps["locked dependencies"] --> build
-    base["pinned base image"] --> build
-  end
-  build --> img[("immutable image<br/>apollo11/booking@sha256:...")]
-  subgraph RT["Run time (per environment)"]
-    direction TB
-    dev["Launchpad Compose<br/>booking-db:5432"]
-    stg["Stage 5 Staging<br/>apollo-airlines-staging-apps"]
-    prd["Stage 5 Prod<br/>apollo-airlines-prod-apps"]
-  end
-  img --> dev
-  img --> stg
-  img --> prd
-```
+<ComparisonView
+  title="Build-Time Artifacts vs. Run-Time Environment Injection"
+  subtitle="One immutable apollo11/booking@sha256 image runs unchanged from Launchpad Compose through Stage 5 prod—only injected configuration changes."
+  left={{
+    title: "Build Time (Once per Release)",
+    badge: "docker build",
+    tone: "control",
+    summary: "Everything baked into immutable OCI layers shared identically across every cluster.",
+    points: [
+      {label: "Inputs", value: "Source code (.dockerignore filtered), locked deps, pinned base image"},
+      {label: "Output", value: "Immutable image digest (apollo11/booking@sha256:...)"},
+      {label: "React trap", value: "Vite VITE_* vars bake into JS bundles at build time—never use for runtime secrets"}
+    ],
+    verdict: "Never bake environment URLs, passwords, or JWT_SECRET into image layers"
+  }}
+  right={{
+    title: "Run Time (Per Environment)",
+    badge: "env / ConfigMap / Secret",
+    tone: "data",
+    summary: "Injected into container environ when the container starts—without rebuilding the image.",
+    points: [
+      {label: "Launchpad Compose", value: "booking-db:5432 + .env secrets"},
+      {label: "Stage 5 Staging", value: "apollo-airlines-staging-apps ConfigMap + Secret"},
+      {label: "Stage 5 Prod", value: "apollo-airlines-prod-apps ConfigMap + Secret"}
+    ],
+    verdict: "Same image digest promoted across environments; only runtime bindings change"
+  }}
+/>
 
 | Input | Phase | Reason |
 |---|---|---|

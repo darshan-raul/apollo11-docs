@@ -114,13 +114,46 @@ status:                        # observed state: written exclusively by ReplicaS
   availableReplicas: 1
 ```
 
-```mermaid
-flowchart LR
-  user["Deployment controller / User"] -->|"writes spec<br/>(increments generation)"| obj["ReplicaSet object<br/>in etcd"]
-  rc["ReplicaSet controller"] -->|"reads spec + Lists/Watches Pods"| obj
-  rc -->|"creates/deletes Pods"| api["kube-apiserver"]
-  rc -->|"writes status + observedGeneration"| obj
-```
+<FlowStepper
+  title="Reading generation vs. observedGeneration on a ReplicaSet"
+  subtitle="Separate intent changes (metadata.generation) from controller progress (status.observedGeneration)."
+  viewBox="0 0 900 280"
+  nodes={[
+    {id: "user", label: "User / Deployment", sublabel: "Writes spec (generation++)", x: 24, y: 110, width: 204, height: 58, tone: "edge"},
+    {id: "obj", label: "ReplicaSet in etcd", sublabel: "spec + status.observedGen", x: 320, y: 110, width: 224, height: 58, tone: "control"},
+    {id: "rc", label: "ReplicaSet Controller", sublabel: "Lists/Watches Pods + diffs", x: 642, y: 46, width: 234, height: 58, tone: "workload"},
+    {id: "api", label: "kube-apiserver", sublabel: "Creates/deletes Pods", x: 642, y: 176, width: 234, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "user", to: "obj", label: "Edit spec"},
+    {id: "e2", from: "obj", to: "rc", label: "Watch event"},
+    {id: "e3", from: "rc", to: "api", label: "Reconcile Pods"},
+    {id: "e4", from: "rc", to: "obj", label: "Patch status + observedGen", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Edit Intent",
+      title: "Writing spec increments metadata.generation",
+      description: "Scaling replicas or changing template increments metadata.generation on the ReplicaSet stored in etcd.",
+      activeNodes: ["user", "obj"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Observe & Diff",
+      title: "ReplicaSet controller sees generation > observedGeneration",
+      description: "If observedGeneration < generation, the controller hasn't processed the new edit yet. It lists/watches matching Pods and computes the delta.",
+      activeNodes: ["obj", "rc"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Act & Stamp",
+      title: "Controller creates/deletes Pods and updates observedGeneration",
+      description: "Once the controller reconciles against kube-apiserver, it writes status.observedGeneration = metadata.generation.",
+      activeNodes: ["rc", "api", "obj"],
+      activeEdges: ["e3", "e4"]
+    }
+  ]}
+/>
 
 - **`spec`:** Desired state authored by you or an upstream controller (`Deployment`).
 - **`status`:** Observed state reported by the owning controller.
@@ -133,22 +166,43 @@ Distributed controllers can react to changes in two ways:
 - **Edge-triggered:** React strictly to change events (*"PodDeleted event arrived → create 1 Pod"*). If the controller process crashes, restarts, or drops its network socket while the event fires, that work is permanently lost.
 - **Level-triggered:** Compute action from current state (*"Observed 1 matching Pod, desired 2 → create 1 Pod"*). Even if events were missed during downtime, the next state inspection sees the exact gap.
 
-```mermaid
-sequenceDiagram
-  participant RC as ReplicaSet controller
-  participant API as kube-apiserver (etcd)
-  Note over API: spec.replicas: 2 · matching Pods: 2
-  Note over RC: controller Pod restarts (offline 15s)
-  API->>API: Pod booking-... deleted (matching Pods: 1)
-  Note over RC: Watch event missed while offline
-  Note over RC: controller restarts
-  RC->>API: LIST Pods + ReplicaSets (captures resourceVersion=4102)
-  API-->>RC: 1 matching Pod, spec.replicas=2
-  RC->>API: WATCH starting at resourceVersion=4102
-  Note over RC: Workqueue diffs state: want 2, have 1
-  RC->>API: POST Pod (create 1 replacement)
-  Note over API: matching Pods: 2 again
-```
+<FlowStepper
+  title="Level-Triggered Safety: Recovering Missed Events After Controller Restart"
+  subtitle="Even if the ReplicaSet controller crashes for 15 seconds while a Pod is deleted, List + Watch from resourceVersion restores desired replicas."
+  viewBox="0 0 900 280"
+  nodes={[
+    {id: "api", label: "kube-apiserver (etcd)", sublabel: "booking Pod deleted (1 < 2)", x: 30, y: 110, width: 224, height: 58, tone: "danger"},
+    {id: "list", label: "Reflector: LIST + Watch", sublabel: "resourceVersion=4102", x: 332, y: 110, width: 226, height: 58, tone: "control"},
+    {id: "wq", label: "Workqueue Diff", sublabel: "Want 2, have 1 -> POST Pod", x: 636, y: 110, width: 238, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "api", to: "list", label: "Full LIST on boot"},
+    {id: "e2", from: "list", to: "wq", label: "Compare state"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Missed Event",
+      title: "Controller is offline 15s while a booking Pod is deleted",
+      description: "An edge-triggered system would lose that delete notification permanently. Matching Pods drop from 2 to 1 in etcd.",
+      activeNodes: ["api"],
+      activeEdges: []
+    },
+    {
+      badge: "Step 2 · List & Watch",
+      title: "On restart, Informer performs LIST at resourceVersion=4102",
+      description: "The Reflector fetches a consistent snapshot of all ReplicaSets and Pods, then opens an HTTPS Watch from resourceVersion=4102 forward.",
+      activeNodes: ["api", "list"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 3 · Level Diff",
+      title: "Workqueue sees 1 < 2 and creates replacement Pod",
+      description: "Because reconciliation inspects current state rather than relying on past events, it immediately creates 1 replacement Pod.",
+      activeNodes: ["list", "wq"],
+      activeEdges: ["e2"]
+    }
+  ]}
+/>
 
 Inside `kube-controller-manager`, controllers achieve both low latency and level-triggered safety using the **Informer** pattern:
 
@@ -161,17 +215,45 @@ Inside `kube-controller-manager`, controllers achieve both low latency and level
 
 Complex behavior emerges by chaining single-purpose controllers, where one controller's output object is the next controller's input:
 
-```mermaid
-flowchart TB
-  you["User applies Deployment"] --> dc["Deployment controller"]
-  dc -->|"creates/scales"| rs["ReplicaSet"]
-  rs --> rsc["ReplicaSet controller"]
-  rsc -->|"creates/deletes"| pod["Pod (spec.nodeName empty)"]
-  pod --> sch["kube-scheduler"]
-  sch -->|"writes spec.nodeName"| bpod["Pod (bound to worker)"]
-  bpod --> kub["kubelet"]
-  kub -->|"CRI / CNI"| ctr["Running containers"]
-```
+<LayerStack
+  title="Layered Control Hierarchy: Deployment → ReplicaSet → Pod → Node → Container"
+  subtitle="Each controller manages only its immediate boundary—Deployment doesn't pick nodes, and kubelet doesn't know Deployments exist."
+  direction="top-down"
+  layers={[
+    {
+      id: "dep",
+      name: "1. Deployment Controller",
+      badge: "apps/v1",
+      sublabel: "Creates, scales, and retains ReplicaSet revisions",
+      tone: "control",
+      detail: "Manages rollout templates and pod-template-hash ReplicaSets; never creates Pods or picks worker nodes."
+    },
+    {
+      id: "rs",
+      name: "2. ReplicaSet Controller",
+      badge: "apps/v1",
+      sublabel: "Maintains N Pod objects (spec.nodeName empty)",
+      tone: "workload",
+      detail: "Watches matching labels and creates/deletes Pod records in kube-apiserver; never schedules Pods onto nodes."
+    },
+    {
+      id: "sch",
+      name: "3. kube-scheduler",
+      badge: "Placement",
+      sublabel: "Writes spec.nodeName on unscheduled Pods",
+      tone: "edge",
+      detail: "Filters taints, resources, and spread constraints to bind each Pod to a healthy worker node."
+    },
+    {
+      id: "kub",
+      name: "4. kubelet + containerd (CRI/CNI)",
+      badge: "Node Runtime",
+      sublabel: "Starts Pod sandbox + containers on worker",
+      tone: "data",
+      detail: "Watches Pods bound to its node, sets up kindnet IP + volumes, starts containers, and patches Pod.status."
+    }
+  ]}
+/>
 
 Each loop is isolated: `kubelet` does not know Deployments exist, and the Deployment controller never picks worker nodes. Most built-in cluster controllers run inside a single binary, `kube-controller-manager`:
 

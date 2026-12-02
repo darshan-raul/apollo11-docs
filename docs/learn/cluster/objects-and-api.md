@@ -59,20 +59,45 @@ status:                          # Observed state written exclusively by control
   availableReplicas: 2
 ```
 
-```mermaid
-flowchart LR
-  subgraph Obj["Stored object in etcd"]
-    direction TB
-    gvk["apiVersion + kind (GVK)"]
-    meta["metadata<br/>name, namespace, uid, labels, annotations, ownerReferences"]
-    spec["spec<br/>desired state (user-authored)"]
-    stat["status<br/>observed state (controller-authored)"]
-  end
-  cli["kubectl apply / patch"] -->|"writes"| spec
-  ctrl["Controllers / kubelet"] -->|"reads"| spec
-  ctrl -->|"writes"| stat
-  cli -->|"reads"| stat
-```
+<LayerStack
+  title="Anatomy of a Kubernetes Object in etcd"
+  subtitle="Every resource pairs desired state (spec, authored by you or a parent controller) with observed state (status, written by the controller)."
+  direction="top-down"
+  layers={[
+    {
+      id: "gvk",
+      name: "apiVersion + kind (GVK)",
+      badge: "Schema Type",
+      sublabel: "e.g., apps/v1 Deployment or v1 Service",
+      tone: "edge",
+      detail: "Maps YAML resources to REST paths on kube-apiserver (/api/v1/... for core objects; /apis/apps/v1/... for grouped objects)."
+    },
+    {
+      id: "meta",
+      name: "metadata",
+      badge: "Identity & MVCC",
+      sublabel: "name · namespace · uid · resourceVersion · labels · ownerReferences",
+      tone: "control",
+      detail: "Uniquely identifies the object, tracks etcd optimistic concurrency via resourceVersion, and wires ownership/selectors."
+    },
+    {
+      id: "spec",
+      name: "spec (Desired State)",
+      badge: "User / Parent Writes",
+      sublabel: "replicas · selector · template (increments metadata.generation)",
+      tone: "workload",
+      detail: "Written by kubectl apply / patch or a parent controller (like Deployment writing ReplicaSet.spec). Controllers read this as their target."
+    },
+    {
+      id: "status",
+      name: "status (Observed State)",
+      badge: "Controller Writes",
+      sublabel: "readyReplicas · conditions · observedGeneration",
+      tone: "data",
+      detail: "Written exclusively by controllers and kubelet back to /status. kubectl apply edits to status are ignored by the API server."
+    }
+  ]}
+/>
 
 Key concepts in this structure:
 
@@ -94,20 +119,61 @@ Key concepts in this structure:
 
 Every `kubectl apply`, controller write, or `kubelet` status update enters `kube-apiserver` over HTTPS and passes six sequential gates before `etcd` commits the change:
 
-```mermaid
-flowchart TB
-  req["HTTPS Request (kubectl apply / controller)"] --> s1["1. Authentication<br/>client cert, OIDC, or SA token"]
-  s1 --> s2["2. Authorization (RBAC)<br/>verb + resource + namespace allowed?"]
-  s2 --> s3["3. Mutating Admission<br/>inject defaults & webhook patches"]
-  s3 --> s4["4. OpenAPI Schema Validation<br/>field types, required keys, selector match"]
-  s4 --> s5["5. Validating Admission<br/>PSA / policy checks (read-only)"]
-  s5 --> s6[("6. etcd MVCC Write + Watch Stream<br/>increment resourceVersion, notify watchers")]
-  s1 -.->|"HTTP 401 Unauthorized"| r1["Rejected"]:::bad
-  s2 -.->|"HTTP 403 Forbidden"| r2["Rejected"]:::bad
-  s4 -.->|"HTTP 422 Invalid"| r3["Rejected"]:::bad
-  s5 -.->|"HTTP 403 / 422 Denied"| r4["Rejected"]:::bad
-  classDef bad stroke:#c62828,stroke-width:2px;
-```
+<LayerStack
+  title="Kubernetes API Server Admission & Persistence Pipeline"
+  subtitle="Every kubectl apply or controller write traverses six ordered gates before kube-scheduler or kubelet ever sees the object."
+  direction="top-down"
+  layers={[
+    {
+      id: "authn",
+      name: "1. Authentication",
+      badge: "401 Unauthorized",
+      sublabel: "Client TLS cert · OIDC · ServiceAccount token",
+      tone: "edge",
+      detail: "Verifies caller identity. Apollo11 sets automountServiceAccountToken: false so workload Pods without API needs carry no token."
+    },
+    {
+      id: "authz",
+      name: "2. Authorization (RBAC)",
+      badge: "403 Forbidden",
+      sublabel: "Role / ClusterRole verb + GVR + namespace check",
+      tone: "control",
+      detail: "Checks whether the authenticated user or ServiceAccount may perform that verb on that resource in that namespace."
+    },
+    {
+      id: "mutate",
+      name: "3. Mutating Admission",
+      badge: "Injects defaults",
+      sublabel: "dnsPolicy · schedulerName · LimitRange · webhooks",
+      tone: "workload",
+      detail: "Modifies incoming objects before validation—explaining why a minimal Pod acquires default tolerations and serviceAccountName."
+    },
+    {
+      id: "schema",
+      name: "4. OpenAPI Schema Validation",
+      badge: "422 Invalid",
+      sublabel: "Field types · required keys · selector match",
+      tone: "warn",
+      detail: "Rejects structural errors immediately (such as replicas: 'two' or a Deployment selector mismatching template labels)."
+    },
+    {
+      id: "validate",
+      name: "5. Validating Admission",
+      badge: "403 / 422 Denied",
+      sublabel: "Pod Security Admission · Kyverno (Stage 8)",
+      tone: "danger",
+      detail: "Enforces read-only cluster policies (e.g., rejecting privileged containers or root UIDs under PSA Restricted)."
+    },
+    {
+      id: "etcd",
+      name: "6. etcd MVCC Write + Watch Stream",
+      badge: "201 / 200 OK",
+      sublabel: "Increments resourceVersion -> notifies watchers",
+      tone: "data",
+      detail: "Only after etcd persists the object do Informer Watch streams notify kube-scheduler, controllers, and kubelet."
+    }
+  ]}
+/>
 
 1. **Authentication (`401`):** Verifies caller identity via client TLS certificates (such as your `kind-apollo11` kubeconfig user) or projected ServiceAccount tokens (`automountServiceAccountToken: false` in `stages/stage1/k8s/config/serviceaccounts.yaml` deliberately removes Pod API tokens from Apollo11 workloads that do not call the API).
 2. **Authorization (`403 Forbidden`):** Evaluates whether the authenticated identity may perform the requested verb (`get`, `list`, `create`, `patch`, `delete`) on that GVR in that namespace via RBAC rules.
@@ -198,13 +264,45 @@ kubectl auth can-i get pods --as=system:serviceaccount:apollo-airlines:booking -
 
 ## What each kind of evidence proves
 
-```mermaid
-flowchart LR
-  e1["1. Manifest YAML on disk"] -->|"proves only"| p1["Declared intent"]
-  e2["2. kubectl apply exits 0"] -->|"proves only"| p2["API accepted & stored in etcd"]
-  e3["3. status / conditions / Events"] -->|"proves only"| p3["Controller or kubelet acted"]
-  e4["4. HTTP / functional check passes"] -->|"proves"| p4["Workload serves real behavior"]
-```
+<LayerStack
+  title="Four-Level Evidence Ladder: What Each Check Actually Proves"
+  subtitle="Never treat an earlier layer (like kubectl apply exit 0) as proof that containers started or passenger traffic works."
+  direction="top-down"
+  layers={[
+    {
+      id: "yaml",
+      name: "1. Manifest YAML on Disk (--dry-run=client)",
+      badge: "Intent only",
+      sublabel: "Valid YAML syntax & local schema",
+      tone: "warn",
+      detail: "Proves local syntax only—does NOT prove RBAC permission, cluster admission, or valid image tags."
+    },
+    {
+      id: "apply",
+      name: "2. kubectl apply Exits 0",
+      badge: "Stored in etcd",
+      sublabel: "API accepted, validated, and persisted",
+      tone: "control",
+      detail: "Proves kube-apiserver accepted the object—does NOT prove nodes fit, images pull, or Secrets exist."
+    },
+    {
+      id: "status",
+      name: "3. status / conditions / Events (Ready=True)",
+      badge: "Runtime acted",
+      sublabel: "Controller + kubelet probes passed",
+      tone: "workload",
+      detail: "Proves containers started and probes currently pass—does NOT prove end-to-end business requests succeed."
+    },
+    {
+      id: "http",
+      name: "4. Live HTTP / Functional Check Passes",
+      badge: "Real behavior",
+      sublabel: "curl / booking workflow verified",
+      tone: "data",
+      detail: "Proves the full data path (DNS, Service, EndpointSlice, process, and database) works end-to-end."
+    }
+  ]}
+/>
 
 | Evidence | What it proves | What it does NOT prove |
 |---|---|---|

@@ -18,35 +18,121 @@ description: "Container storage lifetimes, PostgreSQL initdb rules, bounded retr
 
 Containers are replaced routinely—on image upgrades, environment edits, or crashes. Treating every path inside a container as equally durable leads to lost database rows whenever `docker compose up -d` swaps a container.
 
-```mermaid
-flowchart TB
-  e1["Container stops and starts again<br/>loses: process RAM, tmpfs (/tmp)"]
-  e2["Container is removed and recreated<br/>also loses: OverlayFS upperdir (writable layer)"]
-  e3["Volume deleted (down -v) or disk fails<br/>also loses: Docker named volume data"]
-  e4["Entire host is lost<br/>only off-host tested backups survive"]
-  e1 -->|broader blast radius| e2 -->|broader blast radius| e3 -->|broader blast radius| e4
-```
+<LayerStack
+  title="Container Storage Persistence Hierarchy (Increasing Blast Radius)"
+  subtitle="Moving down the stack increases durability—until off-host backups are the only protection against disk or host loss."
+  direction="top-down"
+  layers={[
+    {
+      id: "ram",
+      name: "Process RAM & tmpfs (/tmp)",
+      badge: "Lost on stop",
+      sublabel: "Kernel memory pages & NGINX temp files",
+      tone: "danger",
+      detail: "Cleared immediately the moment a container stops or exits (docker stop / crash)."
+    },
+    {
+      id: "upper",
+      name: "OverlayFS upperdir (Container Writable Layer)",
+      badge: "Lost on rm / down",
+      sublabel: "/var/lib/docker/overlay2/<id>/diff",
+      tone: "warn",
+      detail: "Survives docker stop + start, but is destroyed permanently when docker rm or docker compose down removes the container."
+    },
+    {
+      id: "vol",
+      name: "Docker Named Volume",
+      badge: "Lost on down -v",
+      sublabel: "/var/lib/docker/volumes/ -> /var/lib/postgresql/data",
+      tone: "data",
+      detail: "Survives container removal and image rebuilds across docker compose down/up—deleted only by explicit docker compose down -v or disk loss."
+    },
+    {
+      id: "backup",
+      name: "Off-Host Tested Backups",
+      badge: "Survives host loss",
+      sublabel: "Logical pg_dump / snapshots stored off-host",
+      tone: "control",
+      detail: "Only off-host, restore-verified backups survive destruction of the host machine or underlying disk."
+    }
+  ]}
+/>
 
 Docker provides three mount mechanisms outside the container's OverlayFS `upperdir`, each managed differently by the host kernel and Docker daemon:
 
-```mermaid
-flowchart LR
-  subgraph Host["Host"]
-    direction TB
-    dv[("Docker-managed storage<br/>/var/lib/docker/volumes/")]
-    hd["Repo file on host<br/>./code/flight/init.sql"]
-    ram["Host kernel RAM"]
-  end
-  subgraph C["Container mount namespace"]
-    direction TB
-    m1["/var/lib/postgresql/data"]
-    m2["/docker-entrypoint-initdb.d/init.sql"]
-    m3["/tmp"]
-  end
-  dv -->|"named volume"| m1
-  hd -->|"bind mount"| m2
-  ram -->|"tmpfs"| m3
-```
+<ArchitectureCanvas
+  title="Three Host-to-Container Mount Mechanisms"
+  subtitle="Compare how Docker maps named volumes, bind mounts, and RAM-backed tmpfs into a container's mount namespace."
+  zones={[
+    {
+      id: "host",
+      title: "Host Backing Storage",
+      subtitle: "Managed outside container upperdir",
+      tone: "data",
+      items: [
+        {
+          id: "dv",
+          name: "Docker Volume Store",
+          badge: "Named Volume",
+          sublabel: "/var/lib/docker/volumes/",
+          tone: "data",
+          connectsTo: ["m1"],
+          detail: "Managed by Docker; decouples PostgreSQL data from host repo paths and survives container replacement."
+        },
+        {
+          id: "hd",
+          name: "Repo Config / SQL File",
+          badge: "Bind Mount",
+          sublabel: "./code/flight/init.sql",
+          tone: "edge",
+          connectsTo: ["m2"],
+          detail: "Maps an exact host path directly into the container—useful for config or seed files in local development."
+        },
+        {
+          id: "ram",
+          name: "Host Kernel RAM",
+          badge: "tmpfs",
+          sublabel: "No disk writes",
+          tone: "warn",
+          connectsTo: ["m3"],
+          detail: "Fast volatile RAM filesystem used for /tmp when rootfs is mounted read_only: true."
+        }
+      ]
+    },
+    {
+      id: "container",
+      title: "Container Mount Namespace",
+      subtitle: "Paths seen inside container",
+      tone: "worker",
+      items: [
+        {
+          id: "m1",
+          name: "/var/lib/postgresql/data",
+          badge: "Persist",
+          sublabel: "Database tables & WAL",
+          tone: "data",
+          detail: "Retains Apollo Airlines bookings across container recreations until docker compose down -v."
+        },
+        {
+          id: "m2",
+          name: "/docker-entrypoint-initdb.d/",
+          badge: "Init SQL",
+          sublabel: "Runs once on empty volume",
+          tone: "edge",
+          detail: "Postgres executes mounted init.sql only when PGDATA is initialized for the first time."
+        },
+        {
+          id: "m3",
+          name: "/tmp",
+          badge: "Volatile",
+          sublabel: "nginx.pid & temp buffers",
+          tone: "warn",
+          detail: "Lets hardened read-only containers write runtime PIDs/scratch files cleanly without writing to OverlayFS."
+        }
+      ]
+    }
+  ]}
+/>
 
 | Storage tier | Backing mechanism | Survives `stop` + `start`? | Survives `rm` / `docker compose down`? | Lost when |
 |---|---|---|---|---|
@@ -129,18 +215,48 @@ Compose waits until `booking-db` passes `pg_isready` and `flight`/`identity`/`no
 - **`depends_on: condition: service_healthy` is startup-only.** Once `booking` starts, Compose never re-evaluates `depends_on` if `flight-db` or `flight` stops five minutes later.
 - **Docker Compose does NOT stop routing traffic or restart `unhealthy` containers.** If `booking`'s `healthcheck` fails three times, Docker updates `State.Health.Status` to `unhealthy`, yet PID 1 keeps running and host port `8082` keeps accepting connections. Automated traffic removal (`EndpointSlice`) and automated restarts (`kubelet`) require an orchestrator such as Kubernetes (Stages 1 and 4).
 
-```mermaid
-sequenceDiagram
-  participant C as Docker Compose
-  participant DB as flight-db
-  participant F as flight
-  C->>DB: start + poll pg_isready
-  DB-->>C: healthy
-  C->>F: start (depends_on satisfied)
-  Note over DB: Later: flight-db stops
-  Note over C: depends_on is NOT checked again
-  F->>F: healthcheck /readyz fails -> status: unhealthy (still running)
-```
+<TimelineViz
+  title="Why Compose depends_on Is Startup-Only (Not Runtime Recovery)"
+  subtitle="Compose waits for flight-db healthcheck only once before starting flight—later database outages require /readyz."
+  stages={[
+    {
+      id: "t1",
+      time: "t = 0s",
+      title: "Compose starts flight-db and polls pg_isready",
+      badge: "Startup",
+      tone: "edge",
+      description: "Compose holds flight back while flight-db initializes and passes its pg_isready healthcheck.",
+      metrics: [
+        {label: "flight-db", value: "starting", percent: 50, tone: "warn"},
+        {label: "flight", value: "waiting", percent: 0, tone: "control"}
+      ]
+    },
+    {
+      id: "t2",
+      time: "t = 5s",
+      title: "flight-db healthy -> Compose starts flight once",
+      badge: "depends_on met",
+      tone: "data",
+      description: "Once condition: service_healthy succeeds, Compose starts flight. Compose will not evaluate depends_on again for running containers.",
+      metrics: [
+        {label: "flight-db", value: "healthy", percent: 100, tone: "data"},
+        {label: "flight", value: "healthy", percent: 100, tone: "data"}
+      ]
+    },
+    {
+      id: "t3",
+      time: "Later",
+      title: "flight-db stops -> flight stays Running, flips unhealthy",
+      badge: "Runtime outage",
+      tone: "danger",
+      description: "flight's PID 1 stays alive (/healthz = 200) while /readyz returns HTTP 503—signaling callers and load balancers without crash-looping.",
+      metrics: [
+        {label: "flight-db", value: "stopped", percent: 0, tone: "danger"},
+        {label: "flight /readyz", value: "503 unhealthy", percent: 25, tone: "warn"}
+      ]
+    }
+  ]}
+/>
 
 ## Liveness (`/healthz`) versus readiness (`/readyz`) in Apollo's handlers
 
@@ -188,18 +304,45 @@ Because dependencies can disappear after startup, Apollo services separate **liv
 	})
 ```
 
-```mermaid
-flowchart RL
-  fdb["flight-db (stopped)"]:::bad
-  flight["flight<br/>/healthz: 200<br/>/readyz: 503"]:::warn
-  search["search<br/>/readyz: 503"]:::warn
-  booking["booking<br/>/readyz: 503"]:::warn
-  flight -->|db.Ping| fdb
-  search -->|flight /readyz| flight
-  booking -->|flight /readyz| flight
-  classDef bad stroke:#c62828,stroke-width:2px;
-  classDef warn stroke:#ef6c00,stroke-width:2px,stroke-dasharray:4 3;
-```
+<FlowStepper
+  title="Cascading Readiness Failure vs. Process Liveness"
+  subtitle="Stopping flight-db flips flight, search, and booking /readyz to HTTP 503—while /healthz stays 200 so healthy processes don't restart-loop."
+  viewBox="0 0 900 280"
+  nodes={[
+    {id: "fdb", label: "flight-db", sublabel: "Stopped (unreachable)", x: 30, y: 112, width: 176, height: 58, tone: "danger"},
+    {id: "flight", label: "flight", sublabel: "/healthz 200 · /readyz 503", x: 280, y: 112, width: 204, height: 58, tone: "warn"},
+    {id: "search", label: "search", sublabel: "/readyz 503 (depends on flight)", x: 580, y: 54, width: 286, height: 56, tone: "warn"},
+    {id: "booking", label: "booking", sublabel: "/readyz 503 (depends on flight)", x: 580, y: 174, width: 286, height: 56, tone: "warn"}
+  ]}
+  edges={[
+    {id: "e1", from: "flight", to: "fdb", label: "db.Ping() fails"},
+    {id: "e2", from: "search", to: "flight", label: "flight /readyz"},
+    {id: "e3", from: "booking", to: "flight", label: "flight /readyz"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Root Fault",
+      title: "flight-db stops; flight's db.Ping() fails",
+      description: "flight's /healthz still returns 200 OK (the Go process is healthy), while /readyz immediately returns HTTP 503 Service Unavailable.",
+      activeNodes: ["fdb", "flight"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Upstream Propagation",
+      title: "search and booking report 503 on their /readyz checks",
+      description: "Because search and booking check flight /readyz as part of readiness, both report unready without crashing or restarting.",
+      activeNodes: ["flight", "search", "booking"],
+      activeEdges: ["e2", "e3"]
+    },
+    {
+      badge: "Step 3 · Recovery",
+      title: "Restarting flight-db heals all three services with 0 restarts",
+      description: "Never put db.Ping() in /healthz: restarting flight cannot fix a stopped database, and decoupling readiness lets everything recover automatically.",
+      activeNodes: ["fdb", "flight", "search", "booking"],
+      activeEdges: ["e1", "e2", "e3"]
+    }
+  ]}
+/>
 
 **Why never put `db.Ping()` inside `/healthz`:** Restarting `flight` or `booking` cannot repair a stopped `flight-db`. If liveness checked the database, an orchestrator would restart-loop healthy application processes during every database maintenance window.
 

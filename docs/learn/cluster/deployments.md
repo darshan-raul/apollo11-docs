@@ -75,15 +75,40 @@ kubectl explain deployment.spec.strategy
 
 When the Deployment controller creates a `ReplicaSet` from `spec.template`, it hashes the template into a **`pod-template-hash`** label and appends that hash to the ReplicaSet name (`<deployment>-<hash>`), which the ReplicaSet then prefixes onto every Pod (`<deployment>-<hash>-<random>`):
 
-```mermaid
-flowchart TB
-  D["Deployment: apollo-web<br/>replicas: 3 · current template: v2"]
-  D -->|"owns (revision 1, scaled to 0)"| RS1["ReplicaSet apollo-web-6d4f8b9c<br/>pod-template-hash=6d4f8b9c<br/>replicas: 0"]
-  D -->|"owns (revision 2, active)"| RS2["ReplicaSet apollo-web-79c5d9a1<br/>pod-template-hash=79c5d9a1<br/>replicas: 3"]
-  RS2 -->|"owns"| P1["Pod apollo-web-79c5d9a1-abcde"]
-  RS2 -->|"owns"| P2["Pod apollo-web-79c5d9a1-fghij"]
-  RS2 -->|"owns"| P3["Pod apollo-web-79c5d9a1-klmno"]
-```
+<LayerStack
+  title="Deployment Ownership Chain: Versioned ReplicaSets by Template Hash"
+  subtitle="Each spec.template change produces a distinct pod-template-hash ReplicaSet so old and new versions never overwrite each other."
+  direction="top-down"
+  layers={[
+    {
+      id: "layer-deploy",
+      name: "Deployment: apollo-web",
+      badge: "replicas: 3",
+      sublabel: "current template: v2",
+      tone: "control",
+      detail: "Owns versioned ReplicaSets and orchestrates RollingUpdate scale-up / scale-down steps.",
+      items: ["spec.replicas: 3", "strategy: RollingUpdate"],
+    },
+    {
+      id: "layer-rs",
+      name: "Owned ReplicaSets (Revision History)",
+      badge: "pod-template-hash",
+      sublabel: "v1 retained at 0 · v2 active at 3",
+      tone: "data",
+      detail: "Revision 1 (apollo-web-6d4f8b9c) stays scaled to 0 for instant rollback; Revision 2 (apollo-web-79c5d9a1) holds the active 3 replicas.",
+      items: ["rev 1: 6d4f8b9c (replicas: 0)", "rev 2: 79c5d9a1 (replicas: 3)"],
+    },
+    {
+      id: "layer-pods",
+      name: "Active v2 Pods",
+      badge: "3 Ready",
+      sublabel: "Owned by apollo-web-79c5d9a1",
+      tone: "workload",
+      detail: "Live workload Pods apollo-web-79c5d9a1-abcde, fghij, and klmno stamped from revision 2.",
+      items: ["...-79c5d9a1-abcde", "...-79c5d9a1-fghij", "...-79c5d9a1-klmno"],
+    },
+  ]}
+/>
 
 Keeping `pod-template-hash` in each ReplicaSet's selector guarantees that `v1` and `v2` ReplicaSets never count each other's Pods. Deleting the parent Deployment triggers cascading garbage collection through the ReplicaSets down to all Pods.
 
@@ -102,22 +127,60 @@ Two concrete calculations show how these defaults work in practice:
 
 - **With `replicas: 3`, `maxSurge: 1`, `maxUnavailable: 0`:** Total Pods may surge to `4`, while at least `3` must remain available throughout:
 
-```mermaid
-sequenceDiagram
-  participant D as Deployment controller
-  participant Old as Old RS (v1)
-  participant New as New RS (v2)
-  Note over Old,New: Initial state: Old=3, New=0 (3 Ready)
-  D->>New: Scale New to 1 (4 Pods total: 3 old + 1 starting)
-  Note over New: New Pod passes readinessProbe
-  D->>Old: Scale Old down to 2 (2 old Ready + 1 new Ready)
-  D->>New: Scale New to 2
-  Note over New: Second new Pod passes readinessProbe
-  D->>Old: Scale Old down to 1
-  D->>New: Scale New to 3
-  Note over New: Third new Pod passes readinessProbe
-  D->>Old: Scale Old to 0 (retained for rollback history)
-```
+<TimelineViz
+  title="RollingUpdate Choreography: Surge First, Retire Only After Readiness"
+  subtitle="With replicas=3, maxSurge=1 (cap 4), maxUnavailable=0 (floor 3 Ready), v1 never scales down until a v2 Pod passes readinessProbe."
+  stages={[
+    {
+      id: "step-0",
+      time: "Initial",
+      title: "3 Ready v1 Pods serving",
+      badge: "3/3 Available",
+      tone: "data",
+      description: "Old RS holds 3 Ready Pods; New RS (v2) does not exist yet.",
+      metrics: [
+        {label: "Old RS (v1) Ready", value: "3 / 3", percent: 100, tone: "data"},
+        {label: "New RS (v2) Ready", value: "0 / 3", percent: 0, tone: "workload"},
+      ],
+    },
+    {
+      id: "step-1",
+      time: "Wave 1",
+      title: "Surge New RS to 1 -> wait Ready -> scale Old to 2",
+      badge: "Peak 4 Pods",
+      tone: "workload",
+      description: "Deployment scales New RS to 1 (4 total Pods <= maxSurge ceiling). Only after the first v2 Pod passes readinessProbe does Old RS drop to 2.",
+      metrics: [
+        {label: "Old RS (v1) Ready", value: "2 / 3", percent: 67, tone: "data"},
+        {label: "New RS (v2) Ready", value: "1 / 3", percent: 33, tone: "workload"},
+      ],
+    },
+    {
+      id: "step-2",
+      time: "Wave 2",
+      title: "Surge New RS to 2 -> wait Ready -> scale Old to 1",
+      badge: "3 Ready kept",
+      tone: "workload",
+      description: "New RS adds a second v2 Pod; once its readinessProbe succeeds, Old RS scales down to 1.",
+      metrics: [
+        {label: "Old RS (v1) Ready", value: "1 / 3", percent: 33, tone: "data"},
+        {label: "New RS (v2) Ready", value: "2 / 3", percent: 67, tone: "workload"},
+      ],
+    },
+    {
+      id: "step-3",
+      time: "Complete",
+      title: "New RS at 3 Ready -> Old RS retained at 0",
+      badge: "Zero downtime",
+      tone: "control",
+      description: "Third v2 Pod passes readinessProbe and Old RS scales to 0, staying in etcd (revisionHistoryLimit) for fast rollback.",
+      metrics: [
+        {label: "Old RS (v1) Ready", value: "0 (retained)", percent: 0, tone: "data"},
+        {label: "New RS (v2) Ready", value: "3 / 3", percent: 100, tone: "workload"},
+      ],
+    },
+  ]}
+/>
 
 - **With Stage 1's `booking` (`replicas: 2`, default `25%` / `25%`):** `25%` of `2` is `0.5`: `maxSurge` rounds **up** to `1` (max `3` Pods total), while `maxUnavailable` rounds **down** to `0` (at least `2` Pods must stay ready). That gives zero-downtime replacement even at `replicas: 2`. *(Note: at `replicas: 1`, `maxUnavailable: 25%` rounds down to `0` and `maxSurge` rounds up to `1`, so Kubernetes creates the replacement Pod before deleting the single old Pod.)*
 
@@ -125,12 +188,34 @@ sequenceDiagram
 
 The Deployment controller never scales down the old ReplicaSet until new Pods transition to `Ready=True` (and stay ready for `minReadySeconds`). If a release ships a bad image tag, crashes on startup, or fails its `/readyz` probe, the rollout stalls automatically:
 
-```mermaid
-flowchart LR
-  new["New RS creates v2 Pod"] --> chk{"Becomes Ready<br/>for minReadySeconds?"}
-  chk -->|Yes| shift["Deployment scales Old RS down<br/>and advances rollout"]
-  chk -->|"No (ImagePullBackOff,<br/>CrashLoopBackOff, /readyz 503)"| stall["Rollout pauses at maxSurge ceiling<br/>Old RS Pods remain Ready & serving"]
-```
+<ComparisonView
+  title="Readiness Gate: Why Broken Releases Stall Before Taking Out Old Pods"
+  subtitle="Every new v2 Pod must stay Ready for minReadySeconds before the Deployment shrinks the old v1 ReplicaSet."
+  left={{
+    title: "v2 Pod Passes readinessProbe",
+    badge: "Rollout advances",
+    tone: "workload",
+    summary: "Pod stays Ready for minReadySeconds and enters Service endpoints cleanly.",
+    points: [
+      {label: "Deployment action", value: "Scales Old RS down by 1 and surges the next v2 Pod"},
+      {label: "Service traffic", value: "Smoothly shifts onto verified v2 endpoints"},
+      {label: "Condition", value: "Progressing=True (NewReplicaSetAvailable at completion)"},
+    ],
+    verdict: "Automated progressive replacement with full healthy capacity maintained throughout.",
+  }}
+  right={{
+    title: "v2 Pod Fails (/readyz 503 or ImagePullBackOff)",
+    badge: "Rollout pauses safely",
+    tone: "danger",
+    summary: "New Pod never satisfies Ready + minReadySeconds, blocking scale-down of Old RS.",
+    points: [
+      {label: "Deployment action", value: "Freezes at maxSurge ceiling — refuses to kill any healthy v1 Pod"},
+      {label: "Service traffic", value: "Continues routing 100% to healthy Old RS Pods"},
+      {label: "Condition", value: "Progressing=False (ProgressDeadlineExceeded) once deadline expires"},
+    ],
+    verdict: "A broken image stalls on the launchpad instead of crashing healthy production traffic.",
+  }}
+/>
 
 Inspecting `kubectl describe deployment <name>` exposes three standard `status.conditions`:
 - **`Available`:** `True` when at least `replicas - maxUnavailable` Pods are available.

@@ -22,28 +22,86 @@ Because these processes never call each other directly—every component reads a
 
 Apollo11's default Ignition cluster (`stages/ignition/kind-config.yaml`) provisions three Docker containers acting as Kubernetes nodes:
 
-```mermaid
-flowchart TB
-  cli["kubectl (127.0.0.1:6443)"] --> api
-  subgraph CP["apollo11-control-plane (node-role=control-plane)"]
-    direction LR
-    sched["kube-scheduler<br/>assigns spec.nodeName"] <--> api["kube-apiserver<br/>REST gateway + auth/admission"]
-    cm["kube-controller-manager<br/>reconciliation loops"] <--> api
-    api <--> etcd[("etcd<br/>MVCC key-value store")]
-  end
-  subgraph W1["apollo11-worker (node-role=worker, workload=app)"]
-    direction TB
-    k1["kubelet"] --> c1["containerd (CRI)"] --> p1["Pods (10.244.1.x)"]
-    n1["kube-proxy (iptables) + kindnet (CNI)"]
-  end
-  subgraph W2["apollo11-worker2 (node-role=worker, workload=app)"]
-    direction TB
-    k2["kubelet"] --> c2["containerd (CRI)"] --> p2["Pods (10.244.2.x)"]
-    n2["kube-proxy (iptables) + kindnet (CNI)"]
-  end
-  api <-->|"HTTPS Watch / status updates"| k1
-  api <-->|"HTTPS Watch / status updates"| k2
-```
+<ArchitectureCanvas
+  title="Apollo11 3-Node kind Cluster Topology"
+  subtitle="Control-plane coordination lives on apollo11-control-plane; application Pods run on the two labeled worker nodes."
+  flow={["kubectl (:6443)", "Control Plane (API + etcd + Scheduler + Controllers)", "HTTPS Watch Streams", "Worker Nodes (kubelet + containerd + kube-proxy + kindnet)"]}
+  zones={[
+    {
+      id: "cp",
+      title: "apollo11-control-plane",
+      subtitle: "node-role=control-plane (tainted)",
+      tone: "control",
+      items: [
+        {
+          id: "api",
+          name: "kube-apiserver",
+          badge: ":6443",
+          sublabel: "REST gateway + auth/admission",
+          tone: "control",
+          connectsTo: ["etcd", "sched", "cm", "w1", "w2"],
+          detail: "Exposes the HTTPS API, enforces RBAC/admission, and serves Watch streams to all controllers and worker kubelets."
+        },
+        {
+          id: "etcd",
+          name: "etcd",
+          badge: "Store",
+          sublabel: "MVCC key-value store",
+          tone: "data",
+          detail: "Only component connected to kube-apiserver for durable cluster object persistence and resourceVersion counters."
+        },
+        {
+          id: "sched",
+          name: "kube-scheduler",
+          badge: "Filter/Score",
+          sublabel: "Assigns spec.nodeName",
+          tone: "control",
+          detail: "Watches unscheduled Pods and binds them to eligible worker nodes."
+        },
+        {
+          id: "cm",
+          name: "kube-controller-manager",
+          badge: "Loops",
+          sublabel: "Deployment · ReplicaSet · EndpointSlice",
+          tone: "control",
+          detail: "Runs all built-in reconciliation loops continuously against kube-apiserver."
+        }
+      ]
+    },
+    {
+      id: "w1",
+      title: "apollo11-worker",
+      subtitle: "node-role=worker · workload=app",
+      tone: "worker",
+      items: [
+        {
+          id: "w1",
+          name: "kubelet + containerd + CNI",
+          badge: "10.244.1.x",
+          sublabel: "kube-proxy (iptables) + kindnet",
+          tone: "workload",
+          detail: "Runs Pods assigned to worker1, executes health probes, programs node iptables NAT rules, and reports Pod.status."
+        }
+      ]
+    },
+    {
+      id: "w2",
+      title: "apollo11-worker2",
+      subtitle: "node-role=worker · workload=app",
+      tone: "worker",
+      items: [
+        {
+          id: "w2",
+          name: "kubelet + containerd + CNI",
+          badge: "10.244.2.x",
+          sublabel: "kube-proxy (iptables) + kindnet",
+          tone: "workload",
+          detail: "Provides the second failure/spread domain required for Stage 4 topologySpreadConstraints and Stage 7 HPA scale-out."
+        }
+      ]
+    }
+  ]}
+/>
 
 - **Control-plane node (`apollo11-control-plane`):** Runs the API server, cluster store, scheduler, and controller loops. It carries a control-plane taint so ordinary application Pods are placed on workers unless they explicitly tolerate it.
 - **Worker nodes (`apollo11-worker`, `apollo11-worker2`):** Labeled `node-role: worker` and `workload: app` in `stages/ignition/kind-config.yaml`. They run the node agent, container runtime, CNI plugin, and Service proxy, and host Apollo11 workloads.
@@ -74,15 +132,85 @@ Every node in the cluster—including `apollo11-control-plane`—runs the node-l
 
 No control-plane component opens an SSH or RPC push connection to a worker node to launch a workload. Instead, `kube-apiserver` acts as the single state hub:
 
-```mermaid
-flowchart LR
-  you["kubectl"] <-->|"HTTPS REST"| api(("kube-apiserver"))
-  api <-->|"gRPC"| etcd[("etcd")]
-  sched["kube-scheduler"] <-->|"Watch unscheduled Pods<br/>Write pods/binding"| api
-  cm["kube-controller-manager"] <-->|"Watch desired/observed objects<br/>Write Pods/ReplicaSets/status"| api
-  kub["kubelet (per node)"] <-->|"Watch Pods with spec.nodeName == self<br/>Write Pod status & Events"| api
-  kp["kube-proxy (per node)"] <-->|"Watch Services & EndpointSlices"| api
-```
+<ArchitectureCanvas
+  title="Hub-and-Spoke Pull Model Around kube-apiserver"
+  subtitle="Every Kubernetes component opens Watch connections to kube-apiserver instead of calling each other directly."
+  zones={[
+    {
+      id: "hub",
+      title: "Central API Hub & Backing Store",
+      subtitle: "Single source of truth",
+      tone: "control",
+      items: [
+        {
+          id: "api",
+          name: "kube-apiserver",
+          badge: "Hub",
+          sublabel: "HTTPS REST + Watch streams",
+          tone: "control",
+          connectsTo: ["etcd", "kubectl", "sched", "cm", "kubelet", "kp"],
+          detail: "Every read, write, and Watch passes through kube-apiserver—making every transition auditable via resourceVersion and Events."
+        },
+        {
+          id: "etcd",
+          name: "etcd",
+          badge: "gRPC",
+          sublabel: "Only talks to kube-apiserver",
+          tone: "data",
+          detail: "Stores cluster state consistently; never accepts direct connections from kubectl, kubelet, or controllers."
+        }
+      ]
+    },
+    {
+      id: "clients",
+      title: "Watchers & Writers (Pull Model)",
+      subtitle: "Resilient to temporary disconnects",
+      tone: "worker",
+      items: [
+        {
+          id: "kubectl",
+          name: "kubectl",
+          badge: "REST",
+          sublabel: "Applies desired YAML",
+          tone: "edge",
+          detail: "Submits objects and reads status/events."
+        },
+        {
+          id: "sched",
+          name: "kube-scheduler",
+          badge: "Watch",
+          sublabel: "Unscheduled Pods -> pods/binding",
+          tone: "control",
+          detail: "Watches spec.nodeName == '' and writes node bindings."
+        },
+        {
+          id: "cm",
+          name: "kube-controller-manager",
+          badge: "Watch",
+          sublabel: "Desired vs. observed loops",
+          tone: "control",
+          detail: "Reconciles Deployments, ReplicaSets, Jobs, and EndpointSlices."
+        },
+        {
+          id: "kubelet",
+          name: "kubelet (per node)",
+          badge: "Watch",
+          sublabel: "Pods on self -> Pod.status",
+          tone: "workload",
+          detail: "Watches only Pods bound to its own node name and reports status/Events."
+        },
+        {
+          id: "kp",
+          name: "kube-proxy (per node)",
+          badge: "Watch",
+          sublabel: "Services & EndpointSlices",
+          tone: "warn",
+          detail: "Programs local kernel iptables NAT chains from EndpointSlice updates."
+        }
+      ]
+    }
+  ]}
+/>
 
 This pull architecture produces three operational properties:
 
@@ -196,20 +324,62 @@ Running containers are regular Linux processes supervised by `containerd` and `k
 
 Follow the component pipeline in order when a Pod fails to start:
 
-```mermaid
-flowchart TB
-  q0{"Did kubectl apply<br/>succeed?"} -->|no| a0["kube-apiserver rejected request<br/>(401/403/422 error in CLI)"]
-  q0 -->|yes| q1{"Does spec.nodeName<br/>have a node?"}
-  q1 -->|"no + FailedScheduling event"| a1["kube-scheduler: no node passed Filter<br/>(CPU/RAM, taints, nodeSelector)"]
-  q1 -->|"no + zero events"| a1b["kube-scheduler unhealthy or absent<br/>check kube-system Pods"]
-  q1 -->|yes| q2{"Container state?"}
-  q2 -->|"ImagePullBackOff"| a2["kubelet / containerd cannot pull image<br/>check kubectl describe pod"]
-  q2 -->|"ContainerCreating"| a3["kubelet waiting on CNI or volume mount<br/>check kubectl describe pod"]
-  q2 -->|"CrashLoopBackOff"| a4["App process exited after start<br/>check kubectl logs --previous"]
-  q2 -->|Running| q3{"Ready == True and<br/>endpoint responds?"}
-  q3 -->|no| a5["Probe failing or Service/port mismatch<br/>check readinessProbe & EndpointSlice"]
-  q3 -->|yes| ok["Workload serving traffic"]
-```
+<DiagnosticTree
+  title="Mapping Pod Failure Symptoms to the Responsible Kubernetes Component"
+  subtitle="Walk the evidence ladder in order—from API admission through scheduling, node runtime, and Service readiness."
+  branches={[
+    {
+      id: "apply-fail",
+      symptom: "kubectl apply Rejected Immediately",
+      badge: "401 / 403 / 422",
+      tone: "danger",
+      owner: "kube-apiserver",
+      command: "kubectl apply --dry-run=server -f stages/ignition/pod.yaml",
+      lookFor: "Authentication (401), RBAC Forbidden (403), or OpenAPI schema validation error (422).",
+      fix: "Fix the YAML field type/schema error or grant RBAC permissions before expecting any scheduling."
+    },
+    {
+      id: "pending-fail",
+      symptom: "Pod Stuck Pending (No spec.nodeName)",
+      badge: "FailedScheduling",
+      tone: "warn",
+      owner: "kube-scheduler",
+      command: "kubectl describe pod <pod> && kubectl get pods -n kube-system -l component=kube-scheduler",
+      lookFor: "FailedScheduling events (taints, insufficient CPU/RAM, nodeSelector) or missing scheduler Pod in kube-system.",
+      fix: "Fix resource requests, tolerations, or scheduler health on the control-plane node."
+    },
+    {
+      id: "pull-fail",
+      symptom: "ImagePullBackOff / ContainerCreating",
+      badge: "kubelet / CRI",
+      tone: "control",
+      owner: "kubelet + containerd / CNI",
+      command: "kubectl describe pod <pod> | grep -A 8 Events:",
+      lookFor: "Failed image pull (missing kind load or registry typo) or CNI/volume mount wait.",
+      fix: "Load local images into kind or correct image tag / pull secret / PVC."
+    },
+    {
+      id: "crash-fail",
+      symptom: "CrashLoopBackOff",
+      badge: "App PID 1",
+      tone: "danger",
+      owner: "Application container",
+      command: "kubectl logs <pod> --previous",
+      lookFor: "Application exit error, missing env var, or panics inside the crashed container instance.",
+      fix: "Fix application startup command, configuration, or container memory limit."
+    },
+    {
+      id: "ready-fail",
+      symptom: "Running (0/1 Ready) or Endpoint Unreachable",
+      badge: "Readiness / Service",
+      tone: "edge",
+      owner: "readinessProbe / Service / EndpointSlice",
+      command: "kubectl get endpointslices -l kubernetes.io/service-name=<svc> && kubectl describe pod <pod>",
+      lookFor: "Unhealthy readinessProbe events, empty EndpointSlice, or mismatched Service targetPort.",
+      fix: "Restore downstream dependencies or align Service selector and targetPort."
+    }
+  ]}
+/>
 
 ## Lab: inspect Ignition's live control plane and worker runtime
 

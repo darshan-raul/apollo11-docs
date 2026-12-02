@@ -180,11 +180,43 @@ services:
       - apollo-airlines
 ```
 
-```mermaid
-flowchart LR
-  tool["dozzle container<br/>(/var/run/docker.sock:ro)"] -->|"HTTP POST /containers/create"| dockerd["Docker daemon<br/>(root on host)"]
-  dockerd -->|"launches --privileged -v /:/host"| root["Full host filesystem access"]
-```
+<FlowStepper
+  title="Why Mounting docker.sock:ro Still Grants Root Host Access"
+  subtitle="read_only: true protects the socket file path on disk—not the privileged HTTP API commands accepted over that socket."
+  viewBox="0 0 900 260"
+  nodes={[
+    {id: "dozzle", label: "dozzle container", sublabel: "/var/run/docker.sock:ro", x: 24, y: 96, width: 220, height: 60, tone: "warn"},
+    {id: "dockerd", label: "Docker Daemon (dockerd)", sublabel: "Runs as root on host", x: 336, y: 96, width: 224, height: 60, tone: "control"},
+    {id: "host", label: "Full Host Root Access", sublabel: "--privileged -v /:/host", x: 650, y: 96, width: 226, height: 60, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "dozzle", to: "dockerd", label: "POST /containers/create"},
+    {id: "e2", from: "dockerd", to: "host", label: "Spawns root container"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Socket Mounted",
+      title: "dozzle mounts /var/run/docker.sock with :ro",
+      description: "The :ro flag stops the container from unlinking or overwriting the socket file inode, but still allows opening a UNIX socket stream to write API requests.",
+      activeNodes: ["dozzle"],
+      activeEdges: []
+    },
+    {
+      badge: "Step 2 · Daemon API",
+      title: "Any process with socket access can command dockerd",
+      description: "An attacker inside that container sends HTTP POST /containers/create over the UNIX socket to the root-owned Docker daemon.",
+      activeNodes: ["dozzle", "dockerd"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 3 · Host Compromise",
+      title: "dockerd launches a privileged container mounting /",
+      description: "Even though dozzle only reads logs by design, the socket gives equivalent root host control—which is why Launchpad isolates it behind --profile tools.",
+      activeNodes: ["dockerd", "host"],
+      activeEdges: ["e2"]
+    }
+  ]}
+/>
 
 Even with `read_only: true` on the bind mount, `read_only` restricts writing new bytes to the socket **inode path**—it does **not** restrict HTTP/API calls sent over that UNIX domain socket. Anyone who can send requests to `/var/run/docker.sock` can instruct the root-owned Docker daemon to start a privileged container mounting `/` on the host. That is why `dozzle` is excluded from Launchpad's default profile (`scripts/verify.sh` explicitly asserts `dozzle` is absent by default and present only under `--profile tools`).
 

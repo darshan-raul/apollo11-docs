@@ -24,22 +24,64 @@ Every TCP connection and HTTP call is evaluated from the **caller's network name
 - When your **browser** or host terminal dials `localhost`, the kernel routes to your **host's** loopback interface (`lo`).
 - When the **`booking` container** dials `localhost`, the kernel routes to **`booking`'s own** loopback interface—where nothing listens on port `8081`.
 
-```mermaid
-flowchart TB
-  host["Host network namespace (browser, curl)<br/>localhost = host loopback"]
-  subgraph Net["Docker bridge network: launchpad_apollo-airlines"]
-    direction LR
-    subgraph F["flight container (172.x.0.4)"]
-      fl["lo 127.0.0.1:8081<br/>eth0 172.x.0.4:8081"]
-    end
-    br["Linux bridge (br-...) + Docker DNS (127.0.0.11)"]
-    subgraph B["booking container (172.x.0.6)"]
-      bl["lo 127.0.0.1 (no port 8081)<br/>eth0 172.x.0.6:8082"]
-    end
-    bl --- br --- fl
-  end
-  host ~~~ Net
-```
+<ArchitectureCanvas
+  title="Why localhost Means Different Machines for Browser vs. Containers"
+  subtitle="Each container has its own network namespace (lo + eth0), bridged together on launchpad_apollo-airlines."
+  flow={["Host Browser (host loopback)", "Docker Port DNAT (:8082)", "Linux Bridge (br-... + 127.0.0.11 DNS)", "booking eth0 <-> flight eth0"]}
+  zones={[
+    {
+      id: "host",
+      title: "Host Network Namespace",
+      subtitle: "Browser & host curl",
+      tone: "edge",
+      items: [
+        {
+          id: "host-net",
+          name: "Host Loopback (localhost)",
+          badge: "Host NS",
+          sublabel: "localhost:3000 · 8080–8083",
+          tone: "edge",
+          connectsTo: ["booking"],
+          detail: "From the browser, localhost points to the host machine—reaching containers only through explicitly published ports: [host:container] NAT rules."
+        }
+      ]
+    },
+    {
+      id: "bridge",
+      title: "Docker Bridge Network",
+      subtitle: "launchpad_apollo-airlines",
+      tone: "worker",
+      items: [
+        {
+          id: "dns",
+          name: "Bridge + Docker DNS",
+          badge: "127.0.0.11",
+          sublabel: "br-... veth switch + DNS",
+          tone: "control",
+          connectsTo: ["booking", "flight"],
+          detail: "Connects all 10 container veth pairs and resolves service names (like flight -> 172.x.0.4) dynamically across container recreations."
+        },
+        {
+          id: "booking",
+          name: "booking net namespace",
+          badge: "172.x.0.6",
+          sublabel: "lo (no :8081) · eth0 :8082",
+          tone: "workload",
+          connectsTo: ["flight"],
+          detail: "Inside booking, localhost reaches only booking itself. Calling http://localhost:8081 fails with Connection refused; it must call http://flight:8081."
+        },
+        {
+          id: "flight",
+          name: "flight net namespace",
+          badge: "172.x.0.4",
+          sublabel: "lo :8081 · eth0 :8081",
+          tone: "data",
+          detail: "Receives frames over eth0 from the Linux bridge and responds to booking regardless of whether host ports are published."
+        }
+      ]
+    }
+  ]}
+/>
 
 ## Linux bridge, `veth` pairs, `iptables` DNAT, and Docker embedded DNS (`127.0.0.11`)
 
@@ -53,19 +95,45 @@ When Compose brings up `stages/launchpad/docker-compose.yml`, Docker creates a u
 
 Container IP addresses are ephemeral: recreating `flight` or `booking-db` can assign a new IP on the bridge subnet. On every **user-defined** bridge network (never on Docker's legacy default `bridge` network), the Docker daemon binds an internal DNS server inside each container's namespace and writes `nameserver 127.0.0.11` into `/etc/resolv.conf`.
 
-```mermaid
-sequenceDiagram
-  participant B as booking container
-  participant DNS as Docker DNS (127.0.0.11)
-  participant F as flight container
-  B->>DNS: A/AAAA lookup for "flight"
-  DNS-->>B: 172.18.0.4
-  B->>F: TCP connect 172.18.0.4:8081 (via br-...)
-  F-->>B: HTTP 200 /readyz
-  Note over F: flight recreated -> new IP 172.18.0.9
-  B->>DNS: A/AAAA lookup for "flight"
-  DNS-->>B: 172.18.0.9
-```
+<FlowStepper
+  title="Embedded Docker DNS (127.0.0.11): Surviving Container IP Changes"
+  subtitle="Follow how booking resolves flight dynamically on a user-defined bridge even after flight is recreated with a new IP."
+  viewBox="0 0 900 280"
+  nodes={[
+    {id: "booking", label: "booking container", sublabel: "/etc/resolv.conf -> 127.0.0.11", x: 24, y: 112, width: 224, height: 58, tone: "workload"},
+    {id: "dns", label: "Docker DNS (127.0.0.11)", sublabel: "User-defined bridge resolver", x: 334, y: 46, width: 232, height: 58, tone: "control"},
+    {id: "flight", label: "flight container", sublabel: "172.18.0.4 -> recreated .0.9", x: 650, y: 112, width: 226, height: 58, tone: "data"},
+    {id: "br", label: "Linux Bridge (br-...)", sublabel: "veth pair L2/IP forwarding", x: 334, y: 184, width: 232, height: 56, tone: "edge"}
+  ]}
+  edges={[
+    {id: "e1", from: "booking", to: "dns", label: "DNS A: flight"},
+    {id: "e2", from: "booking", to: "br", label: "TCP :8081"},
+    {id: "e3", from: "br", to: "flight", label: "172.18.0.4 / .0.9"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Lookup",
+      title: "booking queries Docker embedded DNS (127.0.0.11) for 'flight'",
+      description: "On user-defined Compose networks, Docker injects nameserver 127.0.0.11 inside every container and maps service names to current container IPs.",
+      activeNodes: ["booking", "dns"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Connect",
+      title: "Traffic flows over veth pairs and the Linux bridge to 172.18.0.4:8081",
+      description: "Docker DNS returns 172.18.0.4, and booking connects directly across br-... to flight's eth0 interface.",
+      activeNodes: ["booking", "br", "flight"],
+      activeEdges: ["e2", "e3"]
+    },
+    {
+      badge: "Step 3 · Recreate",
+      title: "flight is recreated with a new IP (172.18.0.9)—DNS updates automatically",
+      description: "Wait for old IP changes: Docker DNS immediately returns 172.18.0.9 on the next lookup so hardcoded IPs are never needed.",
+      activeNodes: ["booking", "dns", "flight"],
+      activeEdges: ["e1", "e2", "e3"]
+    }
+  ]}
+/>
 
 ### 3. Host port publishing (`iptables` DNAT) and the `0.0.0.0` bind rule
 
@@ -73,16 +141,34 @@ Publishing a port with `ports: ["8082:8082"]` (`<host>:<container>`) instructs D
 
 That DNAT packet arrives on the container's **`eth0` interface**, not `lo`. If a server inside a container binds to `127.0.0.1:8080` instead of `0.0.0.0:8080`, the kernel drops or refuses packets arriving on `eth0`. That is why `stages/launchpad/code/identity/Dockerfile` explicitly passes `--host 0.0.0.0 --port 8080` to `uvicorn`, and all Go services bind `:808x` (`0.0.0.0`).
 
-```mermaid
-flowchart LR
-  out["Packet from host DNAT<br/>or booking via bridge -> eth0"]
-  subgraph C["Container net namespace"]
-    l1["bound to 127.0.0.1:8080 (lo only)"]
-    l2["bound to 0.0.0.0:8080 (lo + eth0)"]
-  end
-  out -.->|"connection refused"| l1
-  out -->|"accepted on eth0"| l2
-```
+<ComparisonView
+  title="Container Bind Address Trap: 127.0.0.1 vs. 0.0.0.0"
+  subtitle="Port-mapped traffic from the host and peer traffic from the Docker bridge arrive on eth0—not on container loopback (lo)."
+  left={{
+    title: "Bound to 127.0.0.1:8080",
+    badge: "lo Only · Breaks",
+    tone: "danger",
+    summary: "Listening only on loopback rejects packets entering on eth0.",
+    points: [
+      {label: "From inside container", value: "Works (curl localhost:8080)"},
+      {label: "From host or booking", value: "Connection refused / reset on eth0"},
+      {label: "Fix", value: "Never bind container servers to 127.0.0.1"}
+    ],
+    verdict: "Unreachable from host ports and peer containers"
+  }}
+  right={{
+    title: "Bound to 0.0.0.0:8080",
+    badge: "lo + eth0 · Apollo Default",
+    tone: "data",
+    summary: "Accepts connections on both container loopback and eth0 bridge interface.",
+    points: [
+      {label: "identity (FastAPI)", value: "uvicorn --host 0.0.0.0 --port 8080"},
+      {label: "Go services", value: "Listen on :8081 / :8082 / :8083 / :8084"},
+      {label: "Health & peers", value: "Accepts localhost probes AND bridge/DNAT traffic"}
+    ],
+    verdict: "Required for Docker Compose ports and Kubernetes Services"
+  }}
+/>
 
 ## Tracing Apollo Airlines' dual-client network topology
 

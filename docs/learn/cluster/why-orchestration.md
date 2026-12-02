@@ -20,21 +20,36 @@ In Launchpad, Docker Compose ran all ten Apollo Airlines components on one machi
 
 Every guarantee in `stages/launchpad/docker-compose.yml` depends on one local Docker daemon (`dockerd`):
 
-```mermaid
-flowchart TB
-  cli["docker compose up -d"] --> daemon["One Docker daemon (localhost)"]
-  subgraph host["Single Docker host · bridge network: apollo-airlines"]
-    direction LR
-    fe["frontend :3000<br/>restart: always"]
-    bk["booking :8082<br/>restart: always"]
-    sr["search :8083<br/>restart: always"]
-    bdb["booking-db :5432<br/>no restart policy"]
-    rd["redis :6379<br/>no restart policy"]
-  end
-  daemon --> host
-  host -.->|"host crashes or kernel panics"| outage["All 10 containers stop<br/>no other host holds the spec"]:::bad
-  classDef bad stroke:#c62828,stroke-width:2px;
-```
+<ArchitectureCanvas
+  title="Single Docker Host Limits in Launchpad Compose"
+  subtitle="All 10 containers run under one dockerd on one machine—if the host crashes or a container is deleted manually, nothing schedules replacements."
+  zones={[
+    {
+      id: "daemon",
+      title: "Single Docker Daemon (localhost)",
+      subtitle: "bridge network: apollo-airlines",
+      tone: "warn",
+      items: [
+        {
+          id: "apps",
+          name: "App Containers (restart: always)",
+          badge: "Ports 3000, 8080–8084",
+          sublabel: "frontend · booking · search · flight · identity · notification",
+          tone: "workload",
+          detail: "One host kernel, one host memory pool, and one host port table. docker rm -f launchpad-booking-1 leaves 0 booking containers running."
+        },
+        {
+          id: "dbs",
+          name: "State Containers (no restart policy)",
+          badge: "Local volumes",
+          sublabel: "booking-db :5432 · redis :6379",
+          tone: "data",
+          detail: "Pinned to one machine's disk. If the host crashes or panics, all 10 containers stop because no external control plane holds the spec."
+        }
+      ]
+    }
+  ]}
+/>
 
 Inspecting `stages/launchpad/docker-compose.yml` reveals five concrete limits:
 
@@ -50,14 +65,46 @@ Inspecting `stages/launchpad/docker-compose.yml` reveals five concrete limits:
 
 An orchestrator manages a **cluster**—a group of Linux hosts (**nodes**) coordinated as a single compute pool—and continuously enforces declared state.
 
-```mermaid
-flowchart LR
-  ops["kubectl apply -f stages/stage1/k8s/"] --> cp["Control plane<br/>stores desired state & runs controllers"]
-  cp --> n1["apollo11-worker<br/>booking-7d9f... (Ready)<br/>search-5c8b... (Ready)"]
-  cp --> n2["apollo11-worker2<br/>booking-4a2c... (Ready)<br/>flight-8f1d... (Ready)"]
-  n1 -.->|"node fails or Pod deleted"| cp
-  cp -->|"schedule replacement Pod"| n2
-```
+<FlowStepper
+  title="Multi-Node Scheduling & Self-Healing in Kubernetes"
+  subtitle="Splitting the control plane from worker nodes lets Kubernetes schedule replicas across machines and replace lost Pods automatically."
+  viewBox="0 0 900 300"
+  nodes={[
+    {id: "ops", label: "kubectl apply", sublabel: "stages/stage1/k8s/", x: 20, y: 120, width: 158, height: 58, tone: "edge"},
+    {id: "cp", label: "Control Plane", sublabel: "etcd + scheduler + controllers", x: 246, y: 120, width: 224, height: 58, tone: "control"},
+    {id: "w1", label: "apollo11-worker", sublabel: "booking-7d9f · search-5c8b", x: 560, y: 54, width: 310, height: 58, tone: "danger"},
+    {id: "w2", label: "apollo11-worker2", sublabel: "booking-4a2c · flight-8f1d", x: 560, y: 186, width: 310, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "ops", to: "cp", label: "Desired spec"},
+    {id: "e2", from: "cp", to: "w1", label: "Place Pods"},
+    {id: "e3", from: "w1", to: "cp", label: "Node / Pod lost", dashed: true},
+    {id: "e4", from: "cp", to: "w2", label: "Reschedule Pod"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Declare",
+      title: "kubectl apply stores desired replicas in the Control Plane",
+      description: "Desired state lives inside etcd on the control plane—not inside a temporary laptop CLI process.",
+      activeNodes: ["ops", "cp"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Spread",
+      title: "kube-scheduler distributes Pods across healthy worker nodes",
+      description: "Replicas of booking, search, and flight run across apollo11-worker and apollo11-worker2 without host port collisions.",
+      activeNodes: ["cp", "w1", "w2"],
+      activeEdges: ["e2", "e4"]
+    },
+    {
+      badge: "Step 3 · Self-Heal",
+      title: "If worker1 fails or a Pod dies, controller schedules replacement on worker2",
+      description: "Controllers continuously reconcile observed < desired and schedule a healthy replacement Pod onto surviving capacity.",
+      activeNodes: ["w1", "cp", "w2"],
+      activeEdges: ["e3", "e4"]
+    }
+  ]}
+/>
 
 Splitting the cluster into a control plane and worker nodes adds six capabilities that a single-host runner lacks:
 
@@ -72,23 +119,34 @@ Splitting the cluster into a control plane and worker nodes adds six capabilitie
 
 The fundamental difference between `docker compose up` and `kubectl apply` is where the desired state lives after your command exits:
 
-```mermaid
-sequenceDiagram
-  participant User
-  participant Compose as Docker Compose (CLI)
-  participant K8s as Kubernetes (API + Controllers)
-  User->>Compose: docker compose up -d (booking)
-  Compose-->>User: created 1 container, CLI exits
-  Note over Compose: No process watches container count
-  User->>Compose: docker rm -f <booking-container>
-  Note over Compose: 0 booking containers running; nothing acts
-  User->>K8s: kubectl apply -f booking-dep.yaml (replicas: 2)
-  K8s-->>User: object stored in etcd, CLI exits
-  Note over K8s: ReplicaSet controller keeps watching
-  User->>K8s: kubectl delete pod booking-abcde
-  K8s->>K8s: observed 1 < desired 2 -> create replacement Pod
-  Note over K8s: 2 booking Pods running again
-```
+<ComparisonView
+  title="One-Shot CLI (Docker Compose) vs. Continuous Reconciliation (Kubernetes)"
+  subtitle="The real shift is where desired state lives after your terminal command exits 0."
+  left={{
+    title: "Docker Compose (One-Shot CLI)",
+    badge: "docker compose up -d",
+    tone: "warn",
+    summary: "Reads compose.yml once, calls dockerd imperatively, and exits—leaving no active replica reconciler.",
+    points: [
+      {label: "After CLI exits", value: "No controller watches container count"},
+      {label: "docker rm -f booking", value: "0 booking containers running; nothing replaces it"},
+      {label: "Where spec lives", value: "Only in your local YAML file"}
+    ],
+    verdict: "Great for single-host dev; no automatic cross-node or deletion recovery"
+  }}
+  right={{
+    title: "Kubernetes (API + Controllers)",
+    badge: "kubectl apply -f",
+    tone: "control",
+    summary: "Persists desired spec in etcd so controllers continuously restore observed state to match.",
+    points: [
+      {label: "After CLI exits", value: "ReplicaSet controller keeps watching etcd"},
+      {label: "kubectl delete pod", value: "Observed (1) < Desired (2) -> replacement Pod created"},
+      {label: "Where spec lives", value: "Cluster-wide inside kube-apiserver / etcd"}
+    ],
+    verdict: "Self-healing works 24/7 even when your laptop is closed"
+  }}
+/>
 
 `docker compose up` reads a YAML file once and translates it into imperative Docker API calls. Once the CLI exits, the desired count is nowhere in the runtime. `kubectl apply` writes a declarative object to `kube-apiserver`, which persists it in `etcd`. Independent controllers compare that stored specification against observed cluster state for as long as the object exists. That mechanism is covered in [The controller loop](./controller-loop).
 

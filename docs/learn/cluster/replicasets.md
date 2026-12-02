@@ -68,18 +68,80 @@ DESCRIPTION:
     replica set. It must match the pod template's labels.
 ```
 
-```mermaid
-flowchart LR
-  subgraph RS["ReplicaSet: apollo-shell-rs"]
-    direction TB
-    cnt["spec.replicas: 3"]
-    sel["spec.selector.matchLabels:<br/>app=shell, tier=practice"]
-    tpl["spec.template:<br/>busybox:1.36.1 :8080"]
-  end
-  RS -->|"creates & owns"| p1["Pod apollo-shell-rs-7xk2p<br/>app=shell, tier=practice"]
-  RS -->|"creates & owns"| p2["Pod apollo-shell-rs-9qz4m<br/>app=shell, tier=practice"]
-  RS -->|"creates & owns"| p3["Pod apollo-shell-rs-c5d8r<br/>app=shell, tier=practice"]
-```
+<ArchitectureCanvas
+  title="ReplicaSet Reconciliation Target: Template vs. Live Pods"
+  subtitle="One ReplicaSet object declares three fields in spec and continuously reconciles Pod membership to match."
+  flow={["spec.selector", "ReplicaSet controller", "spec.template", "3 owned Pods"]}
+  zones={[
+    {
+      id: "rs-spec",
+      title: "ReplicaSet: apollo-shell-rs",
+      subtitle: "Control-plane spec in etcd",
+      tone: "control",
+      items: [
+        {
+          id: "rs-replicas",
+          name: "spec.replicas: 3",
+          badge: "Target count",
+          sublabel: "Desired Pod total",
+          tone: "control",
+          detail: "The controller counts matching live Pods and adds or terminates Pods until count equals 3.",
+          connectsTo: ["pod-1", "pod-2", "pod-3"],
+        },
+        {
+          id: "rs-selector",
+          name: "spec.selector.matchLabels",
+          badge: "Ownership filter",
+          sublabel: "app=shell, tier=practice",
+          tone: "control",
+          detail: "Every Pod carrying both labels in the same namespace counts toward this ReplicaSet's quota.",
+          connectsTo: ["pod-1", "pod-2", "pod-3"],
+        },
+        {
+          id: "rs-template",
+          name: "spec.template",
+          badge: "Cookie cutter",
+          sublabel: "busybox:1.36.1 :8080",
+          tone: "workload",
+          detail: "Stamped onto newly created Pods whenever count falls below spec.replicas. Ignored for already-running Pods.",
+          connectsTo: ["pod-1", "pod-2", "pod-3"],
+        },
+      ],
+    },
+    {
+      id: "rs-pods",
+      title: "Owned Pods in Namespace",
+      subtitle: "Created & tagged with ownerReferences",
+      tone: "worker",
+      items: [
+        {
+          id: "pod-1",
+          name: "apollo-shell-rs-7xk2p",
+          badge: "Running",
+          sublabel: "app=shell, tier=practice",
+          tone: "workload",
+          detail: "Created from spec.template and linked back to apollo-shell-rs via metadata.ownerReferences.",
+        },
+        {
+          id: "pod-2",
+          name: "apollo-shell-rs-9qz4m",
+          badge: "Running",
+          sublabel: "app=shell, tier=practice",
+          tone: "workload",
+          detail: "Created from spec.template and linked back to apollo-shell-rs via metadata.ownerReferences.",
+        },
+        {
+          id: "pod-3",
+          name: "apollo-shell-rs-c5d8r",
+          badge: "Running",
+          sublabel: "app=shell, tier=practice",
+          tone: "workload",
+          detail: "Created from spec.template and linked back to apollo-shell-rs via metadata.ownerReferences.",
+        },
+      ],
+    },
+  ]}
+/>
 
 In Stage 1 (`apollo-airlines` namespace), you never author ReplicaSets directly—`Deployment/booking` (`stages/stage1/k8s/apps/booking/booking-dep.yaml`) creates and owns a ReplicaSet such as `booking-7f8d9c6b4d` (`replicas: 2`), which in turn creates the two `booking` Pods while `Service/booking` (`type: ClusterIP`) routes port `8082` traffic across their `EndpointSlice` addresses.
 
@@ -90,20 +152,34 @@ Kubernetes selectors support two complementary query forms inside `spec.selector
 - **`matchLabels`:** Exact key-value equality (`app: shell` AND `tier: practice`). Every listed pair must be present on the Pod; additional labels on the Pod (like `pod-template-hash` added by Deployments) do not break the match.
 - **`matchExpressions`:** Set-based requirements using `operator: In | NotIn | Exists | DoesNotExist`—for example, matching `stage` `In [ignition, stage1]` or requiring a key with `Exists`.
 
-```mermaid
-flowchart TB
-  sel["selector: app=shell, tier=practice"]
-  subgraph NS["Pods in namespace"]
-    direction LR
-    m1["app=shell<br/>tier=practice<br/>zone=a"]:::hit
-    m2["app=shell<br/>tier=practice"]:::hit
-    n1["app=shell<br/>(missing tier=practice)"]
-    n2["app=booking"]
-  end
-  sel -.->|"matches"| m1
-  sel -.->|"matches"| m2
-  classDef hit stroke:#2e7d32,stroke-width:2px;
-```
+<ComparisonView
+  title="How matchLabels Evaluates Pods in the Same Namespace"
+  subtitle="Selector required: app=shell AND tier=practice — extra labels still match; missing any required key does not."
+  left={{
+    title: "Matches Selector (Counted & Managed)",
+    badge: "2 Pods matched",
+    tone: "workload",
+    summary: "Contains every key-value pair listed in spec.selector.matchLabels.",
+    points: [
+      {label: "app=shell, tier=practice, zone=a", value: "HIT — extra labels (zone=a) are allowed as long as all required labels match"},
+      {label: "app=shell, tier=practice", value: "HIT — exact match on both selector keys"},
+      {label: "Controller action", value: "Adopts orphan Pod or keeps existing Pod in the replicas=3 count"},
+    ],
+    verdict: "Subset matching means extra labels never disqualify a Pod — nor protect it from scale-in.",
+  }}
+  right={{
+    title: "Does Not Match Selector (Ignored)",
+    badge: "Excluded",
+    tone: "warn",
+    summary: "Missing at least one required key-value pair from spec.selector.matchLabels.",
+    points: [
+      {label: "app=shell (no tier=practice)", value: "MISS — AND semantics reject partial matches even when app=shell is present"},
+      {label: "app=booking", value: "MISS — belongs to a different workload entirely"},
+      {label: "Controller action", value: "Untouched: ignored in replica counts and never deleted on scale-down"},
+    ],
+    verdict: "Changing or deleting one required selector label detaches a Pod without stopping its container.",
+  }}
+/>
 
 `kube-apiserver` validates at admission time that `spec.template.metadata.labels` satisfies `spec.selector`. Otherwise, every Pod the ReplicaSet created would fail its own count query, triggering an infinite creation loop.
 
@@ -111,20 +187,53 @@ flowchart TB
 
 The ReplicaSet controller implements [the controller loop](./controller-loop) by comparing matching Pods in the namespace against `spec.replicas`:
 
-```mermaid
-sequenceDiagram
-  participant User
-  participant API as kube-apiserver
-  participant RC as ReplicaSet controller
-  participant Node as kube-scheduler + kubelet
-  User->>API: kubectl delete pod apollo-shell-rs-9qz4m
-  API-->>RC: Watch notification: Pod removed
-  RC->>API: List Pods matching app=shell,tier=practice
-  API-->>RC: 2 Pods (want 3)
-  RC->>API: POST Pod apollo-shell-rs-k8v2n (from spec.template)
-  API-->>Node: Schedule & start container on worker
-  RC->>API: PATCH ReplicaSet status (replicas: 3, readyReplicas: 3)
-```
+<FlowStepper
+  title="Self-Healing Loop: Deleting One Pod Triggers Replacement"
+  subtitle="Step through how kube-apiserver, the ReplicaSet controller, and the Node bring desired count back to 3."
+  viewBox="0 0 760 220"
+  nodes={[
+    {id: "user", label: "Operator", sublabel: "kubectl delete pod", x: 100, y: 110, width: 135, height: 64, tone: "edge"},
+    {id: "api", label: "kube-apiserver", sublabel: "etcd + Watch stream", x: 300, y: 110, width: 150, height: 68, tone: "control"},
+    {id: "rc", label: "ReplicaSet controller", sublabel: "Reconciles app=shell", x: 520, y: 60, width: 170, height: 64, tone: "control"},
+    {id: "node", label: "Scheduler + kubelet", sublabel: "apollo-shell-rs-k8v2n", x: 520, y: 165, width: 170, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-del", from: "user", to: "api", label: "DELETE Pod 9qz4m", tone: "danger"},
+    {id: "e-watch", from: "api", to: "rc", label: "Watch: Pod removed", dashed: true, tone: "warn"},
+    {id: "e-post", from: "rc", to: "api", label: "POST k8v2n (2 < 3)", tone: "control"},
+    {id: "e-sched", from: "api", to: "node", label: "Schedule & start", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Operator deletes apollo-shell-rs-9qz4m",
+      badge: "Desired=3, Actual=2",
+      description: "kubectl delete pod sends DELETE to kube-apiserver. Once terminated and removed from etcd, only 2 matching Pods remain.",
+      activeNodes: ["user", "api"],
+      activeEdges: ["e-del"],
+    },
+    {
+      title: "2. Watch stream wakes the ReplicaSet controller",
+      badge: "Watch event",
+      description: "The controller's Informer receives the Pod deletion event and queues apollo-shell-rs for reconciliation — no polling delay.",
+      activeNodes: ["api", "rc"],
+      activeEdges: ["e-watch"],
+    },
+    {
+      title: "3. Controller diffs state and POSTs a replacement Pod",
+      badge: "2 < 3",
+      description: "Listing matching Pods returns 2 instead of spec.replicas=3, so the controller stamps spec.template into a new Pod apollo-shell-rs-k8v2n.",
+      activeNodes: ["rc", "api"],
+      activeEdges: ["e-post"],
+    },
+    {
+      title: "4. Scheduler & kubelet launch k8v2n; status returns to 3",
+      badge: "Ready=3",
+      description: "kube-scheduler binds apollo-shell-rs-k8v2n to a worker Node, kubelet starts the container, and ReplicaSet status updates to replicas: 3, readyReplicas: 3.",
+      activeNodes: ["api", "node", "rc"],
+      activeEdges: ["e-sched"],
+    },
+  ]}
+/>
 
 | Event in cluster | Observed vs. `spec.replicas` | ReplicaSet controller action |
 |---|---|---|
@@ -136,12 +245,36 @@ sequenceDiagram
 
 ## Container restart vs. Pod replacement
 
-```mermaid
-flowchart TB
-  fault["Process or Pod failure"] --> q{"Does the Pod object<br/>still exist in etcd?"}
-  q -->|"Yes (process exited)"| restart["kubelet restarts container<br/>same Pod name, UID, podIP<br/>restartCount increments"]
-  q -->|"No (deleted / evicted / node lost)"| replace["ReplicaSet creates new Pod<br/>new name, new UID, new podIP<br/>restartCount = 0"]
-```
+<ComparisonView
+  title="Container Restart vs. Pod Replacement"
+  subtitle="Whether a fault keeps the same Pod identity or spawns a brand-new Pod depends on one question: does the Pod object still exist in etcd?"
+  left={{
+    title: "Pod Exists in etcd (Process Crashed)",
+    badge: "kubelet heals",
+    tone: "warn",
+    summary: "App process exits non-zero or OOMs, but the Pod object remains bound to the Node.",
+    points: [
+      {label: "Controller", value: "kubelet on the Node (ReplicaSet sees count is still 3)"},
+      {label: "Pod name & UID", value: "Unchanged"},
+      {label: "Pod IP", value: "Same podIP retained on the Pod sandbox"},
+      {label: "restartCount", value: "Increments (1, 2, ...; CrashLoopBackOff if repeated)"},
+    ],
+    verdict: "In-place container restart — identity and IP stay intact.",
+  }}
+  right={{
+    title: "Pod Removed (Deleted, Evicted, or Node Lost)",
+    badge: "ReplicaSet heals",
+    tone: "workload",
+    summary: "Pod object is gone from etcd or terminated, dropping the selector match count below spec.replicas.",
+    points: [
+      {label: "Controller", value: "ReplicaSet controller creates a brand-new Pod from spec.template"},
+      {label: "Pod name & UID", value: "New generated suffix and new Kubernetes UID"},
+      {label: "Pod IP", value: "Fresh podIP allocated on whichever Node schedules it"},
+      {label: "restartCount", value: "Starts cleanly at 0"},
+    ],
+    verdict: "Full Pod replacement — ephemeral state and old Pod IP are gone.",
+  }}
+/>
 
 | Attribute | Container restart (`kubelet`) | Pod replacement (`ReplicaSet`) |
 |---|---|---|
@@ -166,18 +299,45 @@ A ReplicaSet tracks two distinct relationships with its Pods:
 
 Normally both point to the same Pods, but separating them enables a classic live-debugging workflow: **relabel a misbehaving Pod** so it stops matching the ReplicaSet selector.
 
-```mermaid
-sequenceDiagram
-  participant Ops as Operator
-  participant Pod as Pod apollo-shell-rs-7xk2p
-  participant RC as ReplicaSet (replicas: 3)
-  Ops->>Pod: kubectl label pod ... app=debug --overwrite
-  RC->>RC: Observed matching count drops to 2 (want 3)
-  RC->>Pod: Removes ownerReference (releases Pod as orphan)
-  RC->>RC: Creates replacement Pod apollo-shell-rs-m2p9x
-  Note over Pod: Stays running untouched for exec/logs inspection
-  Note over RC: 3 healthy Pods matching app=shell again
-```
+<FlowStepper
+  title="Relabeling a Pod to Quarantine It Without Losing Capacity"
+  subtitle="Changing a selector label detaches the suspect Pod for live inspection while the ReplicaSet immediately replaces it."
+  viewBox="0 0 760 220"
+  nodes={[
+    {id: "ops", label: "Operator", sublabel: "kubectl label ... app=debug", x: 95, y: 110, width: 145, height: 64, tone: "edge"},
+    {id: "suspect", label: "Pod 7xk2p", sublabel: "Now app=debug (orphaned)", x: 315, y: 55, width: 165, height: 64, tone: "warn"},
+    {id: "rc", label: "ReplicaSet", sublabel: "replicas: 3, app=shell", x: 315, y: 165, width: 165, height: 64, tone: "control"},
+    {id: "fresh", label: "Pod m2p9x", sublabel: "Replacement (app=shell)", x: 585, y: 165, width: 165, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-relabel", from: "ops", to: "suspect", label: "--overwrite", tone: "warn"},
+    {id: "e-orphan", from: "rc", to: "suspect", label: "Drops ownerRef (2/3)", dashed: true, tone: "danger"},
+    {id: "e-spawn", from: "rc", to: "fresh", label: "Creates replacement", tone: "workload"},
+  ]}
+  steps={[
+    {
+      title: "1. Overwrite selector label to app=debug",
+      badge: "Isolate",
+      description: "kubectl label pod apollo-shell-rs-7xk2p app=debug --overwrite removes it from both the ReplicaSet selector and Service Endpoints.",
+      activeNodes: ["ops", "suspect"],
+      activeEdges: ["e-relabel"],
+    },
+    {
+      title: "2. ReplicaSet releases ownership and sees count = 2",
+      badge: "2 < 3",
+      description: "Because 7xk2p no longer matches app=shell, the controller clears its ownerReference instead of deleting it, and observes only 2 matching Pods.",
+      activeNodes: ["rc", "suspect"],
+      activeEdges: ["e-orphan"],
+    },
+    {
+      title: "3. Replacement Pod m2p9x launches while 7xk2p stays alive",
+      badge: "Debuggable + Healthy",
+      description: "The ReplicaSet creates apollo-shell-rs-m2p9x to restore 3 healthy Pods. Meanwhile 7xk2p keeps running undisturbed for kubectl exec, logs, or core dumps.",
+      activeNodes: ["rc", "fresh", "suspect"],
+      activeEdges: ["e-spawn"],
+    },
+  ]}
+/>
 
 Similarly, deleting a ReplicaSet with `kubectl delete rs apollo-shell-rs --cascade=orphan` deletes the controller object without deleting its Pods (`--cascade=background` is the default, where the Garbage Collector deletes owned Pods asynchronously).
 
@@ -190,12 +350,34 @@ Similarly, deleting a ReplicaSet with `kubectl delete rs apollo-shell-rs --casca
 | Triggers garbage collection when deleted | Does **not** keep revision history or support `kubectl rollout undo` |
 | — | Does **not** gate traffic on `readinessProbe` (that belongs to `Service` / `EndpointSlice` and `Deployment`) |
 
-```mermaid
-flowchart TB
-  patch["Edit ReplicaSet spec.template<br/>(e.g., change command or image)"] --> eval["ReplicaSet compares:<br/>want 3, have 3 matching app=shell"]
-  eval -->|"count matches -> no action"| old["All 3 running Pods keep old spec"]
-  eval -.->|"only applied if a Pod is deleted later"| new["Future replacement Pod uses new template"]
-```
+<ComparisonView
+  title="Why Patching a ReplicaSet's spec.template Does Not Roll Running Pods"
+  subtitle="ReplicaSets only reconcile headcount — changing image or command inside spec.template leaves running Pods untouched."
+  left={{
+    title: "Right After Patching spec.template",
+    badge: "0 Pods restarted",
+    tone: "warn",
+    summary: "ReplicaSet checks matching count: want 3, have 3 with app=shell.",
+    points: [
+      {label: "Reconcile result", value: "Count already equals spec.replicas (3 == 3) -> no action"},
+      {label: "Existing 3 Pods", value: "All 3 keep running the OLD image/command indefinitely"},
+      {label: "Risk", value: "Cluster now hides mixed state until something kills a Pod"},
+    ],
+    verdict: "ReplicaSet does not compare Pod template hashes across live Pods.",
+  }}
+  right={{
+    title: "Later, When a Pod Is Deleted or Evicted",
+    badge: "Template drift",
+    tone: "control",
+    summary: "Matching count drops to 2, triggering creation from the updated spec.template.",
+    points: [
+      {label: "New replacement Pod", value: "Starts with the NEW patched image/command"},
+      {label: "Surviving 2 Pods", value: "Still running the OLD spec in the same Service pool"},
+      {label: "Proper fix", value: "Use a Deployment so a new template creates a new ReplicaSet cleanly"},
+    ],
+    verdict: "Never rely on manual ReplicaSets for upgrades — Deployments exist to orchestrate rollouts.",
+  }}
+/>
 
 Because existing Pods still satisfy the label selector, a ReplicaSet treats its goal as satisfied. Performing a controlled rollout—spinning up `v2` alongside `v1`, waiting for `Ready`, retiring `v1`, and keeping revision history—is the job of a [Deployment](./deployments).
 

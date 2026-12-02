@@ -22,23 +22,46 @@ On a single Docker host in Launchpad, each container received its own isolated n
 
 A **Pod** solves that by creating a shared kernel sandbox before any application container starts:
 
-```mermaid
-flowchart TB
-  subgraph Node["Worker node (apollo11-worker)"]
-    subgraph Pod["Pod: apollo-shell · IP 10.244.1.x"]
-      direction LR
-      pause["pause sandbox container<br/>owns netns (IP/ports/localhost), IPC, UTS"]
-      app["app container (shell)<br/>own rootfs/mounts, own PID ns, own cgroup"]
-      side["optional sidecar container<br/>own rootfs/mounts, own PID ns, own cgroup"]
-      vol[("shared volume (e.g., emptyDir)")]
-      app --- vol
-      side --- vol
-      side -->|"127.0.0.1:<port>"| app
-      app -.->|"joins net/IPC/UTS"| pause
-      side -.->|"joins net/IPC/UTS"| pause
-    end
-  end
-```
+<LayerStack
+  title="Inside a Kubernetes Pod: Sandbox Isolation & Shared Namespaces"
+  subtitle="containerd starts the tiny pause container first to hold the Pod's IP and network namespace open across container restarts."
+  direction="top-down"
+  layers={[
+    {
+      id: "node",
+      name: "Worker Node (apollo11-worker)",
+      badge: "Host",
+      sublabel: "Scheduled atomically by kube-scheduler",
+      tone: "control",
+      detail: "All containers inside the same Pod always co-locate on the exact same worker node."
+    },
+    {
+      id: "pause",
+      name: "pause Sandbox Container",
+      badge: "10.244.1.x",
+      sublabel: "Owns shared netns (IP/ports/localhost), IPC, and UTS",
+      tone: "edge",
+      detail: "Holds the Pod's IP address and loopback interface open—so crashing app containers keep the same IP when kubelet restarts them."
+    },
+    {
+      id: "ctrs",
+      name: "App & Optional Sidecar Containers",
+      badge: "Isolated rootfs",
+      sublabel: "Own mount ns · own PID ns · own cgroup limits",
+      tone: "workload",
+      items: ["app container (shell)", "optional sidecar (127.0.0.1:<port>)"],
+      detail: "Join pause's network/IPC/UTS namespaces (talking over localhost and forbidden from binding the same port) while keeping isolated filesystems and cgroups."
+    },
+    {
+      id: "vol",
+      name: "Shared Pod Volumes (e.g. emptyDir)",
+      badge: "Pod-scoped",
+      sublabel: "Mounted into app + sidecar",
+      tone: "data",
+      detail: "Survives in-place container restarts inside the same Pod UID, and vanishes when the Pod object is deleted."
+    }
+  ]}
+/>
 
 When `kubelet` asks `containerd` to start a Pod:
 
@@ -58,18 +81,34 @@ When `kubelet` asks `containerd` to start a Pod:
 
 Only place two containers in the same Pod when they are tightly coupled and must scale 1-to-1 on the same machine:
 
-```mermaid
-flowchart LR
-  subgraph Valid["Same Pod (1:1 coupling)"]
-    direction TB
-    a1["app container"] --- s1["log shipper / local TLS proxy sidecar"]
-    i1["init container (runs first, exits 0)"] -.-> a1
-  end
-  subgraph Invalid["Separate Pods (independent lifecycle)"]
-    direction TB
-    b1["Deployment: booking (replicas: 2)"] -->|TCP :5432 via Service| db1["booking-db (replicas: 1)"]
-  end
-```
+<ComparisonView
+  title="When to Share One Pod vs. Separate Pods"
+  subtitle="Only bundle containers into the same Pod when they have strict 1:1 coupling on the same node."
+  left={{
+    title: "Same Pod (1:1 Coupling)",
+    badge: "Valid Multi-Container",
+    tone: "data",
+    summary: "App container paired with tight lifecycle helpers that must scale and share localhost/volumes 1:1.",
+    points: [
+      {label: "Init containers", value: "Run sequentially to exit 0 before app containers start"},
+      {label: "Sidecars", value: "Log shipper or local TLS proxy sharing localhost / emptyDir"},
+      {label: "Scaling unit", value: "Always scales and schedules together atomically"}
+    ],
+    verdict: "Use for init helpers and 1:1 sidecars only"
+  }}
+  right={{
+    title: "Separate Pods (Independent Lifecycle)",
+    badge: "Apollo Service Model",
+    tone: "control",
+    summary: "booking (replicas: 2) and booking-db (replicas: 1) run in distinct Pods connected via booking-db:5432.",
+    points: [
+      {label: "Independent scale", value: "Scale booking horizontally without duplicating Postgres"},
+      {label: "Independent upgrades", value: "Roll booking images without restarting booking-db"},
+      {label: "Placement", value: "Scheduler can place app Pods on separate workers"}
+    ],
+    verdict: "Always keep apps and databases in separate Pods"
+  }}
+/>
 
 In Apollo11 Stage 1, `booking` (`replicas: 2`) and `booking-db` (`replicas: 1`) run as **separate Pods** connected via `booking-db:5432`. Bundling them in one Pod would prevent independent scaling, upgrades, and restarts. Multi-container Pods are reserved for **init containers** (run sequentially to completion before app containers start) and **sidecars** (helpers extending a single Pod instance).
 
@@ -228,10 +267,48 @@ A Pod's `status` reports three layers of detail:
 
 Because `phase: Running` can still mean a container is crashing every 20 seconds, always inspect **conditions** and **containerStatuses**:
 
-```mermaid
-flowchart LR
-  c1["PodScheduled<br/>(kube-scheduler bound spec.nodeName)"] --> c2["Initialized<br/>(initContainers exited 0)"] --> c3["ContainersReady<br/>(all containers pass readinessProbe)"] --> c4["Ready<br/>(Pod IP eligible for Service EndpointSlice)"]
-```
+<TimelineViz
+  title="Pod Condition Progression (From Scheduling to Endpoint Eligibility)"
+  subtitle="A Pod in phase Running is not routable until all four status conditions become True."
+  stages={[
+    {
+      id: "c1",
+      time: "1. PodScheduled",
+      title: "kube-scheduler binds spec.nodeName",
+      badge: "Scheduler",
+      tone: "control",
+      description: "Pod transitions from unscheduled Pending to assigned to a worker node.",
+      metrics: [{label: "Readiness", value: "25%", percent: 25, tone: "control"}]
+    },
+    {
+      id: "c2",
+      time: "2. Initialized",
+      title: "All initContainers exited 0",
+      badge: "Init",
+      tone: "edge",
+      description: "Wait/init checks (e.g., Stage 3 wait-for-booking-db) finished before main containers start.",
+      metrics: [{label: "Readiness", value: "50%", percent: 50, tone: "edge"}]
+    },
+    {
+      id: "c3",
+      time: "3. ContainersReady",
+      title: "Every container passes its readinessProbe",
+      badge: "Probes",
+      tone: "workload",
+      description: "kubelet verifies every container inside the Pod is healthy and ready to handle work.",
+      metrics: [{label: "Readiness", value: "75%", percent: 75, tone: "workload"}]
+    },
+    {
+      id: "c4",
+      time: "4. Ready",
+      title: "Pod IP is eligible for Service EndpointSlice",
+      badge: "Traffic Live",
+      tone: "data",
+      description: "EndpointSlice controller marks conditions.ready=true so kube-proxy and Envoy Gateway route traffic here.",
+      metrics: [{label: "Readiness", value: "100% Ready", percent: 100, tone: "data"}]
+    }
+  ]}
+/>
 
 Each container in `status.containerStatuses` is in one of three states:
 - **`Waiting`:** Not yet executing; `reason` identifies the blocker (`ContainerCreating`, `ImagePullBackOff`, `CreateContainerConfigError`, `CrashLoopBackOff`).
@@ -252,16 +329,48 @@ Repeated crashes trigger **exponential backoff** (`10s` → `20s` → `40s` → 
 
 When a container stops gracefully (for example, during Pod deletion), `kubelet` sends `SIGTERM` to PID 1 inside the container, waits up to `spec.terminationGracePeriodSeconds` (default `30s`), and sends `SIGKILL` if the process has not exited.
 
-```mermaid
-sequenceDiagram
-  participant Pod as Pod apollo-shell (same UID, same IP)
-  participant Kub as kubelet
-  participant Ctr as container shell
-  Ctr->>Kub: process exits (code 137 / killed)
-  Kub->>Ctr: start fresh container (restartCount: 1)
-  Ctr->>Kub: exits again immediately
-  Note over Kub: CrashLoopBackOff: wait 10s, then 20s, 40s ... 5m max
-```
+<TimelineViz
+  title="CrashLoopBackOff: Exponential Restart Backoff Inside the Same Pod"
+  subtitle="When a container keeps exiting non-zero, kubelet restarts it in place (same UID & IP) with an exponential delay capped at 5 minutes."
+  stages={[
+    {
+      id: "r0",
+      time: "Exit #1",
+      title: "Container exits (e.g. code 137 / error) -> immediate restart",
+      badge: "restartCount: 1",
+      tone: "warn",
+      description: "kubelet detects the exit and immediately starts a fresh container inside the exact same Pod UID and network sandbox.",
+      metrics: [{label: "Wait delay", value: "0s", percent: 5, tone: "warn"}]
+    },
+    {
+      id: "r1",
+      time: "Exit #2",
+      title: "Immediate crash again -> CrashLoopBackOff (10s wait)",
+      badge: "restartCount: 2",
+      tone: "danger",
+      description: "STATUS changes to CrashLoopBackOff while kubelet waits 10s before attempting the next restart.",
+      metrics: [{label: "Wait delay", value: "10s", percent: 15, tone: "danger"}]
+    },
+    {
+      id: "r2",
+      time: "Exit #3–#5",
+      title: "Repeated failures double backoff: 20s -> 40s -> 80s -> 160s",
+      badge: "Backing off",
+      tone: "danger",
+      description: "Prevents crashing containers from burning 100% node CPU in tight restart loops; read logs with kubectl logs --previous.",
+      metrics: [{label: "Wait delay", value: "20s–160s", percent: 55, tone: "danger"}]
+    },
+    {
+      id: "r3",
+      time: "Cap (5m)",
+      title: "Backoff caps at 300s (5 minutes) until fixed or deleted",
+      badge: "Max 300s",
+      tone: "control",
+      description: "Once a container stays Running past the stability window, the backoff timer resets.",
+      metrics: [{label: "Wait delay", value: "300s cap", percent: 100, tone: "control"}]
+    }
+  ]}
+/>
 
 A restart replaces **only the container process**, not the Pod object:
 
@@ -275,14 +384,34 @@ A restart replaces **only the container process**, not the Pod object:
 
 ## Why a deleted bare Pod never returns
 
-```mermaid
-flowchart LR
-  del["Pod deleted, evicted,<br/>or node lost"] --> gone["Pod object removed from etcd"]
-  gone --> chk{"Does metadata.ownerReferences<br/>point to a controller?"}
-  chk -->|"No (bare Pod: apollo-shell)"| dead["Stays NotFound permanently"]:::bad
-  chk -->|"Yes (ReplicaSet / Deployment)"| rep["Controller creates new Pod:<br/>new name, new UID, new IP"]
-  classDef bad stroke:#c62828,stroke-width:2px;
-```
+<ComparisonView
+  title="What Happens When a Bare Pod vs. Controller-Owned Pod Is Deleted"
+  subtitle="kubelet only restarts containers inside existing Pods—recreating a deleted Pod requires metadata.ownerReferences."
+  left={{
+    title: "Bare Pod (apollo-shell)",
+    badge: "ownerReferences: none",
+    tone: "danger",
+    summary: "Deleted from etcd permanently—stays NotFound until you manually reapply.",
+    points: [
+      {label: "Who watches it?", value: "No controller watches bare Pods"},
+      {label: "After kubectl delete pod", value: "Removed from etcd; stays NotFound forever"},
+      {label: "Recovery", value: "Manual kubectl apply (new Pod UID)"}
+    ],
+    verdict: "Never use bare Pods for services that must survive eviction or deletion"
+  }}
+  right={{
+    title: "Controller-Owned Pod (ReplicaSet / Deployment)",
+    badge: "ownerReferences: ReplicaSet",
+    tone: "data",
+    summary: "ReplicaSet controller detects observed < desired and immediately creates a replacement Pod.",
+    points: [
+      {label: "Who watches it?", value: "ReplicaSet controller in kube-controller-manager"},
+      {label: "After kubectl delete pod", value: "New Pod created automatically (new name, UID, IP)"},
+      {label: "Traffic continuity", value: "Service EndpointSlice routes to the new Ready IP"}
+    ],
+    verdict: "Standard pattern for all Apollo11 Stage 1+ workloads"
+  }}
+/>
 
 `kubelet` only reconciles containers inside Pods that currently exist in `kube-apiserver` and have `spec.nodeName` equal to that node.
 

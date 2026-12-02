@@ -18,22 +18,60 @@ description: "How OCI images, OverlayFS layers, Linux namespaces, cgroups v2, an
 
 A compiled or interpreted program never runs in a vacuum. Apollo's `identity` service needs Python 3.12, `fastapi`, `uvicorn`, `psycopg2`, and system CA certificates; `booking` needs `ca-certificates` and a Linux `amd64`/`arm64` runtime environment; `frontend` needs NGINX with matching configuration paths. When one laptop has Python 3.11, another has macOS system libraries, and a server lacks `ca-certificates`, the same source tree produces three different behaviors.
 
-```mermaid
-flowchart TB
-  subgraph S["Server"]
-    direction TB
-    A3["app code"] --> R3["runtime missing"]:::bad --> B3["libssl 3.0"] --> O3["Debian 12"]
-  end
-  subgraph T["Teammate laptop"]
-    direction TB
-    A2["app code"] --> R2["runtime 3.11"] --> B2["libssl 1.1"] --> O2["Ubuntu 22.04"]
-  end
-  subgraph L["Your laptop"]
-    direction TB
-    A1["app code"] --> R1["runtime 3.12"] --> B1["libssl 3.0"] --> O1["Linux / Docker VM"]
-  end
-  classDef bad stroke:#d33,stroke-width:2px;
-```
+<ArchitectureCanvas
+  title="Why 'Works on My Machine' Happens Without Container Images"
+  subtitle="Identical application source runs differently when each host provides its own language runtime, shared libraries, and OS rootfs."
+  zones={[
+    {
+      id: "laptop-you",
+      title: "Your laptop",
+      subtitle: "Linux / Docker VM",
+      tone: "worker",
+      items: [
+        {
+          id: "you-app",
+          name: "App + Python 3.12",
+          badge: "Passes",
+          sublabel: "libssl 3.0 · CA bundle",
+          tone: "workload",
+          detail: "Matches local dependencies; TLS and bytecode target succeed as developed.",
+        },
+      ],
+    },
+    {
+      id: "laptop-peer",
+      title: "Teammate laptop",
+      subtitle: "Ubuntu 22.04",
+      tone: "warn",
+      items: [
+        {
+          id: "peer-app",
+          name: "App + Python 3.11",
+          badge: "Version drift",
+          sublabel: "libssl 1.1",
+          tone: "warn",
+          detail: "Older Python standard library & libssl 1.1 surface subtle compatibility bugs.",
+        },
+      ],
+    },
+    {
+      id: "prod-server",
+      title: "Target server",
+      subtitle: "Debian 12 host",
+      tone: "warn",
+      items: [
+        {
+          id: "srv-app",
+          name: "App + missing runtime",
+          badge: "Broken on boot",
+          sublabel: "libssl 3.0 · runtime absent",
+          tone: "danger",
+          detail: "Missing expected interpreter or system CA package causes immediate startup failure.",
+        },
+      ],
+    },
+  ]}
+/>
 
 Containers solve dependency drift by packaging the user-space filesystem (binaries, shared libraries, certificates, default entrypoint) into one immutable **image** and executing it on a shared Linux kernel inside kernel-enforced boundaries. Early confusion happens when three distinct concepts get called "the container": the **image** on disk, the **container** object + writable filesystem layer, and the **process** running in RAM.
 
@@ -52,24 +90,46 @@ When Docker (`containerd` + `runc`) creates a container from that image, it does
 - **`workdir`:** An internal scratch directory required by OverlayFS for atomic file moves.
 - **`merged`:** The unified directory tree mounted as `/` inside the container.
 
-```mermaid
-flowchart TB
-  subgraph C1["Container A (merged / view)"]
-    W1["upperdir A (writable layer)<br/>copy-on-write edits + whiteouts"]
-  end
-  subgraph C2["Container B (merged / view)"]
-    W2["upperdir B (writable layer)<br/>copy-on-write edits + whiteouts"]
-  end
-  subgraph IMG["Image lowerdir (read-only, shared)"]
-    direction TB
-    L3["Layer 3: /app/booking-service"]
-    L2["Layer 2: ca-certificates + user apollo"]
-    L1["Layer 1: alpine:3.19 base rootfs"]
-    L3 --- L2 --- L1
-  end
-  W1 --> L3
-  W2 --> L3
-```
+<LayerStack
+  title="OverlayFS Union Mount: Shared Image Layers + Private Container upperdir"
+  subtitle="Docker does not copy image files when creating containers—all containers share lowerdir layers and write only to their own upperdir."
+  direction="top-down"
+  layers={[
+    {
+      id: "upper",
+      name: "Container Writable Layer (upperdir)",
+      badge: "Per-container · RW",
+      sublabel: "Copy-on-write edits + whiteout markers",
+      tone: "warn",
+      items: ["Container A upperdir", "Container B upperdir"],
+      detail: "Reads check upperdir first, then fall through to lowerdir. Modifying an image file copies it into upperdir; deleting an image file creates a zero-byte whiteout marker. Deleted permanently on docker rm."
+    },
+    {
+      id: "l3",
+      name: "Image Layer 3 · Application Binary",
+      badge: "Read-only (lowerdir)",
+      sublabel: "COPY --from=builder /app/booking-service",
+      tone: "workload",
+      detail: "Immutable application layer built from Go/Python source. Rebuilding creates a new layer digest; existing containers stay bound to the old digest until recreated."
+    },
+    {
+      id: "l2",
+      name: "Image Layer 2 · Dependencies & Runtime User",
+      badge: "Read-only (lowerdir)",
+      sublabel: "ca-certificates + USER apollo",
+      tone: "control",
+      detail: "Intermediate layer shared across containers using the same base dependency stage."
+    },
+    {
+      id: "l1",
+      name: "Image Layer 1 · Base OS Rootfs",
+      badge: "Read-only (lowerdir)",
+      sublabel: "alpine:3.19 / python:3.12-slim",
+      tone: "data",
+      detail: "Stored once in containerd/Docker's content store regardless of whether 1 or 100 containers run from it."
+    }
+  ]}
+/>
 
 Reads traverse `upperdir` first, then `lowerdir` top-to-bottom. Writes go exclusively to `upperdir` (*copy-on-write*): modifying a file from the image copies it up into `upperdir`, and deleting an image file creates a zero-byte *whiteout* marker in `upperdir`. The shared image layers remain untouched.
 
@@ -83,23 +143,34 @@ Reads traverse `upperdir` first, then `lowerdir` top-to-bottom. Writes go exclus
 
 A virtual machine emulates hardware through a hypervisor and boots a separate guest kernel per VM. A container runs no guest kernel: PID 1 inside `booking` is an ordinary Linux process scheduled by the **same host kernel** as every other container and host daemon.
 
-```mermaid
-flowchart TB
-  subgraph VMs["Virtual machines"]
-    direction TB
-    va["app A"] --> vka["guest kernel A"]
-    vb["app B"] --> vkb["guest kernel B"]
-    vka --> hv["hypervisor"]
-    vkb --> hv
-    hv --> hw1["hardware"]
-  end
-  subgraph CTs["Containers"]
-    direction TB
-    ca["booking-service<br/>(PID on host kernel)"] --> hk["One shared host Linux kernel<br/>(namespaces + cgroups v2)"]
-    cb["flight-service<br/>(PID on host kernel)"] --> hk
-    hk --> hw2["hardware"]
-  end
-```
+<ComparisonView
+  title="Virtual Machines vs. Linux Containers"
+  subtitle="Containers run directly on the host Linux kernel—isolated by namespaces and cgroups v2 rather than a hypervisor and guest OS."
+  left={{
+    title: "Virtual Machines",
+    badge: "Hardware Virtualization",
+    tone: "warn",
+    summary: "Each VM boots a complete guest kernel and OS on virtualized hardware via a hypervisor.",
+    points: [
+      {label: "Kernel boundary", value: "Separate guest kernel per VM (strongest isolation)"},
+      {label: "Boot & footprint", value: "Seconds to minutes · GBs of RAM/disk per guest OS"},
+      {label: "Process view", value: "Isolated inside guest kernel"}
+    ],
+    verdict: "Heavy per-instance kernel overhead; strong hardware boundary"
+  }}
+  right={{
+    title: "Linux Containers",
+    badge: "Shared Host Kernel",
+    tone: "data",
+    summary: "booking and flight are ordinary Linux processes scheduled by the same host kernel.",
+    points: [
+      {label: "Kernel boundary", value: "One shared host Linux kernel (namespaces + cgroups v2)"},
+      {label: "Boot & footprint", value: "Milliseconds · shares host page cache and lowerdir layers"},
+      {label: "Security note", value: "UID 0 inside container == UID 0 on host unless non-root USER is set"}
+    ],
+    verdict: "Near-native process speed; kernel isolation relies on non-root + seccomp + capabilities"
+  }}
+/>
 
 The Linux kernel enforces two orthogonal boundaries around that process:
 

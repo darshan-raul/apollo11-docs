@@ -57,20 +57,62 @@ Never jump to Rung 4 (application logs) if Rung 1 shows the Pod is `Pending`! If
 
 ## 🚨 1. Pod Lifecycle & Workload Failures
 
-```mermaid
-flowchart TD
-  Start[Pod is not useful] --> Phase{Pod phase?}
-  Phase -->|Pending| Events[Read scheduling events]
-  Events --> Fit{Resources, taints, affinity, or claim?}
-  Phase -->|Running but restarting| Status[Read container last state and restart count]
-  Status --> Previous[Read previous container logs]
-  Phase -->|Running, not Ready| Probe[Inspect readiness condition and probe events]
-  Probe --> Endpoint[Check whether endpoint eligibility changed]
-  Phase -->|Pod replaced| Identity[Compare UID, owner references, and creation time]
-```
-
-*Diagram TR-01 — Pod diagnosis branches first on lifecycle state, so commands
-collect evidence from the component that has actually acted.*
+<DiagnosticTree
+  title="TR-01 · Pod Lifecycle & Workload Triage"
+  subtitle="Branch first on Pod phase so you inspect the component that actually acted."
+  branches={[
+    {
+      id: "pending",
+      symptom: "Pending (NODE <none>)",
+      badge: "Scheduler",
+      tone: "warn",
+      owner: "kube-scheduler",
+      command: "kubectl describe pod <pod-name> -n <namespace> | sed -n '/Events:/,$p'",
+      lookFor: "FailedScheduling messages citing Insufficient cpu/memory, node taints, affinity mismatch, or unbound PVC.",
+      fix: "Do NOT read container logs (no container exists yet). Fix node capacity, tolerations, requests, or the blocking PVC."
+    },
+    {
+      id: "imagepull",
+      symptom: "ImagePullBackOff / ErrImagePull",
+      badge: "kubelet / CRI",
+      tone: "danger",
+      owner: "kubelet + containerd",
+      command: "kubectl describe pod <pod-name> -n <namespace> | grep -A 8 Events:",
+      lookFor: "401 Unauthorized, manifest not found, or missing locally loaded kind image (imagePullPolicy: Always on :latest).",
+      fix: "Verify image tag, run kind load docker-image <image> --name apollo11 for local builds, or set imagePullPolicy: IfNotPresent."
+    },
+    {
+      id: "crashloop",
+      symptom: "Running, Restarting (CrashLoopBackOff)",
+      badge: "App PID 1",
+      tone: "danger",
+      owner: "Application process / startup",
+      command: "kubectl logs <pod-name> -n <namespace> --previous",
+      lookFor: "Last State: Terminated (ExitCode 1 config/DB panic vs. ExitCode 137 OOMKilled).",
+      fix: "Read --previous logs for panics or missing env vars; if ExitCode 137 / OOMKilled=true, raise memory limits or fix leak."
+    },
+    {
+      id: "notready",
+      symptom: "Running (0/1 Ready, RESTARTS 0)",
+      badge: "Readiness",
+      tone: "control",
+      owner: "kubelet readinessProbe",
+      command: "kubectl describe pod <pod-name> -n <namespace> && kubectl get endpointslices -n <namespace>",
+      lookFor: "Warning Unhealthy (Readiness probe failed: HTTP 503) and Pod IP missing/unready in EndpointSlice.",
+      fix: "Check downstream dependency (e.g., booking-db reachable) and verify the probe path/port (/readyz vs. /healthz/ready)."
+    },
+    {
+      id: "replaced",
+      symptom: "Pod Unexpectedly Replaced",
+      badge: "Controller",
+      tone: "workload",
+      owner: "ReplicaSet / Deployment / StatefulSet",
+      command: "kubectl get pod <pod-name> -n <namespace> -o jsonpath='{.metadata.uid} {.metadata.ownerReferences[0].kind}'",
+      lookFor: "New Pod UID and creationTimestamp compared to prior Pod, or eviction/preemption events.",
+      fix: "Check node drains, PriorityClass preemption, livenessProbe failures, or rollout history (kubectl rollout history)."
+    }
+  ]}
+/>
 
 ### Symptom: `CrashLoopBackOff`
 
@@ -151,23 +193,52 @@ You will observe: `Reason: OOMKilled` and `Exit Code: 137`.
 
 ## 🌐 2. Networking & Service Failures
 
-```mermaid
-flowchart TD
-  Fail[Request fails] --> Client{Where did the request start?}
-  Client --> DNS[Resolve the intended name from that client]
-  DNS --> Edge{Does traffic use an edge proxy?}
-  Edge -->|yes| Route[Check listener and route status]
-  Edge -->|no| Service[Inspect Service selector and port]
-  Route --> Service
-  Service --> Endpoints{Ready endpoints published?}
-  Endpoints -->|no| Labels[Compare labels and readiness]
-  Endpoints -->|yes| Connect[Test target port from the same client location]
-  Connect --> App[Inspect application response and logs]
-```
-
-*Diagram TR-02 — network diagnosis preserves the client location and checks DNS,
-edge routing, Service configuration, endpoints, and application behavior in
-order.*
+<DiagnosticTree
+  title="TR-02 · Networking, DNS, Edge & Service Triage"
+  subtitle="Follow the packet path in order from the exact client location: DNS → Edge Gateway → Service → Ready Endpoints → App."
+  branches={[
+    {
+      id: "dns",
+      symptom: "NXDOMAIN / Name Does Not Resolve",
+      badge: "CoreDNS",
+      tone: "control",
+      owner: "CoreDNS & namespace scope",
+      command: "kubectl exec -n <client-ns> <client-pod> -- getent hosts <svc>.<target-ns>.svc.cluster.local",
+      lookFor: "Short name used across namespaces (e.g., ui calling booking without .apollo-airlines-apps) or CoreDNS pods unhealthy.",
+      fix: "Use <service>.<namespace> across namespaces and verify kube-system CoreDNS Pods are 1/1 Ready."
+    },
+    {
+      id: "edge",
+      symptom: "404 / 502 from Envoy Gateway",
+      badge: "Gateway API",
+      tone: "edge",
+      owner: "Gateway / HTTPRoute / ReferenceGrant",
+      command: "kubectl get gateway,httproute -A && kubectl describe httproute <route> -n <ns>",
+      lookFor: "Gateway Programmed=False, HTTPRoute Accepted=False, or ResolvedRefs=False (missing ReferenceGrant across namespaces).",
+      fix: "Verify Host header matches HTTPRoute hostnames, target backend port matches Service port, and ReferenceGrant permits cross-ns refs."
+    },
+    {
+      id: "no-endpoints",
+      symptom: "Connection Refused / Timeout (Empty Endpoints)",
+      badge: "EndpointSlice",
+      tone: "warn",
+      owner: "Service selector / Pod readiness",
+      command: "kubectl get svc <svc> -n <ns> && kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>",
+      lookFor: "endpoints: [] or ready: false—either Service.spec.selector mismatches Pod labels or Pods fail readinessProbe.",
+      fix: "Align Service.spec.selector with Deployment Pod template labels or restore failing Pod readiness."
+    },
+    {
+      id: "port-mismatch",
+      symptom: "Endpoints Ready, Connection Refused",
+      badge: "targetPort",
+      tone: "danger",
+      owner: "Service targetPort vs. container port",
+      command: "kubectl get svc <svc> -n <ns> -o yaml && kubectl exec -n <ns> <pod> -- ss -tlnp",
+      lookFor: "Service targetPort (e.g. 80) differs from the port the binary actually binds inside the container (e.g. 8082).",
+      fix: "Match Service.spec.ports[].targetPort to the process listening port (and verify NetworkPolicy in Stage 8+)."
+    }
+  ]}
+/>
 
 ### Symptom: Service Has `ENDPOINTS: <none>`
 
@@ -234,20 +305,52 @@ kubectl describe httproute <route-name> -n <namespace> | grep -A 8 Conditions:
 
 ## 💾 3. Storage & StatefulSet Issues
 
-```mermaid
-flowchart TD
-  Start[Database or volume symptom] --> Claim{PVC phase?}
-  Claim -->|Pending| Class[Check StorageClass, provisioner, events, and topology]
-  Claim -->|Bound| Mount{Pod scheduled and volume mounted?}
-  Mount -->|no| Attach[Read scheduling and attach or mount events]
-  Mount -->|yes| Database{Database opens expected data?}
-  Database -->|no| Identity[Confirm ordinal, claim name, mount path, and data directory]
-  Database -->|yes| App[Verify data through Apollo's application path]
-```
-
-*Diagram TR-03 — a Bound claim is only one transition; attachment, database
-readability, and application-level data checks establish progressively stronger
-evidence.*
+<DiagnosticTree
+  title="TR-03 · Storage, PVC & StatefulSet Triage"
+  subtitle="A Bound PVC is only step one—verify node attachment, ordinal identity, mount path, and real booking persistence."
+  branches={[
+    {
+      id: "pvc-pending",
+      symptom: "PVC Stuck in Pending",
+      badge: "Provisioner",
+      tone: "warn",
+      owner: "StorageClass / CSI provisioner",
+      command: "kubectl describe pvc <pvc-name> -n <namespace> | grep -A 8 Events:",
+      lookFor: "WaitForFirstConsumer waiting on Pod scheduling (normal until Pod runs) vs. nonexistent StorageClass name.",
+      fix: "Ensure storageClassName matches an existing class (standard on kind) and check why the consumer Pod isn't scheduled."
+    },
+    {
+      id: "failed-attach",
+      symptom: "Pod Stuck ContainerCreating (FailedAttachVolume)",
+      badge: "Zonal / RWO",
+      tone: "danger",
+      owner: "CSI volume attachment / AZ topology",
+      command: "kubectl describe pod <pod-name> -n <namespace> | grep -A 8 Events:",
+      lookFor: "Multi-Attach error for ReadWriteOnce volume or EBS AZ mismatch (volume in us-east-1a, node in us-east-1b).",
+      fix: "Use WaitForFirstConsumer on StorageClass and wait for terminating Pod to release RWO lock."
+    },
+    {
+      id: "empty-db",
+      symptom: "DB Boots Empty After Pod Replacement",
+      badge: "Identity / PGDATA",
+      tone: "data",
+      owner: "Deployment vs. StatefulSet / emptyDir",
+      command: "kubectl get pvc -n <ns> && kubectl logs <db-pod> -n <ns> | head -n 30",
+      lookFor: "Using emptyDir (Stage 1), mounting at PGDATA root (lost+found blocks initdb), or initdb running on a newly created PVC.",
+      fix: "Mount PVC at /var/lib/postgresql/data with PGDATA=/var/lib/postgresql/data/pgdata under a StatefulSet."
+    },
+    {
+      id: "verify-rows",
+      symptom: "Claim Bound, Must Prove Real Durability",
+      badge: "Evidence",
+      tone: "control",
+      owner: "Application & PostgreSQL data path",
+      command: "kubectl exec -n apollo-airlines-apps booking-db-0 -- psql -U postgres -d booking -c 'SELECT count(*) FROM bookings;'",
+      lookFor: "Seed rows only vs. newly created passenger booking surviving StatefulSet Pod deletion (new UID, same PVC).",
+      fix: "Always write a post-seed booking, replace booking-db-0, and verify that exact booking returns via API."
+    }
+  ]}
+/>
 
 ### Symptom: PVC Stuck in `Pending`
 
@@ -276,21 +379,52 @@ AWS EBS volumes are strictly zonal (e.g. `us-east-1a`). If a node dies in `us-ea
 
 ## 📊 4. Autoscaling (HPA) Issues
 
-```mermaid
-flowchart TD
-  Start[HPA does not produce useful replicas] --> Metric{Current metric available?}
-  Metric -->|no| Pipeline[Check metrics API, target selection, and scrape path]
-  Metric -->|yes| Request{CPU request defined?}
-  Request -->|no| Denominator[Add a meaningful request; utilization has no denominator]
-  Request -->|yes| Desired[Compare current metric, target, and desired replicas]
-  Desired --> Limit{Blocked by min, max, or stabilization?}
-  Limit -->|no| Pods{New Pods created and scheduled?}
-  Pods -->|Pending| Capacity[Inspect scheduler events and node capacity]
-  Pods -->|Ready| Outcome[Compare latency, errors, and saturation with baseline]
-```
-
-*Diagram TR-04 — HPA diagnosis follows metric availability, calculation inputs,
-controller constraints, scheduling capacity, and finally passenger impact.*
+<DiagnosticTree
+  title="TR-04 · HPA Autoscaling Triage"
+  subtitle="Walk the HPA pipeline in order: metrics-server API → CPU requests denominator → policy limits → node capacity."
+  branches={[
+    {
+      id: "unknown-api",
+      symptom: "TARGETS: <unknown> (FailedGetResourceMetric)",
+      badge: "metrics-server",
+      tone: "danger",
+      owner: "metrics-server APIService",
+      command: "kubectl get apiservice v1beta1.metrics.k8s.io && kubectl -n kube-system logs -l k8s-app=metrics-server --tail=30",
+      lookFor: "APIService False (MissingEndpoints) or TLS errors against kind kubelets.",
+      fix: "Deploy metrics-server with --kubelet-insecure-tls on kind and confirm pods are 1/1 Ready."
+    },
+    {
+      id: "no-requests",
+      symptom: "TARGETS: <unknown> (FailedComputeMetricsReplicas)",
+      badge: "requests.cpu",
+      tone: "warn",
+      owner: "Pod container resource requests",
+      command: "kubectl get deploy search -n apollo-airlines-apps -o jsonpath='{.spec.template.spec.containers[*].resources}'",
+      lookFor: "Any container (including a sidecar) missing resources.requests.cpu, leaving utilization with zero denominator.",
+      fix: "Set resources.requests.cpu on every container in the Pod spec."
+    },
+    {
+      id: "stabilized",
+      symptom: "Desired Replicas Stay High After Load Drops",
+      badge: "Stabilization",
+      tone: "control",
+      owner: "HPA behavior.scaleDown window",
+      command: "kubectl get hpa search-hpa -n apollo-airlines-apps -o yaml | grep -A 12 behavior:",
+      lookFor: "scaleDown.stabilizationWindowSeconds: 300 holding the trailing 5-minute peak to avoid thrashing.",
+      fix: "Expected anti-thrashing behavior; wait 5 minutes or tune policy only for short local demos."
+    },
+    {
+      id: "scaled-pending",
+      symptom: "HPA Scaled Up, New Pods Stuck Pending",
+      badge: "Capacity / Spread",
+      tone: "workload",
+      owner: "kube-scheduler / worker nodes",
+      command: "kubectl describe pod -n apollo-airlines-apps -l app=search | grep -A 6 Events:",
+      lookFor: "Insufficient CPU or topologySpreadConstraints (maxSkew: 1) unable to fit on single-worker clusters.",
+      fix: "Ensure >= 2 worker nodes exist with allocatable CPU headroom and matching node-role=worker labels."
+    }
+  ]}
+/>
 
 ### Symptom: HPA Shows `TARGETS: <unknown> / 70%`
 
