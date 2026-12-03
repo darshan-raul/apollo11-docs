@@ -109,68 +109,31 @@ Worse, without resource bounds or placement policy, a noisy workload can starve 
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Probes](../learn/reliability/probes) | `/healthz/startup`, `/healthz/live`, `/healthz/ready`, and exec probes (`pg_isready` / `redis-cli ping`) | 35 min |
-| 2 | [Termination and draining](../learn/reliability/termination-and-draining) | Async endpoint removal race, `preStop` executing inside `terminationGracePeriodSeconds`, and SIGTERM HTTP drain | 35 min |
-| 3 | [Requests, limits and pressure](../learn/reliability/requests-limits-and-pressure) | CPU throttling vs OOMKill, QoS classes, node-pressure eviction scoring, `LimitRange`, and `ResourceQuota` | 35 min |
-| 4 | [Scheduling](../learn/reliability/scheduling) | Scheduler filtering/scoring, taints & tolerations, and `nodeAffinity` placement rules | 30 min |
-| 5 | [Priority and spreading](../learn/reliability/priority-and-spreading) | `PriorityClass` preemption and `topologySpreadConstraints` (`maxSkew: 1`, `nodeTaintsPolicy: Honor`) | 30 min |
-| 6 | [Disruption budgets](../learn/reliability/disruption-budgets) | Voluntary vs involuntary disruptions, `PodDisruptionBudget`, and the Eviction API | 30 min |
+| 1 | [Probes](../learn/reliability/probes) | Deploy Stage 4 and separate startup, readiness (`/healthz/ready`), and liveness (`/healthz/live`) | 20 min |
+| 2 | [Termination and draining](../learn/reliability/termination-and-draining) | Fix rolling-update request drops with `preStop: sleep 5` and graceful Go/Python `SIGTERM` drains | 20 min |
+| 3 | [Requests, limits and pressure](../learn/reliability/requests-limits-and-pressure) | CPU throttling vs. OOMKills, `Guaranteed` QoS, `LimitRange`, and `ResourceQuota` | 20 min |
+| 4 | [Scheduling](../learn/reliability/scheduling) | How `kube-scheduler` filters & scores, node taints/tolerations, and `nodeAffinity` | 20 min |
+| 5 | [Priority and spreading](../learn/reliability/priority-and-spreading) | `PriorityClass` preemption and spreading replicas across workers (`topologySpreadConstraints`) | 20 min |
+| 6 | [Disruption budgets](../learn/reliability/disruption-budgets) | Protect `booking` and `frontend` during `kubectl drain` with `PodDisruptionBudget`s | 15 min |
 
 ## Hands-on walkthrough & lab track
 
-Follow the [Stage 4 walkthrough](../stage-4) from `Apollo11/stages/stage4` (including the optional `Apollo11/learner-work/stage4/` author-before-bootstrap exercise on `booking-dep.yaml` + `booking-pdb.yaml`, validated offline with `bash learner-work/stage4/check.sh`).
+Follow the [Stage 4 walkthrough](../stage-4) from `Apollo11/stages/stage4` (including the `Apollo11/learner-work/stage4/` Author-Before-Bootstrap exercise on `booking-dep.yaml` + `booking-pdb.yaml`, validated offline with `bash learner-work/stage4/check.sh`).
 
 <LabCard
   title="Stage 4: Probes, QoS, Scheduling & Disruption Drills"
-  badge="OFFLINE + 149 CHECKS"
+  badge="AUTHOR + 149 CHECKS"
   directory="Apollo11"
   command="bash learner-work/stage4/check.sh && bash stages/stage4/scripts/apply.sh && bash stages/stage4/scripts/verify.sh"
   environment="kind-apollo11 (2 worker nodes)"
   duration="40–45 min"
-  verify="All Pods Guaranteed QoS, spread across workers, PDB active, and verify.sh passes."
+  verify="Your authored manifests pass check.sh, all Pods Guaranteed QoS, spread across workers, PDB active, and verify.sh passes."
   walkthroughTo="/docs/stage-4"
   walkthroughLabel="Open Stage 4 walkthrough →"
 />
 
 In the walkthrough you will:
-- **Build & deploy** all 10 upgraded workloads with distinct probe paths, `preStop: sleep 5`, Guaranteed QoS tiers, `LimitRange`/`ResourceQuota`, `PriorityClass`es, `topologySpreadConstraints`, and `PodDisruptionBudget`s.
-- **Inspect** probe configurations, cgroup memory/CPU limits, `qosClass: Guaranteed`, Pod placement across worker nodes, and `PDB` `ALLOWED DISRUPTIONS`.
-- **Break & recover** by simulating failing readiness vs liveness probes, running a zero-drop rolling restart under continuous HTTP load, testing a blocked Eviction API request against a `PDB`, tackling the blind `scripts/fault-drill.sh` scenarios (`bad-readiness-path`, `bad-liveness-path`, `missing-redis-url`, `taint-block`, `oom-limit`), and running `scripts/verify.sh` (149 checks).
+- **Author & deploy** all 10 upgraded workloads with decoupled probes, `preStop: sleep 5`, `Guaranteed` QoS, `LimitRange`/`ResourceQuota`, `PriorityClass`es, `topologySpreadConstraints`, and `PodDisruptionBudget`s.
+- **Inspect, break & recover** failing readiness vs. liveness probes, zero-drop rolling restarts, a blocked Eviction API request (`429`), and the 5 blind `scripts/fault-drill.sh` scenarios (`bad-readiness-path`, `bad-liveness-path`, `missing-redis-url`, `taint-block`, `oom-limit`), then pass `scripts/verify.sh` (149 checks).
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Stage 4 readiness check"
-  questions={[
-    {
-      question: "What action does kubelet take when readinessProbe fails vs. when livenessProbe fails?",
-      options: [
-        "Both restart the container immediately.",
-        "Failing readiness removes the Pod from Service endpoints; failing liveness restarts the container.",
-        "Failing liveness deletes the Deployment."
-      ],
-      answer: 1,
-      explanation: "Readiness gates traffic routing via EndpointSlices; liveness restarts a wedged container."
-    },
-    {
-      question: "How does a preStop: sleep 5 hook run relative to terminationGracePeriodSeconds?",
-      options: [
-        "It runs inside terminationGracePeriodSeconds alongside SIGTERM.",
-        "It runs after terminationGracePeriodSeconds expires.",
-        "It pauses kube-apiserver before deleting the Pod."
-      ],
-      answer: 0,
-      explanation: "preStop consumes part of terminationGracePeriodSeconds (30s in Apollo), giving kube-proxy time to remove the endpoint before SIGTERM stops the server."
-    },
-    {
-      question: "A Deployment has 1 ready replica and a PDB with minAvailable: 1. What happens when kubectl drain calls the Eviction API?",
-      options: [
-        "The Pod is evicted immediately.",
-        "The Eviction API rejects the eviction (HTTP 429) because allowing it would drop below minAvailable.",
-        "The PDB scales the Deployment to 2 automatically."
-      ],
-      answer: 1,
-      explanation: "PodDisruptionBudgets block voluntary evictions that would breach the minimum available replicas."
-    }
-  ]}
-/>
+**Start reading:** [Probes](../learn/reliability/probes).

@@ -7,7 +7,7 @@ sidebar_label: "Mission briefing"
 # Stage 3 · Mission Data: storage & state
 
 :::info[Module overview]
-- **Status:** Runnable local lab (`Apollo11/stages/stage3`, 69/69 verify checks)
+- **Status:** Runnable local lab (`Apollo11/stages/stage3`, 85 verify checks on `kind-apollo11`)
 - **Prerequisites:** [Stage 2 · Guidance](./guidance) (ClusterIP Services, CoreDNS, Envoy Gateway + MetalLB access stack)
 - **Estimated study time:** 3.5–4.5 hours (6 chapters + Stage 3 walkthrough)
 - **Architectural shift:** Four ephemeral `emptyDir` database Deployments → four `StatefulSet`s (`identity-db`, `flight-db`, `booking-db`, `redis`) backed by 1Gi `PersistentVolumeClaim`s, headless Services, PostgreSQL `/docker-entrypoint-initdb.d/` schema hooks, and idempotent seed Jobs
@@ -117,76 +117,36 @@ Stage 3 decouples storage lifetime from Pod lifetime across all four stateful wo
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Volume lifetimes](../learn/storage/volume-lifetimes) | Process restart vs container restart vs Pod replacement, `emptyDir` boundaries, and `kind` local storage limits | 25 min |
-| 2 | [Claims and provisioning](../learn/storage/claims-and-provisioning) | PVC, PV, `StorageClass`, dynamic provisioning, `WaitForFirstConsumer`, and `ReadWriteOnce` semantics | 35 min |
-| 3 | [StatefulSets and headless DNS](../learn/storage/statefulsets-and-headless-dns) | Stable ordinals (`-0`), `clusterIP: None` headless Services, per-member DNS, and why Apollo keeps two Services per DB | 35 min |
-| 4 | [StatefulSet storage and operations](../learn/storage/statefulset-storage-and-operations) | `volumeClaimTemplates`, PVC retention vs PV reclaim policies, and Redis AOF persistence | 30 min |
-| 5 | [Initialization and seeding](../learn/storage/initialization-and-seeding) | Bootstrap vs seeding vs schema migrations, `/docker-entrypoint-initdb.d/` hooks, and idempotent seed Jobs | 30 min |
-| 6 | [Recovery boundaries](../learn/storage/recovery-boundaries) | Persistence vs availability vs replication vs backups, RPO/RTO, and what a restore rehearsal actually proves | 30 min |
+| 1 | [Volume lifetimes](../learn/storage/volume-lifetimes) | Tear down Stage 2, deploy Stage 3, and map which failure destroys each storage tier | 20 min |
+| 2 | [Claims and provisioning](../learn/storage/claims-and-provisioning) | Inspect `PVC`, `PV`, `StorageClass`, `WaitForFirstConsumer`, and `ReadWriteOnce` | 20 min |
+| 3 | [StatefulSets and headless DNS](../learn/storage/statefulsets-and-headless-dns) | Sticky ordinals (`booking-db-0`) and why Apollo pairs `ClusterIP` with a headless Service | 20 min |
+| 4 | [StatefulSet storage and operations](../learn/storage/statefulset-storage-and-operations) | `volumeClaimTemplates`, retain vs. delete policies, and Redis AOF persistence | 20 min |
+| 5 | [Initialization and seeding](../learn/storage/initialization-and-seeding) | Separate one-time schema hooks from idempotent seed Jobs and `initContainer` waits | 20 min |
+| 6 | [Recovery boundaries](../learn/storage/recovery-boundaries) | Persistence vs. HA vs. backups (`pg-backup` `CronJob` and what it still does not protect) | 20 min |
 
 ## Hands-on walkthrough & lab track
 
 Follow the [Stage 3 walkthrough](../stage-3) from `Apollo11/stages/stage3`. The Envoy Gateway + MetalLB access stack from Stage 2 substage 5 carries forward here and remains the baseline for Stages 4–7.
 
 <LabCard
-  title="Stage 3: StatefulSets, PVCs & Recovery Verification"
-  badge="OFFLINE + 70 CHECKS"
+  title="Stage 3: Author StatefulSet + Verify Persistence"
+  badge="AUTHOR + 85 CHECKS"
   directory="Apollo11"
   command="bash learner-work/stage3/check.sh && bash stages/stage3/scripts/apply.sh && bash stages/stage3/scripts/verify.sh"
   environment="kind-apollo11 (4 StatefulSets + pg-backup CronJob)"
   duration="35–40 min"
-  verify="PVCs Bound, booking-db-0 replacement preserves bookings, and verify.sh passes."
+  verify="Your authored manifests pass check.sh, PVCs are Bound, bookings survive Pod deletion, and verify.sh passes."
   walkthroughTo="/docs/stage-3"
   walkthroughLabel="Open Stage 3 walkthrough →"
 />
 
-In the walkthrough you will:
-- **Author first (optional offline lab):** Convert `booking-db` to a StatefulSet + PVC + headless Service in `Apollo11/learner-work/stage3/` and validate offline with `bash learner-work/stage3/check.sh`.
-- **Build & deploy** the 4 StatefulSets (`identity-db`, `flight-db`, `booking-db`, `redis`), 1Gi PVCs, headless Services, `booking` `wait-for-booking-db` `initContainer`, idempotent seed Jobs, and the `pg-backup` `CronJob` + `pg-backups` 1Gi `ReadWriteOnce` PVC (`stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`).
-- **Inspect** the full storage chain from `booking-db-0` → `PVC` → `PV` → the actual host directory inside the `kind` worker container.
-- **Break** the live database by booking a flight and deleting `booking-db-0` (watching it return with a new Pod UID mounted to the same claim).
-- **Recover & verify** by querying the same reservation after replacement and running `scripts/verify.sh` (`69/69` checks)—proving data durability rather than merely observing a `Bound` PVC.
+In this module you will:
+- **Author-Before-Bootstrap:** Convert `booking-db` to a `StatefulSet` + `PVC` + headless `Service` in `Apollo11/learner-work/stage3/` and validate with `bash learner-work/stage3/check.sh`.
+- **Build & deploy** the 4 StatefulSets (`identity-db`, `flight-db`, `booking-db`, `redis`), 1Gi PVCs, headless Services, `booking`'s `wait-for-booking-db` `initContainer`, idempotent seed Jobs, and the `pg-backup` `CronJob`.
+- **Inspect, break & recover** by booking a flight, deleting `booking-db-0` (watching it return with a new Pod UID mounted to the same claim), and verifying `scripts/verify.sh` (`85` checks on multi-worker `kind-apollo11`).
 
 :::warning[Local `kind` persistence boundary]
 On `kind`, the `standard` `StorageClass` (`rancher.io/local-path` provisioner) creates a directory inside a single worker node container. It survives Pod deletion while the claim and node exist, but it does **not** provide replication, multi-node failover, or recovery if the node container or PVC is destroyed.
 :::
-
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Stage 3 readiness check"
-  questions={[
-    {
-      question: "Why does booking-db-0 mount the same PVC even after the Pod is deleted and gets a brand-new UID?",
-      options: [
-        "StatefulSets preserve ordinal names (booking-db-0) and rebind the matching volumeClaimTemplates PVC (pg-data-booking-db-0).",
-        "Kubernetes copies the previous Pod's emptyDir to the new Pod.",
-        "Headless Services cache PostgreSQL tables in memory."
-      ],
-      answer: 0,
-      explanation: "StatefulSet Pods have sticky ordinal identities so booking-db-0 always reattaches pg-data-booking-db-0."
-    },
-    {
-      question: "What does volumeBindingMode: WaitForFirstConsumer prevent?",
-      options: [
-        "Pods from mounting ReadWriteOnce volumes.",
-        "Binding a PV on a different node or zone before the Pod is scheduled.",
-        "Running initdb on container startup."
-      ],
-      answer: 1,
-      explanation: "WaitForFirstConsumer delays PV provisioning until kube-scheduler picks the Pod's node, ensuring topology alignment."
-    },
-    {
-      question: "Why is seeing seed demo users after a restart NOT sufficient proof of booking durability?",
-      options: [
-        "Because seed Jobs or entrypoint scripts recreate demo fixtures on a blank database too.",
-        "Because PostgreSQL disables WAL logs for demo users.",
-        "Because Redis overwrites PostgreSQL on startup."
-      ],
-      answer: 0,
-      explanation: "True durability proof requires writing a post-seed booking, replacing the Pod, and verifying that exact booking still exists."
-    }
-  ]}
-/>
 
 **Start reading:** [Volume lifetimes](../learn/storage/volume-lifetimes).

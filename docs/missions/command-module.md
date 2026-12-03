@@ -135,40 +135,4 @@ Security in Kubernetes is never a single switch. Each control guards a different
   walkthroughLabel="Open Stage 8 plan →"
 />
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Command Module readiness check"
-  questions={[
-    {
-      question: "Why does a Kubernetes NetworkPolicy manifest have zero runtime effect on a default kind cluster?",
-      options: [
-        "NetworkPolicies only work on LoadBalancer Services.",
-        "Default kind uses kindnet, which does not implement NetworkPolicy enforcement; a policy-capable CNI such as Calico or Cilium is required.",
-        "NetworkPolicies require PodDisruptionBudgets first."
-      ],
-      answer: 1,
-      explanation: "NetworkPolicy is just an API spec until a CNI plugin (like Calico) enforces packet filtering on the nodes."
-    },
-    {
-      question: "When you apply a default-deny egress NetworkPolicy in apollo-airlines-apps and allow port 8081 to flight, why can booking still fail?",
-      options: [
-        "Because default-deny egress also blocks UDP/TCP port 53 to CoreDNS unless DNS egress is explicitly allowed.",
-        "Because kube-apiserver blocks Service IPs.",
-        "Because ClusterIP Services require ingress TLS."
-      ],
-      answer: 0,
-      explanation: "A Pod cannot resolve flight's hostname to a ClusterIP without explicit egress permission to CoreDNS on port 53."
-    },
-    {
-      question: "What does automountServiceAccountToken: false protect against?",
-      options: [
-        "External traffic reaching the Pod over MetalLB.",
-        "A compromised container reading a mounted ServiceAccount JWT at /var/run/secrets/kubernetes.io/serviceaccount/token to query kube-apiserver.",
-        "PostgreSQL password guessing."
-      ],
-      answer: 1,
-      explanation: "Workloads that never call the Kubernetes API should not carry an API bearer token on disk."
-    }
-  ]}
-/>
+**Start reading:** [Identity and authorization](../learn/security/identity-and-authorization).

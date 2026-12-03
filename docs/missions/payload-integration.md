@@ -6,7 +6,7 @@ sidebar_label: "Mission briefing"
 # Stage 5 · Payload Integration: delivery
 
 :::info[Module overview]
-- **Status:** Runnable local lab (`Apollo11/stages/stage5` — Helm/dev 174/174, Kustomize/dev 163/163, optional Argo CD 74/74, Hosted CI run `40009537140` green)
+- **Status:** Runnable local lab (`Apollo11/stages/stage5` — Helm/dev 174/174, Kustomize/dev 163/163, optional Argo CD 74/74)
 - **Prerequisites:** [Stage 4 · Flight Control](./flight-control) (probes, QoS, PDBs, StatefulSets, Envoy Gateway)
 - **Estimated study time:** 3.5–4.5 hours (5 chapters + Stage 5 walkthrough)
 - **Architectural shift:** Hand-applied raw YAML directories → a versioned Helm chart (`values-dev/staging/prod.yaml`), Kustomize `overlays/base/` + environment overlays, GitHub Actions CI publishing non-root images to GHCR, and optional Argo CD continuous GitOps reconciliation
@@ -111,26 +111,26 @@ Stage 5 does not change Apollo Airlines' application behavior. Instead, it wraps
 |---|---|---|---|
 | **Helm chart** | `stages/stage5/helm/apollo11/` (`values-dev/staging/prod.yaml`) | Parameterized single release with revision history & `helm rollback` | `174/174` checks |
 | **Kustomize overlays** | `stages/stage5/overlays/base/` + `overlays/{dev,staging,prod}/` | Pure YAML patches with zero Go-template syntax | `163/163` checks |
-| **GitHub Actions + GHCR** | `.github/workflows/main.yml` + `test/ci.sh` (`Helm v4.3.1`, `kubectl v1.37.1`, `Go 1.27.3`, `Trivy v0.75.0`) | Reproducible non-root (`UID 10001` / `101`) matrix builds to `ghcr.io/darshan-raul/apollo11/stage{5,6,7}/<service>` (`sha-<commit>` & `latest`; `v1.0.0` in `values-prod.yaml` not yet tagged) | Hosted CI run `40009537140` green (2026-10-24, 37/37 jobs) + local `test/ci.sh` |
-| **Argo CD GitOps (optional Substage 5B)** | `AppProject` (`apollo-airlines`) + 3 environment `Application`s (`apollo11-dev`, `apollo11-staging`, `apollo11-prod`) + shared `platform/platform.yaml` cluster manifest (applied outside the `Application`s) | Pull-based continuous sync, drift detection, and self-healing | `74/74` live checks (+ static `argocd/scripts/validate.sh`) |
+| **GitHub Actions + GHCR** | `.github/workflows/main.yml` + `test/ci.sh` | Reproducible non-root (`UID 10001` / `101`) builds to `ghcr.io/darshan-raul/apollo11/stage{5,6,7}/<service>` | Hosted CI + local `test/ci.sh` |
+| **Argo CD GitOps (optional Substage 5B)** | `AppProject` (`apollo-airlines`) + 3 environment `Application`s (`apollo11-dev`, `apollo11-staging`, `apollo11-prod`) + `platform/platform.yaml` | Pull-based continuous sync, drift detection, and self-healing | `74/74` live checks |
 
 ## Chapter roadmap
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Rendering and Helm](../learn/delivery/rendering-and-helm) | Chart layout, `values-*.yaml` layering, `helm template` vs `helm upgrade`, and release Secrets | 35 min |
-| 2 | [Kustomize comparison](../learn/delivery/kustomize-comparison) | Patch-driven `overlays/base/` + `overlays/{dev,staging,prod}/` without Go templates, and when to prefer Helm vs Kustomize | 30 min |
-| 3 | [CI and image delivery](../learn/delivery/ci-and-image-delivery) | GitHub Actions matrix builds, GHCR publication, immutable `sha-<commit>` tags, and non-root UID contracts | 30 min |
-| 4 | [GitOps and ownership](../learn/delivery/gitops-and-ownership) | Pull-based reconciliation with Argo CD, `OutOfSync` vs `Degraded`, and self-healing manual drift | 35 min |
-| 5 | [Promotion and rollback](../learn/delivery/promotion-and-rollback) | Environment promotion (`dev` → `staging` → `prod`), `helm rollback`, Git revert, and stateful rollback limits | 30 min |
+| 1 | [Rendering and Helm](../learn/delivery/rendering-and-helm) | Deploy Stage 5 via Helm (`values-dev/staging/prod.yaml`), `helm template`, `values.schema.json`, and release Secrets | 20 min |
+| 2 | [Kustomize comparison](../learn/delivery/kustomize-comparison) | Patch-driven `overlays/base/` + `overlays/{dev,staging,prod}/` without Go templates, and `compare-lab.sh` | 20 min |
+| 3 | [CI and image delivery](../learn/delivery/ci-and-image-delivery) | CI validation, Trivy scanning, numeric non-root UIDs, and immutable `sha-<commit>` GHCR tags | 20 min |
+| 4 | [GitOps and ownership](../learn/delivery/gitops-and-ownership) | Pull-based reconciliation with Argo CD (`OutOfSync` vs. `Degraded`) and self-healing manual `kubectl` drift | 20 min |
+| 5 | [Promotion and rollback](../learn/delivery/promotion-and-rollback) | Promote immutable tags across `dev` → `staging` → `prod`, `helm rollback`, and database rollback limits | 20 min |
 
 ## Hands-on walkthrough & lab track
 
 Follow the [Stage 5 walkthrough](../stage-5) from `Apollo11/stages/stage5`.
 
 <LabCard
-  title="Stage 5: Helm Release, Kustomize Diff & Argo CD Sync"
-  badge="OFFLINE + 174 CHECKS"
+  title="Stage 5: Author Chart/Patch, Compare & Deploy via Helm"
+  badge="AUTHOR + 174 CHECKS"
   directory="Apollo11"
   command="bash learner-work/stage5/check.sh && bash stages/stage5/scripts/compare-lab.sh && bash stages/stage5/scripts/apply.sh --env dev --mode helm"
   environment="kind-apollo11 (Helm v4 / Kustomize / Argo CD)"
@@ -141,45 +141,8 @@ Follow the [Stage 5 walkthrough](../stage-5) from `Apollo11/stages/stage5`.
 />
 
 In the walkthrough you will:
-- **Author first (optional offline lab):** Practice editing `Apollo11/learner-work/stage5/` (`chart/` + `kustomize/`) and validate offline with `bash learner-work/stage5/check.sh`.
-- **Build & deploy** Apollo Airlines through both the Helm chart (`stages/stage5/helm/apollo11/`, 174 checks) and the Kustomize overlays (`stages/stage5/overlays/`, 163 checks), plus inspect the optional Argo CD `AppProject` and `Application` definitions (74 live checks).
-- **Inspect & compare** rendered manifests offline with `scripts/compare-lab.sh` (`helm template` vs `kubectl kustomize`), Helm release metadata stored in cluster Secrets, and the CI pipeline (`bash test/ci.sh`).
-- **Break & recover** by running `scripts/release-lab.sh` (inducing a broken Helm upgrade → recovering via `helm rollback` + `helm test` smoke check) or inducing Argo CD configuration drift, observing sync/health status, and verifying application endpoints recover.
+- **Author-Before-Bootstrap:** Edit `Apollo11/learner-work/stage5/` (`chart/` + `kustomize/`) and validate offline with `bash learner-work/stage5/check.sh`.
+- **Build & deploy** Apollo Airlines through Helm (`stages/stage5/helm/apollo11/`, 174 checks) and Kustomize (`stages/stage5/overlays/`, 163 checks), plus inspect optional Argo CD `Application` definitions (74 live checks).
+- **Inspect, break & recover** using `scripts/compare-lab.sh` (`helm template` vs. `kubectl kustomize`) and `scripts/release-lab.sh` (broken Helm upgrade → `helm rollback` + `helm test`).
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Stage 5 readiness check"
-  questions={[
-    {
-      question: "If an engineer runs `kubectl scale deployment/booking --replicas=5` on an Argo CD–managed Deployment with selfHeal enabled, what happens?",
-      options: [
-        "Argo CD commits the change back to Git.",
-        "Argo CD detects drift against Git (OutOfSync) and reverts replicas back to the Git-declared count.",
-        "Helm blocks Argo CD from touching the Deployment."
-      ],
-      answer: 1,
-      explanation: "With automated selfHeal enabled, Git is the source of truth—manual cluster drift is reconciled back to Git."
-    },
-    {
-      question: "Where does Helm store release revision history inside the cluster?",
-      options: [
-        "In ConfigMaps inside kube-system.",
-        "In release Secrets (sh.helm.release.v1.*) inside the release namespace.",
-        "Inside container image annotations."
-      ],
-      answer: 1,
-      explanation: "Helm stores compressed release state as sh.helm.release.v1.* Secrets, which is why huge CRD bundles can hit the 1 MiB Secret limit."
-    },
-    {
-      question: "Why is deploying image tag sha-<commit> safer for promotion than :latest?",
-      options: [
-        "sha-<commit> pins an immutable build artifact across dev, staging, and prod.",
-        ":latest cannot be pulled by containerd.",
-        "sha-<commit> skips Trivy vulnerability scanning."
-      ],
-      answer: 0,
-      explanation: ":latest is mutable and ambiguous across environments; immutable commit/digest tags guarantee the exact tested image is promoted."
-    }
-  ]}
-/>
+**Start reading:** [Rendering and Helm](../learn/delivery/rendering-and-helm).
