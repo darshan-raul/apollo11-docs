@@ -15,6 +15,8 @@ description: "Follow PVC -> PV -> StorageClass -> node disk on Stage 3, and unde
 
 When an app needs disk, it shouldn't have to know whether the cluster runs on `kind`, AWS EBS, or Ceph. Kubernetes separates **asking for storage** from **providing storage**:
 
+<StorageClaimFlowViz />
+
 | Object | Scope | Who creates it? | Role |
 |---|---|---|---|
 | **`PersistentVolumeClaim` (`PVC`)** | Namespaced | App / `StatefulSet` | *"Give me 1Gi of `ReadWriteOnce` storage."* |
@@ -38,6 +40,8 @@ docker exec "$NODE" ls "$VOL_PATH/pgdata" | head -n 6
 You will see `PG_VERSION`, `base`, and `pg_wal`—PostgreSQL's actual data files sitting on that specific worker node container.
 
 ## Two critical rules: `WaitForFirstConsumer` and `ReadWriteOnce`
+
+<StorageBindingViz />
 
 1. **`WaitForFirstConsumer` prevents stranded volumes:** Inspect `standard` with `kubectl get sc standard -o yaml` and notice `volumeBindingMode: WaitForFirstConsumer`. Instead of creating a PV on a random node the instant a PVC appears, Kubernetes **waits until `kube-scheduler` picks a worker node for the Pod**, then creates the PV on *that* node. (A brand-new PVC showing `Pending` before its Pod schedules is completely normal!)
 2. **`ReadWriteOnce` (`RWO`) is node-scoped, not Pod-scoped:** Two Pods on the **same** worker node could technically mount an RWO volume, whereas a Pod scheduled onto a **different** worker node cannot attach a node-local PV pinned to worker 1 (`FailedScheduling` / `Multi-Attach`).

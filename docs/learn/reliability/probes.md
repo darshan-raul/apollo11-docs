@@ -26,6 +26,8 @@ kubectl get pods -n apollo-airlines-apps
 
 ## Three questions, three distinct reactions
 
+<ProbeLifecycleViz />
+
 | Probe | Question it asks | Endpoint in Stage 4 | Action on failure |
 |---|---|---|---|
 | **`startupProbe`** | *"Has the process finished booting?"* | `/healthz/startup` (`6 × 5s = 30s`) | Holds off liveness/readiness; restarts container if budget expires |

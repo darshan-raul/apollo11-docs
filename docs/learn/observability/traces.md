@@ -18,14 +18,7 @@ When a booking takes `900 ms`, Prometheus histograms tell you *how many* request
 
 ## Anatomy of one Apollo booking trace
 
-```text
-Trace ID: 4bf92f3577b34da6a3ce929d0e0e4736   (carried across HTTP calls in W3C traceparent)
-├── [booking] POST /api/bookings             |===========================| (total request span)
-│   ├── [identity] GET /api/users/me         |====|                      (sync check)
-│   ├── [flight]   POST /api/flights/...     |========|                  (sync seat decrement)
-│   └── (returns HTTP 201 Created to passenger)
-│       └── [notification] POST /api/notify        |======|              (async goroutine via WithoutCancel)
-```
+<TraceWaterfallViz />
 
 - **Trace:** The whole tree identified by one 32-hex-character `trace_id`.
 - **Span:** One timed operation with its own `span_id`, `parent_span_id`, start time, duration, and status (`OK` or `ERROR`).

@@ -24,6 +24,8 @@ resources:
 
 ## Requests vs. Limits (and CPU vs. Memory)
 
+<ResourcePressureViz />
+
 | Resource | `requests` (Scheduler reservation) | `limits` (Kernel ceiling) | What happens when exceeded? |
 |---|---|---|---|
 | **CPU** (`100m`, `200m`) | Guarantees minimum CPU share | Caps max CPU time per period | **Throttled** (app stays alive, latency rises) |

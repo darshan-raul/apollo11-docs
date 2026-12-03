@@ -15,6 +15,8 @@ description: "Operate Deployment updates in apollo-airlines, know which edits tr
 
 You already saw how `Deployment` rolling updates (`maxSurge` / `maxUnavailable`) and `kubectl rollout undo` work in Ignition's [Deployments](../cluster/deployments). Here is how that behaves on the live Apollo fleet in `apollo-airlines`.
 
+<RolloutViz />
+
 ## What triggers a rollout—and what does NOT
 
 | Change you make | Creates new ReplicaSet? | Replaces running Pods? | Notes |

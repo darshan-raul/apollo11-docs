@@ -18,6 +18,8 @@ Pods get recreated constantly with brand-new IPs, so hardcoding Pod IPs in a `pr
 
 ## 1. Metrics: The `Prometheus` → `ServiceMonitor` → `Service` chain
 
+<ServiceMonitorViz />
+
 The **Prometheus Operator** (installed in `bundles/prometheus-operator-v0.93.0.yaml` outside the chart so its massive CRDs don't bloat Helm release Secrets) watches `ServiceMonitor` and `PrometheusRule` custom resources and generates Prometheus's scrape config automatically.
 
 Compare the two objects side by side (`stages/stage6/helm/apollo11/templates/observability/`):

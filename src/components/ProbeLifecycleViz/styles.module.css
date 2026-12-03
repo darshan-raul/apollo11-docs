@@ -1,0 +1,435 @@
+.wrapper {
+  margin: 1.5rem 0 1.75rem;
+  border-radius: 14px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface-muted);
+  overflow: hidden;
+  outline: none;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.9rem 1.15rem;
+  background: var(--apollo-surface);
+  border-bottom: 1px solid var(--apollo-border);
+}
+
+.kicker {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--apollo-accent);
+  margin-bottom: 0.15rem;
+}
+
+.title {
+  margin: 0 !important;
+  font-size: 1.05rem !important;
+  color: var(--apollo-ink);
+}
+
+.subtitle {
+  margin: 0.15rem 0 0 !important;
+  font-size: 0.84rem;
+  color: var(--apollo-ink-subtle);
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.counter {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 0.25rem 0.55rem;
+  border-radius: 999px;
+  background: var(--apollo-surface-muted);
+  border: 1px solid var(--apollo-border);
+  color: var(--apollo-ink-muted);
+  margin-right: 0.15rem;
+}
+
+.ctrlBtn {
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.34rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--apollo-border-strong);
+  background: var(--apollo-surface-muted);
+  color: var(--apollo-ink);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ctrlBtn:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-accent);
+}
+
+.ctrlPrimary {
+  background: var(--apollo-accent);
+  border-color: var(--apollo-accent);
+  color: #ffffff;
+}
+
+.ctrlPrimary:hover {
+  background: var(--apollo-accent-hover);
+  border-color: var(--apollo-accent-hover);
+  color: #ffffff;
+}
+
+/* Scenario selector strip */
+.scenarioBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.75rem 1.15rem;
+  background: var(--apollo-surface-muted);
+  border-bottom: 1px solid var(--apollo-border);
+}
+
+.scenarioTab {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.42rem 0.75rem;
+  border-radius: 9px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface);
+  color: var(--apollo-ink-muted);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.scenarioTab:hover {
+  border-color: var(--apollo-accent);
+  color: var(--apollo-ink);
+}
+
+.scenarioTabActive {
+  border-color: var(--apollo-accent);
+  background: var(--apollo-surface-elevated);
+  color: var(--apollo-ink);
+  box-shadow: 0 0 0 1px var(--apollo-accent-border);
+}
+
+.scenarioDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.dot_startup {
+  background: #a855f7;
+}
+
+.dot_warn {
+  background: #f59e0b;
+}
+
+.dot_danger {
+  background: #ef4444;
+}
+
+/* SVG Stage */
+.svgStage {
+  padding: 0.85rem 1rem 0.4rem;
+  overflow-x: auto;
+}
+
+.svg {
+  width: 100%;
+  min-width: 660px;
+  height: auto;
+  display: block;
+}
+
+.cardBox {
+  fill: var(--apollo-surface);
+  stroke: var(--apollo-border-strong);
+  stroke-width: 1.5;
+  transition: stroke 0.25s ease, fill 0.25s ease;
+}
+
+.cardBoxActive {
+  stroke: #10b981;
+  stroke-width: 2;
+}
+
+.cardBoxWarn {
+  stroke: #f59e0b;
+  stroke-width: 2;
+}
+
+.cardBoxDanger {
+  stroke: #ef4444;
+  stroke-width: 2.25;
+  animation: dangerPulse 0.85s ease-in-out infinite alternate;
+}
+
+.cardHeader {
+  fill: var(--apollo-surface-elevated);
+}
+
+.cardTitle {
+  font-family: var(--ifm-font-family-base);
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--apollo-ink);
+}
+
+.cardSub {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10.5px;
+  fill: var(--apollo-ink-subtle);
+}
+
+.probeRowRect {
+  fill: var(--apollo-surface-muted);
+  stroke: var(--apollo-border);
+  stroke-width: 1;
+  transition: stroke 0.2s ease, fill 0.2s ease;
+}
+
+.probeRowStartup {
+  stroke: rgba(168, 85, 247, 0.7);
+  fill: rgba(168, 85, 247, 0.08);
+}
+
+.probeRowPass {
+  stroke: rgba(16, 185, 129, 0.65);
+  fill: rgba(16, 185, 129, 0.08);
+}
+
+.probeRowWarn {
+  stroke: rgba(245, 158, 11, 0.8);
+  fill: rgba(245, 158, 11, 0.1);
+}
+
+.probeRowFail {
+  stroke: rgba(239, 68, 68, 0.85);
+  fill: rgba(239, 68, 68, 0.12);
+}
+
+.probeEndpoint {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 11px;
+  font-weight: 700;
+  fill: var(--apollo-ink);
+}
+
+.probeStatusText {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.wireIdle {
+  fill: none;
+  stroke: var(--apollo-ink-subtle);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+  opacity: 0.35;
+}
+
+.wireFlowGreen {
+  fill: none;
+  stroke: #10b981;
+  stroke-width: 2.5;
+  stroke-dasharray: 8 5;
+  animation: flowForward 0.9s linear infinite;
+}
+
+.wireFlowPurple {
+  fill: none;
+  stroke: #a855f7;
+  stroke-width: 2.4;
+  stroke-dasharray: 7 5;
+  animation: flowReverse 0.9s linear infinite;
+}
+
+.wireFlowAmber {
+  fill: none;
+  stroke: #f59e0b;
+  stroke-width: 2.4;
+  stroke-dasharray: 7 5;
+  animation: flowReverse 0.8s linear infinite;
+}
+
+.wireFlowRed {
+  fill: none;
+  stroke: #ef4444;
+  stroke-width: 2.5;
+  stroke-dasharray: 7 5;
+  animation: flowReverse 0.7s linear infinite;
+}
+
+.wireBlocked {
+  fill: none;
+  stroke: #ef4444;
+  stroke-width: 1.8;
+  stroke-dasharray: 4 4;
+  opacity: 0.55;
+}
+
+@keyframes flowForward {
+  from {
+    stroke-dashoffset: 26;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes flowReverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 24;
+  }
+}
+
+@keyframes dangerPulse {
+  from {
+    stroke-opacity: 0.55;
+  }
+  to {
+    stroke-opacity: 1;
+  }
+}
+
+.wireBadgeBg {
+  fill: var(--apollo-surface);
+  stroke: var(--apollo-border);
+  stroke-width: 1;
+}
+
+.wireBadgeText {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Phase scrubber dots */
+.phaseTrack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.5rem 1.15rem 0.75rem;
+}
+
+.phasePill {
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.28rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--apollo-border);
+  background: var(--apollo-surface);
+  color: var(--apollo-ink-subtle);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.phasePillActive {
+  border-color: var(--apollo-accent);
+  background: var(--apollo-accent);
+  color: #ffffff;
+}
+
+/* Telemetry strip & caption */
+.telemetry {
+  margin: 0 1.15rem 1.15rem;
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  background: var(--apollo-surface);
+  border: 1px solid var(--apollo-border);
+}
+
+.kubectlRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 0.65rem;
+  padding-bottom: 0.7rem;
+  margin-bottom: 0.7rem;
+  border-bottom: 1px dashed var(--apollo-border);
+}
+
+.statCell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.statLabel {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--apollo-ink-subtle);
+}
+
+.statValue {
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--apollo-ink);
+}
+
+.tone_ok {
+  color: #10b981;
+}
+
+.tone_warn {
+  color: #f59e0b;
+}
+
+.tone_danger {
+  color: #ef4444;
+}
+
+.tone_muted {
+  color: var(--apollo-ink-subtle);
+}
+
+.captionTitle {
+  margin: 0 0 0.2rem !important;
+  font-size: 0.94rem !important;
+  font-weight: 700;
+  color: var(--apollo-ink);
+}
+
+.captionDesc {
+  margin: 0 !important;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--apollo-ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wireFlowGreen,
+  .wireFlowPurple,
+  .wireFlowAmber,
+  .wireFlowRed,
+  .cardBoxDanger {
+    animation: none !important;
+  }
+
+  .packetDot {
+    display: none;
+  }
+}

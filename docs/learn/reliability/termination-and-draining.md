@@ -16,6 +16,8 @@ description: "Fix the async Pod termination race with preStop: sleep 5, terminat
 
 ## The race when a Pod terminates
 
+<GracefulShutdownViz />
+
 When Kubernetes deletes a Pod (for a rolling update or scale-down), **two things happen in parallel**:
 1. The control plane removes the Pod's IP from `EndpointSlice`, and `kube-proxy`/Envoy update routing rules across nodes (**takes a second or two**).
 2. `kubelet` starts shutting down the container on the worker node.

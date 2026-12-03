@@ -65,6 +65,8 @@ topologySpreadConstraints:
 
 ### Why `nodeTaintsPolicy: Honor` saves scale-out on 3-node clusters
 
+<TopologySpreadViz />
+
 Do the skew math on Apollo's 3-node `kind` cluster (`apollo11-control-plane` + `apollo11-worker` + `apollo11-worker2`):
 1. Suppose `search` scales to `2` replicas (`1` on `worker`, `1` on `worker2`), and now HPA requests a **3rd replica** (just like Stage 7!).
 2. **`control-plane` has a `NoSchedule` taint** that `search` does **not** tolerate, so `control-plane` always holds `0` `search` Pods.

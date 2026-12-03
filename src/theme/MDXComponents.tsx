@@ -10,6 +10,15 @@ import LayerStack from '@site/src/components/LayerStack';
 import ComparisonView from '@site/src/components/ComparisonView';
 import TimelineViz from '@site/src/components/TimelineViz';
 import DiagnosticTree from '@site/src/components/DiagnosticTree';
+import ProbeLifecycleViz from '@site/src/components/ProbeLifecycleViz';
+import GracefulShutdownViz from '@site/src/components/GracefulShutdownViz';
+import TraceWaterfallViz from '@site/src/components/TraceWaterfallViz';
+import RolloutViz from '@site/src/components/RolloutViz';
+import TopologySpreadViz from '@site/src/components/TopologySpreadViz';
+import StorageBindingViz from '@site/src/components/StorageBindingViz';
+import StorageClaimFlowViz from '@site/src/components/StorageClaimFlowViz';
+import ResourcePressureViz from '@site/src/components/ResourcePressureViz';
+import ServiceMonitorViz from '@site/src/components/ServiceMonitorViz';
 
 export default {
   ...MDXComponents,
@@ -24,4 +33,13 @@ export default {
   ComparisonView,
   TimelineViz,
   DiagnosticTree,
+  ProbeLifecycleViz,
+  GracefulShutdownViz,
+  TraceWaterfallViz,
+  RolloutViz,
+  TopologySpreadViz,
+  StorageBindingViz,
+  StorageClaimFlowViz,
+  ResourcePressureViz,
+  ServiceMonitorViz,
 };
