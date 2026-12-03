@@ -117,17 +117,17 @@ Ignition strips Apollo Airlines down to a single BusyBox HTTP Pod on a 3-node `k
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Why Kubernetes?](../learn/cluster/why-orchestration) | Single-host failure limits and what Kubernetes adds over Docker Compose | 20 min |
-| 2 | [Architecture and the basic flow](../learn/cluster/architecture) | Control plane (`apiserver`, `etcd`, `scheduler`, `controller-manager`) vs node (`kubelet`, runtime) | 30 min |
-| 3 | [Pods](../learn/cluster/pods) | Shared network/IPC namespace, why a Pod is not a container, and in-place container restarts | 25 min |
-| 4 | [The controller loop](../learn/cluster/controller-loop) | Level-triggered watch loops: comparing desired state (`spec`) against observed state (`status`) | 25 min |
-| 5 | [ReplicaSets](../learn/cluster/replicasets) | Maintaining N Pods via label selectors and `metadata.ownerReferences` | 25 min |
-| 6 | [Deployments](../learn/cluster/deployments) | Managing ReplicaSet revisions for rolling updates and rollbacks | 25 min |
-| 7 | [Objects and the API server](../learn/cluster/objects-and-api) | Authn, authz, admission controllers, validation, and etcd persistence before `kubectl` returns | 25 min |
+| 1 | [Why Kubernetes?](../learn/cluster/why-orchestration) | Where single-host Compose stops and what Kubernetes reconciliation adds | 15 min |
+| 2 | [Architecture and the basic flow](../learn/cluster/architecture) | Boot your 3-node `kind` cluster right away and meet the control-plane and node parts live | 20 min |
+| 3 | [Pods](../learn/cluster/pods) | Run `apollo-shell`, watch in-place container restarts, and prove bare Pods aren't self-healing | 20 min |
+| 4 | [ReplicaSets](../learn/cluster/replicasets) | Build a 3-replica set, watch replacement after delete, and quarantine a Pod by label | 20 min |
+| 5 | [Deployments](../learn/cluster/deployments) | Roll out `v1` → `v2`, stall a broken image tag safely, and roll back with `rollout undo` | 20 min |
+| 6 | [The controller loop](../learn/cluster/controller-loop) | Pause `kube-controller-manager` to prove how Kubernetes recovers from missed events | 20 min |
+| 7 | [Objects and the API server](../learn/cluster/objects-and-api) | Master `api-resources`, `explain`, `--dry-run`, `diff`, and the 4-rung evidence ladder | 20 min |
 
 ## Hands-on walkthrough & lab track
 
-Follow the [Ignition walkthrough](../ignition) from `Apollo11/stages/ignition`.
+Follow the [Ignition walkthrough](../ignition) from `Apollo11/stages/ignition` once you finish the chapters (or alongside them—Chapter 2 starts the same `kind-apollo11` cluster).
 
 <LabCard
   title="Ignition: Stand Up kind-apollo11 & Run First Pod Experiments"
@@ -142,56 +142,8 @@ Follow the [Ignition walkthrough](../ignition) from `Apollo11/stages/ignition`.
 />
 
 In the walkthrough you will:
-- **Build** the primary 3-node `kind` cluster (`kind-apollo11`: 1 control-plane + 2 workers via `stages/ignition/kind-config.yaml`), launch an imperative BusyBox HTTP Pod, and then replace it with the committed declarative manifest. (For low-RAM machines, a single-node `kind-apollo11-dev` alternative exists in `stages/ignition/kind-config-single.yaml`; do not run both clusters simultaneously because host `extraPortMappings` `30080–30084` and `30443` overlap, and note that later Stage 4 placement and Stage 7 scaling labs assume 2 worker nodes.)
-- **Inspect** the recurring troubleshooting ladder on every workload: `kubectl get`, `kubectl describe`, cluster events, container logs, and a real HTTP response.
-- **Break (Experiment 1 — container crash):** Kill the supervised HTTP process inside the Pod and observe the kubelet restart the container in place while keeping the same Pod UID.
-- **Break (Experiment 2 — bare Pod deletion):** Delete the unmanaged Pod and see that nothing recreates it until you reapply the manifest, which produces a brand-new Pod UID.
-- **Recover & verify** with `scripts/verify.sh` (14 checks), proving recovery through an HTTP response rather than object existence alone.
+- **Verify** your 3-node `kind` cluster (`kind-apollo11`: 1 control-plane + 2 workers via `stages/ignition/kind-config.yaml`) and run the declarative BusyBox HTTP Pod. (For low-RAM machines, `stages/ignition/kind-config-single.yaml` provides a single-node alternative, though Stages 4 and 7 assume 2 workers.)
+- **Inspect** the troubleshooting ladder: `kubectl get`, `kubectl describe`, cluster events, container logs, and a real HTTP response.
+- **Break & recover** both an in-place container crash and a bare Pod deletion, then pass `scripts/verify.sh` (14 checks).
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Ignition readiness check"
-  questions={[
-    {
-      question: "When you submit a Pod manifest, which component selects the target node and which pulls the image?",
-      options: [
-        "kubelet selects the node; kube-controller-manager pulls the image.",
-        "kube-scheduler selects the node; kubelet instructs containerd to pull the image and start the container.",
-        "kube-apiserver schedules the Pod and runs the container directly."
-      ],
-      answer: 1,
-      explanation: "kube-scheduler binds spec.nodeName; the kubelet on that node drives containerd to pull images and start containers."
-    },
-    {
-      question: "What happens to a bare Pod's UID when its container crashes vs. when the Pod object itself is deleted?",
-      options: [
-        "In-place container crash keeps the same Pod UID; deleting a bare Pod removes it permanently until reapplied (new UID).",
-        "Both actions assign a new Pod UID automatically.",
-        "Deleting a bare Pod triggers kubelet to recreate it with the same UID."
-      ],
-      answer: 0,
-      explanation: "kubelet restarts containers in place inside the existing Pod sandbox. Without a ReplicaSet/Deployment controller, deleting a bare Pod leaves it gone."
-    },
-    {
-      question: "When `kubectl apply -f pod.yaml` exits 0, what has actually completed?",
-      options: [
-        "The container is already running and passing readiness checks.",
-        "kube-apiserver validated, admitted, and persisted the desired object in etcd.",
-        "The image has been pulled onto all worker nodes."
-      ],
-      answer: 1,
-      explanation: "kubectl apply is asynchronous: exit 0 means etcd stored the desired state; scheduling and container startup happen next."
-    },
-    {
-      question: "A Pod is stuck in ImagePullBackOff. Which component is reporting the failure?",
-      options: [
-        "kube-scheduler",
-        "kubelet on the assigned node",
-        "etcd"
-      ],
-      answer: 1,
-      explanation: "Scheduling already succeeded; kubelet on the assigned worker node failed to pull the image via containerd."
-    }
-  ]}
-/>
+**Start reading:** [Why Kubernetes?](../learn/cluster/why-orchestration).

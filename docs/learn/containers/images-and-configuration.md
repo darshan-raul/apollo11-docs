@@ -1,78 +1,68 @@
 ---
 title: "Images and runtime configuration"
-description: "Build-time vs runtime boundaries in Apollo11 Dockerfiles, .dockerignore build context, layer caching, Vite build args, and Compose .env substitution."
+description: "Prove build-time ARG vs runtime ENV yourself, read Apollo's Dockerfiles and .dockerignore boundaries, avoid the Vite build-time trap, and see how Compose injects .env."
 ---
 
 # Images and runtime configuration
 
 *Launchpad*
 
-:::info[What you will learn]
-- Separate immutable image contents (`Dockerfile` `COPY`/`RUN`) from per-environment runtime inputs (`environment:`, `.env`, mounted files).
-- Read Apollo's actual Launchpad and Stage 5 Dockerfiles, explain `.dockerignore` build-context filtering, and predict layer cache invalidation.
-- Explain why `frontend/Dockerfile` bakes `ARG VITE_*` URLs into compiled JavaScript at build time while Go/Python backends read `ENV` variables at container startup.
-- Diagnose why editing `.env` leaves a running container unchanged until Compose recreates it.
+:::info[What you will build and learn]
+- Separate what gets baked at **build time** (`Dockerfile`) from what gets injected at **run time** (`-e`, `.env`, Compose `environment:`).
+- Prove the difference between `ARG` and `ENV` in a 30-second container build.
+- Read Apollo's real `.dockerignore` and multi-stage Dockerfiles—and understand why `VITE_*` frontend URLs must be rebuilt rather than passed at runtime.
+- Know why editing `.env` leaves running containers unchanged until Compose recreates them.
 :::
 
-## Separating immutable application artifacts from per-environment settings
+## The rule: bake code, inject config
 
-If you hard-code a database password or host URL inside an image, that image works in only one environment and exposes credentials to anyone who can pull or run `docker history` on it. Conversely, if an image lacks its runtime binary, dependencies, or CA certificates, it cannot boot anywhere.
+If you bake a database password or a service URL into an image, that image works in only one environment and leaks credentials to anyone who pulls it or inspects `docker history`. The clean rule is: **bake code and dependencies once at build time; inject environment-specific settings at run time.**
 
-The engineering boundary splits inputs into two phases:
-
-- **Build time (`docker build`):** Assembles the application code, language dependencies, system certificates, non-root user, and entrypoint binary into one immutable digest (`sha256:...`).
-- **Run time (`docker run` / `docker compose up`):** Injects environment-specific URLs, credentials, ports, and feature flags when starting a container from that exact image.
-
-<ComparisonView
-  title="Build-Time Artifacts vs. Run-Time Environment Injection"
-  subtitle="One immutable apollo11/booking@sha256 image runs unchanged from Launchpad Compose through Stage 5 prod—only injected configuration changes."
-  left={{
-    title: "Build Time (Once per Release)",
-    badge: "docker build",
-    tone: "control",
-    summary: "Everything baked into immutable OCI layers shared identically across every cluster.",
-    points: [
-      {label: "Inputs", value: "Source code (.dockerignore filtered), locked deps, pinned base image"},
-      {label: "Output", value: "Immutable image digest (apollo11/booking@sha256:...)"},
-      {label: "React trap", value: "Vite VITE_* vars bake into JS bundles at build time—never use for runtime secrets"}
-    ],
-    verdict: "Never bake environment URLs, passwords, or JWT_SECRET into image layers"
-  }}
-  right={{
-    title: "Run Time (Per Environment)",
-    badge: "env / ConfigMap / Secret",
-    tone: "data",
-    summary: "Injected into container environ when the container starts—without rebuilding the image.",
-    points: [
-      {label: "Launchpad Compose", value: "booking-db:5432 + .env secrets"},
-      {label: "Stage 5 Staging", value: "apollo-airlines-staging-apps ConfigMap + Secret"},
-      {label: "Stage 5 Prod", value: "apollo-airlines-prod-apps ConfigMap + Secret"}
-    ],
-    verdict: "Same image digest promoted across environments; only runtime bindings change"
-  }}
-/>
-
-| Input | Phase | Reason |
+| Input | Phase | Why |
 |---|---|---|
-| Compiled binary, Python packages, `ca-certificates` | **Build time** (image) | Identical across every environment |
-| Default listening port (`EXPOSE` / default `PORT`) | **Build time** (overridable default) | Sensible fallback; runtime `ENV` can override |
-| `DATABASE_URL`, `FLIGHT_SERVICE_URL`, `REDIS_URL` | **Run time** (`environment:` / `ConfigMap`) | Service hostnames differ across Compose and Kubernetes namespaces |
-| `JWT_SECRET`, `POSTGRES_PASSWORD` | **Run time** (`.env` / Kubernetes `Secret`) | Never baked into pullable OCI layers |
-| Compiled SPA API endpoints (`VITE_*`) | **Build time** (`ARG`) in Vite SPAs | Bundled into static `.js` files by `npm run build` |
+| Compiled binary, Python packages, `ca-certificates` | **Build time** (`Dockerfile`) | Same across your laptop, CI, and every cluster |
+| Default listening port (`EXPOSE` / default `PORT`) | **Build time** (overridable default) | Sensible fallback; runtime env can override |
+| `DATABASE_URL`, `FLIGHT_SERVICE_URL`, `REDIS_URL` | **Run time** (`environment:` / `ConfigMap`) | Service addresses differ between Compose and Kubernetes |
+| `JWT_SECRET`, `POSTGRES_PASSWORD` | **Run time** (`.env` / `Secret`) | Never baked into pullable image layers |
+| Compiled SPA endpoints (`VITE_*`) | **Build time** (`ARG`) in Vite SPAs | Bundled straight into static `.js` files by `npm run build` |
 
-## Reading Apollo's real Dockerfiles and build context
+## Step 1: Prove build-time `ARG` vs. run-time `ENV` yourself
 
-Before Docker runs line 1 of a `Dockerfile`, the CLI packs the **build context** directory (for example, `./code/booking`) into a tar stream and sends it to the Docker daemon. Every `.dockerignore` file in `stages/launchpad/code/*/.dockerignore` trims this tar context so local secrets and build artifacts never leak into layers or slow down builds:
+You do not need the Apollo repo yet. Create a tiny test image in `/tmp/config-lab` with one build-time `ARG` and one run-time `ENV`:
+
+```bash
+mkdir -p /tmp/config-lab && cd /tmp/config-lab
+cat <<'EOF' > Dockerfile
+FROM alpine:3.20
+ARG BAKED_ENV=dev
+RUN echo "$BAKED_ENV" > /baked.txt
+ENV APP_MODE=default
+CMD ["sh", "-c", "echo baked=$(cat /baked.txt) runtime=$APP_MODE"]
+EOF
+```
+
+Build the image with `--build-arg BAKED_ENV=staging`, then run it twice:
+
+```bash
+docker build --build-arg BAKED_ENV=staging -t config-lab:v1 .
+docker run --rm -e APP_MODE=prod config-lab:v1
+docker run --rm -e BAKED_ENV=prod -e APP_MODE=prod config-lab:v1
+```
 
 ```text
-# stages/launchpad/code/booking/.dockerignore
-.git
-.gitignore
-Dockerfile
-README.md
-*.log
-.env
+baked=staging runtime=prod
+baked=staging runtime=prod
 ```
+
+Notice what happened on the second run: passing `-e BAKED_ENV=prod` at runtime did **nothing** to `/baked.txt`. `ARG` only existed while `docker build` ran. `ENV` (`APP_MODE`) persisted into the container environment so `-e APP_MODE=prod` overrode it cleanly without rebuilding the image.
+
+## Step 2: See how Apollo structures real Dockerfiles
+
+Now look at how Apollo applies this exact split across its services in `stages/launchpad/code/`.
+
+### 1. Keep local junk and secrets out with `.dockerignore`
+
+Before Docker runs line 1 of a `Dockerfile`, it packages the build context directory (such as `./code/booking`) and sends it to the Docker daemon. Without `.dockerignore`, `COPY . .` can sweep local `.env` secrets or gigabytes of `node_modules` into the image:
 
 ```text
 # stages/launchpad/code/frontend/.dockerignore
@@ -89,107 +79,43 @@ README.md
 .env.local
 ```
 
-Without `.dockerignore`, `COPY . .` would copy host `.env` files into image layers and force Docker to send hundreds of megabytes of host `node_modules` to the daemon on every build.
-
-### Multi-stage Go build and layer caching (`booking/Dockerfile`)
-
-Here is Apollo's actual `stages/launchpad/code/booking/Dockerfile`:
+### 2. Multi-stage builds and layer caching (`booking/Dockerfile` & `identity/Dockerfile`)
 
 ```dockerfile
+# stages/launchpad/code/booking/Dockerfile
 FROM golang:1.22-alpine AS builder
-
 WORKDIR /app
-
 COPY go.mod go.sum ./
 RUN go mod download
-
 COPY . .
-
 RUN CGO_ENABLED=0 GOOS=linux go build -o /booking-service
 
 FROM alpine:3.19
-
 RUN apk --no-cache add ca-certificates \
     && addgroup -S apollo \
     && adduser -S -G apollo apollo
-
 WORKDIR /app
-
 COPY --from=builder --chown=apollo:apollo /booking-service /app/booking-service
-
 ENV DATABASE_URL=postgresql://postgres:postgres@booking-db:5432/booking
-
 EXPOSE 8082
-
 USER apollo
-
 CMD ["/app/booking-service"]
 ```
 
-Notice four deliberate design choices:
+Three habits to copy in your own Dockerfiles:
+- **Copy dependency manifests before source code:** `COPY go.mod go.sum ./` + `RUN go mod download` sits above `COPY . .`. When you edit Go source files, Docker reuses the cached dependency layer instead of re-downloading modules on every build. (Once any line misses cache, every line below it rebuilds.)
+- **Use multi-stage builds:** Stage 1 (`golang:1.22-alpine`) compiles the binary; Stage 2 (`alpine:3.19`) copies only `/booking-service`, leaving the Go compiler and source files behind.
+- **Avoid hardcoding credentials in `ENV`:** Launchpad sets a local fallback `DATABASE_URL` in `booking/Dockerfile` and overrides it from `.env` in `docker-compose.yml`—later stages remove `ENV DATABASE_URL` from the Dockerfile completely.
 
-1. **Cache ordering:** `COPY go.mod go.sum ./` and `RUN go mod download` precede `COPY . .`. Docker hashes each instruction and its input files; editing `main.go` invalidates `COPY . .` and `go build`, while reusing the cached `go mod download` layer. Once any step misses cache, **every subsequent step in that stage rebuilds**.
-2. **Multi-stage isolation:** Stage 1 (`golang:1.22-alpine`) compiles a static binary (`CGO_ENABLED=0`). Stage 2 (`alpine:3.19`) copies only `/booking-service`, leaving the Go compiler and source tree behind—shrinking image size and attack surface.
-3. **Non-root identity:** Stage 2 creates `apollo` and sets `USER apollo`.
-4. **Why `ENV DATABASE_URL` in Launchpad is only a fallback:** `stages/launchpad/docker-compose.yml` overrides `DATABASE_URL` at runtime from `.env` (`POSTGRES_USER`/`POSTGRES_PASSWORD`). Putting credentials in `ENV` inside a Dockerfile is discouraged; **Stages 5–7 remove `ENV DATABASE_URL` entirely** from `booking/Dockerfile` and `flight/Dockerfile`.
+Python's `identity/Dockerfile` uses the same dependency-first caching (`COPY requirements.txt .` before `COPY --chown=apollo:apollo . .`) and sets `PYTHONUNBUFFERED=1` so logs stream straight to `docker compose logs` instead of buffering in Python.
 
-### Python runtime image (`identity/Dockerfile`)
+### 3. The Vite build-time trap (`frontend/Dockerfile`)
 
-```dockerfile
-# stages/launchpad/code/identity/Dockerfile
-FROM python:3.12-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-
-WORKDIR /app
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-RUN addgroup --system apollo \
-    && adduser --system --ingroup apollo --no-create-home apollo
-
-COPY --chown=apollo:apollo . .
-
-EXPOSE 8080
-
-USER apollo
-
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
-```
-
-`COPY requirements.txt .` + `pip install --no-cache-dir` follows the same least-frequently-changed cache ordering, while `PYTHONUNBUFFERED=1` ensures logs stream immediately to stdout for `docker compose logs` and Kubernetes log collectors.
-
-### How Apollo images harden from Launchpad to Stages 5–7
-
-Stages 1–4 use floating minor/patch tags (`golang:1.22-alpine`, `alpine:3.19`, `python:3.12-slim`, `node:20-alpine`, `nginx:alpine`) and named users (`USER apollo`, `USER nginx`). Starting in Stage 5 (`stages/stage5/code/`), Dockerfiles pin exact patch versions, run `apk upgrade --no-cache` at build time, and switch to **numeric UIDs** (`USER 10001:10001` for backends, `USER 101:101` for `frontend`) so Kubernetes `runAsNonRoot: true` can verify non-root identity directly without `/etc/passwd` lookups:
+Apollo's React UI shows why the `ARG` vs. `ENV` experiment from Step 1 matters in real life:
 
 ```dockerfile
-# stages/stage5/code/booking/Dockerfile (Stage 2 excerpt)
-FROM alpine:3.24.2
-
-RUN apk upgrade --no-cache && apk --no-cache add ca-certificates \
-    && addgroup -S -g 10001 apollo \
-    && adduser -S -D -H -u 10001 -G apollo apollo
-
-WORKDIR /app
-COPY --from=builder --chown=10001:10001 /booking-service /app/booking-service
-EXPOSE 8082
-USER 10001:10001
-CMD ["/app/booking-service"]
-```
-
-For production/CI repeatability, tags like `:latest` can move over time; GHCR publishes immutable commit tags (`ghcr.io/darshan-raul/apollo11/stage5/booking:sha-<commit>`) backed by content-addressable `sha256` digests.
-
-## Build-time `ARG` versus runtime `ENV`: Apollo's frontend trap
-
-`ARG` exists **only during `docker build`**; `ENV` persists into the image config JSON and running container environment. Apollo's `stages/launchpad/code/frontend/Dockerfile` demonstrates why this distinction causes real bugs:
-
-```dockerfile
-# Stage 1: Build React app
+# stages/launchpad/code/frontend/Dockerfile
 FROM node:20-alpine AS builder
-
 ARG VITE_IDENTITY_URL
 ARG VITE_FLIGHT_URL
 ARG VITE_BOOKING_URL
@@ -201,55 +127,31 @@ ENV VITE_BOOKING_URL=$VITE_BOOKING_URL
 ENV VITE_SEARCH_URL=$VITE_SEARCH_URL
 
 WORKDIR /app
-
-COPY package.json ./
-COPY package-lock.json ./
+COPY package.json package-lock.json ./
 RUN npm ci
-
 COPY . .
 RUN npm run build
 
-# Stage 2: Serve with NGINX
 FROM nginx:alpine
-
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/nginx.conf
-
 RUN chown -R nginx:nginx /usr/share/nginx/html
-
 EXPOSE 3000
-
 USER nginx
-
 CMD ["nginx", "-g", "daemon off;"]
 ```
 
-When `RUN npm run build` runs during `docker build`, Vite inlines `VITE_IDENTITY_URL`, `VITE_FLIGHT_URL`, `VITE_BOOKING_URL`, and `VITE_SEARCH_URL` directly as string literals inside `/app/dist/assets/*.js`. By the time NGINX starts in Stage 2, Node is gone and the JavaScript bundle is static text. Passing `-e VITE_BOOKING_URL=http://booking.apollo.local` at container startup **has zero effect**—which is why Stage 2 and Stage 5 rebuild `frontend` with different `--build-arg` values when switching between NodePort, Ingress, and Gateway hostnames.
+When `RUN npm run build` runs, Vite replaces `VITE_*` variables with literal strings inside `/app/dist/assets/*.js`. By the time NGINX starts in Stage 2, Node is gone and the JavaScript bundle is static text. Passing `-e VITE_BOOKING_URL=...` at runtime has **zero effect**—to point the browser at a new URL (like an Ingress hostname in Stage 2), you have to rebuild `frontend` with new `--build-arg` values. Never put secrets in `VITE_*`: they are shipped to every visitor's browser.
 
-| Property | `ARG` | `ENV` |
-|---|---|---|
-| Lifetime | Build steps inside that stage only | Persisted in OCI config JSON and running containers |
-| Supplied via | `docker build --build-arg` / Compose `args:` | `ENV` in Dockerfile, `-e`, Compose `environment:` / `.env` |
-| Secret safety | **Unsafe:** visible in `docker history` / build metadata | **Unsafe if set in `Dockerfile`**; inject at runtime only |
+## Step 3: How Launchpad injects runtime config (`.env`)
 
-## How Compose delivers runtime configuration
-
-`stages/launchpad/.env.example` defines the required runtime variables (copied to git-ignored `.env`):
-
-```dotenv
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=apollo_local_postgres
-JWT_SECRET=replace-with-a-long-random-development-secret
-```
-
-`stages/launchpad/docker-compose.yml` combines build-time `args:` for `frontend` with fail-fast runtime `${VAR:?error}` interpolation for backends:
+In `stages/launchpad/`, secrets live in a git-ignored `.env` file copied from `.env.example` (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `JWT_SECRET`). `docker-compose.yml` wires both build-time `args:` for `frontend` and fail-fast runtime `environment:` variables for backends:
 
 ```yaml
 # stages/launchpad/docker-compose.yml (excerpts)
   frontend:
     build:
       context: ./code/frontend
-      dockerfile: Dockerfile
       args:
         VITE_IDENTITY_URL: http://localhost:8080
         VITE_FLIGHT_URL: http://localhost:8081
@@ -261,119 +163,79 @@ JWT_SECRET=replace-with-a-long-random-development-secret
   booking:
     build:
       context: ./code/booking
-      dockerfile: Dockerfile
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:?Copy .env.example to .env}:${POSTGRES_PASSWORD:?Copy .env.example to .env}@booking-db:5432/booking
       FLIGHT_SERVICE_URL: http://flight:8081
-      IDENTITY_SERVICE_URL: http://identity:8080
-      NOTIFICATION_SERVICE_URL: http://notification:8084
       JWT_SECRET: ${JWT_SECRET:?Copy .env.example to .env}
       PORT: "8082"
 ```
 
-### What image and Dockerfile directives do NOT do
+The `${VAR:?message}` syntax stops Compose immediately with a clear error if `.env` is missing, rather than booting with empty passwords. Just remember: **processes read environment variables once when they start.** If you edit `.env` while containers are running, nothing changes until you run `docker compose up -d` so Compose recreates the affected containers.
 
-- **`EXPOSE 8082` does NOT publish a port or open a firewall.** It is OCI metadata only; host port mapping requires `ports:` / `-p`.
-- **`ARG` does NOT hide build arguments.** Any `ARG` used in a `RUN` command or `ENV` becomes visible in `docker history` and intermediate layer metadata.
-- **Editing `.env` does NOT mutate a running process.** Linux processes read `environ` at `execve` startup; Compose only injects new values when it replaces the container (`docker compose up -d`).
-- **Runtime `environment:` does NOT recompile static frontend assets.** Changing `VITE_*` requires rebuilding `frontend` (`docker compose build frontend`).
+## Quick troubleshooting & common traps
 
-## Inspect, break, and recover: configuration propagation in Launchpad
+| Symptom / Trap | Cause | Fix |
+|---|---|---|
+| Browser still calls `localhost:8082` after changing frontend env | `VITE_*` was compiled into static `.js` at build time | Pass updated `args:` and rebuild (`docker compose up -d --build frontend`) |
+| `Copy .env.example to .env` error on `docker compose up` | Missing `.env` file in `stages/launchpad/` | `cp .env.example .env` before starting Compose |
+| Edited `.env` ignored by running container | Running processes keep their startup environment in RAM | Run `docker compose up -d` so Compose recreates changed services |
+| `EXPOSE 8082` did not open port `8082` on your laptop | `EXPOSE` is documentation/metadata only | Add `ports: ["8082:8082"]` (or `-p 8082:8082`) |
+| `docker build` sends huge `node_modules` or `.env` | Missing `.dockerignore` entries | Add `node_modules`, `dist`, `.git`, `.env` to `.dockerignore` |
 
-### 1. Inspect build history and resolved Compose config
+## Under the hood (optional)
 
-From `Apollo11/stages/launchpad/`:
+<details>
+<summary>Under the hood (optional): ARG visibility in docker history and numeric UIDs for Kubernetes</summary>
 
-```bash
-docker compose config --services
-docker history launchpad-booking | head -n 6
-docker compose exec frontend sh -c 'grep -o "http://localhost:808[0-9]" /usr/share/nginx/html/assets/*.js | sort -u'
-```
+1. **Why `ARG` is not secret-safe:** Any `ARG` referenced in a `RUN` command or promoted to `ENV` is recorded in image build metadata and visible via `docker history --no-trunc <image>`. Always pass runtime secrets via `.env` / Kubernetes `Secret` (or BuildKit `--mount=type=secret` for build-time tokens).
+2. **How Apollo images evolve for Kubernetes (Stages 5–7):** Launchpad uses named users (`USER apollo`, `USER nginx`). Starting in Stage 5, Apollo Dockerfiles pin exact Alpine/Python patch versions and switch to numeric UIDs (`USER 10001:10001` for backends, `USER 101:101` for `frontend`) so Kubernetes `runAsNonRoot: true` can verify non-root identity directly without `/etc/passwd` lookups.
 
-Expected output excerpt:
-
-```text
-http://localhost:8080
-http://localhost:8081
-http://localhost:8082
-http://localhost:8083
-```
-
-Notice those four URLs live inside the static `.js` file on disk—not in `frontend`'s process environment.
-
-### 2. Break: edit `.env` without recreating the container (and inspect a bad `PORT` or `FLIGHT_SERVICE_URL` trap)
-
-Suppose you verify `booking`'s current `JWT_SECRET` length or `FLIGHT_SERVICE_URL` inside the running container:
-
-```bash
-docker compose exec booking env | grep -E 'PORT=|FLIGHT_SERVICE_URL='
-```
-
-```text
-PORT=8082
-FLIGHT_SERVICE_URL=http://flight:8081
-```
-
-If you change `JWT_SECRET` in `.env` (or edit `FLIGHT_SERVICE_URL` in `docker-compose.yml`) **without** running `docker compose up -d`, the already-running `launchpad-booking-1` process keeps its old startup `environ` in RAM—causing token verification mismatches if `identity` was recreated with the new `.env` while `booking` was not.
-
-### 3. Recover and prove the updated runtime state
-
-Running `docker compose up -d` detects the changed config hash on affected services, removes old containers, and starts replacement containers with the updated environment:
-
-```bash
-docker compose up -d
-docker compose ps booking identity
-curl -i http://localhost:8082/readyz
-```
-
-```text
-HTTP/1.1 200 OK
-Content-Type: application/json; charset=utf-8
-{"status":"ok"}
-```
-
-## Troubleshooting image build and config drift
-
-| Symptom | Likely cause | Diagnostic command | Fix |
-|---|---|---|---|
-| Browser still dials `localhost:8082` after changing frontend env | `VITE_*` was baked at `docker build` time | `docker compose exec frontend grep -rn "localhost:8082" /usr/share/nginx/html/` | Rebuild `frontend` with updated `--build-arg` / `args:` |
-| `Copy .env.example to .env` error on `docker compose up` | Missing `.env` file in `stages/launchpad/` | `ls -la stages/launchpad/.env` | `cp .env.example .env` before `docker compose up` |
-| Edited `.env` ignored by running container | Process read `environ` once at container start | `docker compose exec <svc> env` | Run `docker compose up -d` to recreate affected containers |
-| `docker build` transfers gigabytes of `node_modules` | Missing or bypassed `.dockerignore` | `cat code/frontend/.dockerignore` | Exclude `node_modules`, `dist`, `.git`, `.env` in `.dockerignore` |
-
-## Common misconceptions
-
-- **"A secret inside a private image is safe."** Every registry pull, CI runner cache, and `docker history` call receives those layers until every old digest is purged.
-- **"`EXPOSE 8082` opens port 8082 on my laptop."** `EXPOSE` is metadata inside the OCI config JSON; only `ports:` (`-p`) programs host port forwarding.
-- **"Editing `.env` updates running containers live."** Compose must replace the container (`docker compose up -d`) for the new process to receive updated environment variables.
-- **"`ARG` values disappear completely after the build."** Values embedded into `ENV`, files, or `RUN` shell history remain inspectable via `docker history`.
+</details>
 
 ## Check your understanding
 
-<details>
-<summary>Why does <code>stages/launchpad/code/booking/Dockerfile</code> copy <code>go.mod</code> and <code>go.sum</code> before <code>COPY . .</code>?</summary>
+<KnowledgeCheck
+  title="Check your understanding: images and runtime configuration"
+  questions={[
+    {
+      question: "Why does stages/launchpad/code/booking/Dockerfile copy go.mod and go.sum before COPY . .?",
+      options: [
+        "Go refuses to compile if go.mod is copied at the end.",
+        "So Docker caches the go mod download layer and skips re-downloading modules when only Go source files change.",
+        "To prevent go.mod from being included in the final image."
+      ],
+      answer: 1,
+      explanation: "Docker invalidates layer cache from the first changed instruction downward. Putting go.mod + go mod download first keeps dependency downloads cached across code edits."
+    },
+    {
+      question: "You add VITE_BOOKING_URL=http://booking.example.com under environment: in docker-compose.yml and restart frontend. Why does the browser still call localhost:8082?",
+      options: [
+        "VITE_* values are compiled into static JavaScript during npm run build inside Dockerfile, not read by NGINX at runtime.",
+        "NGINX caches environment variables for 24 hours.",
+        "You forgot to add EXPOSE 8082 to frontend/Dockerfile."
+      ],
+      answer: 0,
+      explanation: "Vite bakes VITE_* values as literal strings during docker build. You must pass updated build args: and rebuild the frontend image."
+    },
+    {
+      question: "You change JWT_SECRET in .env while Launchpad is running, without running docker compose up -d. What happens?",
+      options: [
+        "Running containers reload .env automatically on the next HTTP request.",
+        "Running containers keep the old JWT_SECRET in memory until Compose recreates them.",
+        "Docker Compose immediately stops all containers."
+      ],
+      answer: 1,
+      explanation: "Processes read environment variables once at startup. Run docker compose up -d so Compose detects the changed config and replaces affected containers."
+    }
+  ]}
+/>
 
-So Docker caches the `go mod download` layer across Go source edits. As long as `go.mod` and `go.sum` do not change, Docker skips re-downloading modules and invalidates cache only at `COPY . .`.
-</details>
+## Clean up & where this leads
 
-<details>
-<summary>You update <code>VITE_BOOKING_URL</code> in <code>environment:</code> and run <code>docker compose up -d frontend</code>, yet the browser still calls <code>http://localhost:8082</code>. Why?</summary>
+Remove the temporary `config-lab` files and image:
 
-Vite inlines `VITE_*` variables into static JavaScript during `RUN npm run build` inside `frontend/Dockerfile`. Runtime environment variables inside the NGINX stage are never read by the compiled `.js` bundle; you must pass new `args:` and rebuild the `frontend` image.
-</details>
+```bash
+docker rmi config-lab:v1 && rm -rf /tmp/config-lab
+```
 
-<details>
-<summary>What breaks if you omit <code>.env</code> from <code>.dockerignore</code> and run <code>COPY . .</code> in <code>identity/Dockerfile</code>?</summary>
-
-The local `.env` file is copied into the build context and baked directly into an immutable OCI layer, leaking development credentials into the image.
-</details>
-
-<details>
-<summary>Why do Stages 5–7 change <code>USER apollo</code> to <code>USER 10001:10001</code>?</summary>
-
-Kubernetes `runAsNonRoot: true` checks the image's numeric UID before starting the container and rejects string usernames unless a numeric UID is resolved or overridden in `securityContext`.
-</details>
-
-## Where this leads
-
-Now that images carry code and Compose delivers runtime URLs, containers need to reach each other—and your browser needs to reach both the SPA and APIs. Next, [Networks and clients](./networks-and-clients) examines Linux `net` namespaces, Docker's embedded DNS at `127.0.0.11`, and why `localhost` means two completely different endpoints depending on who sends the request. Later, [ConfigMaps and Secrets](../workloads/configmaps-and-secrets) replaces `.env` with Kubernetes `ConfigMap` and `Secret` objects.
+Next, [Networks and clients](./networks-and-clients) shows why `localhost:8081` works from your laptop browser while `booking` must dial `http://flight:8081` inside Docker's network.

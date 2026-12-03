@@ -1,316 +1,155 @@
 ---
 title: Process, image, and container
-description: "How OCI images, OverlayFS layers, Linux namespaces, cgroups v2, and container lifecycle states work under the hood on Apollo's booking service."
+description: "Run your first container, build a small image from scratch, and prove how images, containers, and processes behave differently through hands-on experiments."
 ---
 
 # Process, image, and container
 
 *Launchpad*
 
-:::info[What you will learn]
-- Separate an **image** (immutable OCI layers and config), a **container** (runtime metadata plus a private OverlayFS writable layer), and a **process** (live OS execution state in RAM).
-- Identify the Linux kernel primitives behind a container: seven **namespaces** (`/proc/<pid>/ns/*`) and **cgroups v2** resource limits (`/sys/fs/cgroup/`).
-- Predict what survives `docker compose stop`, `docker compose rm`, and `docker build`, and why rebuilding an image leaves existing containers on the old digest.
-- Inspect, break, and recover Apollo's `booking` container and diagnose `Exited (137)` versus stale-image failures.
+:::info[What you will build and learn]
+- Run a container from scratch and see what makes it different from a VM (namespaces and resource caps).
+- Build and run your own tiny `hello-apollo` container image from a 2-line `Dockerfile`.
+- Prove the difference between an **image**, a **container**, and a **process** through three quick experiments (stop vs. remove, rebuild vs. recreate, and memory limit `Exit 137`).
+- Connect that mental model to Apollo Airlines' `booking` service.
 :::
 
-## Why identical application code breaks across machines
+## Why we need containers (in 30 seconds)
 
-A compiled or interpreted program never runs in a vacuum. Apollo's `identity` service needs Python 3.12, `fastapi`, `uvicorn`, `psycopg2`, and system CA certificates; `booking` needs `ca-certificates` and a Linux `amd64`/`arm64` runtime environment; `frontend` needs NGINX with matching configuration paths. When one laptop has Python 3.11, another has macOS system libraries, and a server lacks `ca-certificates`, the same source tree produces three different behaviors.
+A program never runs alone. Apollo's `identity` service needs Python 3.12 and `fastapi`, `booking` needs `ca-certificates` on Linux, and `frontend` needs NGINX. When one laptop has Python 3.11, another runs macOS libraries, and a server is missing system certificates, the same source code breaks in three different ways. Containers solve this by bundling the program and its user-space dependencies into one portable **image** and running it inside an isolated Linux process.
 
-<ArchitectureCanvas
-  title="Why 'Works on My Machine' Happens Without Container Images"
-  subtitle="Identical application source runs differently when each host provides its own language runtime, shared libraries, and OS rootfs."
-  zones={[
-    {
-      id: "laptop-you",
-      title: "Your laptop",
-      subtitle: "Linux / Docker VM",
-      tone: "worker",
-      items: [
-        {
-          id: "you-app",
-          name: "App + Python 3.12",
-          badge: "Passes",
-          sublabel: "libssl 3.0 · CA bundle",
-          tone: "workload",
-          detail: "Matches local dependencies; TLS and bytecode target succeed as developed.",
-        },
-      ],
-    },
-    {
-      id: "laptop-peer",
-      title: "Teammate laptop",
-      subtitle: "Ubuntu 22.04",
-      tone: "warn",
-      items: [
-        {
-          id: "peer-app",
-          name: "App + Python 3.11",
-          badge: "Version drift",
-          sublabel: "libssl 1.1",
-          tone: "warn",
-          detail: "Older Python standard library & libssl 1.1 surface subtle compatibility bugs.",
-        },
-      ],
-    },
-    {
-      id: "prod-server",
-      title: "Target server",
-      subtitle: "Debian 12 host",
-      tone: "warn",
-      items: [
-        {
-          id: "srv-app",
-          name: "App + missing runtime",
-          badge: "Broken on boot",
-          sublabel: "libssl 3.0 · runtime absent",
-          tone: "danger",
-          detail: "Missing expected interpreter or system CA package causes immediate startup failure.",
-        },
-      ],
-    },
-  ]}
-/>
+## Step 1: Run a container and see what it actually is
 
-Containers solve dependency drift by packaging the user-space filesystem (binaries, shared libraries, certificates, default entrypoint) into one immutable **image** and executing it on a shared Linux kernel inside kernel-enforced boundaries. Early confusion happens when three distinct concepts get called "the container": the **image** on disk, the **container** object + writable filesystem layer, and the **process** running in RAM.
-
-## Process, image, and container: three separate artifacts
-
-An OCI-compliant container image (such as `apollo11/booking:latest`) consists of three stored artifacts:
-
-1. **Compressed read-only layer tarballs:** Each filesystem-mutating instruction in a `Dockerfile` (`FROM`, `RUN`, `COPY`) produces an immutable layer identified by a content-addressable `sha256` digest.
-2. **Image config JSON:** Records runtime defaults (`Cmd`, `Entrypoint`, `Env`, `User`, `WorkingDir`, `ExposedPorts`) and the ordered list of layer `diff_ids`.
-3. **Image manifest:** Binds the config JSON and layer blobs together under a single immutable manifest digest (`sha256:...`).
-
-When Docker (`containerd` + `runc`) creates a container from that image, it does **not** copy the image layers. Instead, the kernel mounts an **OverlayFS** union filesystem combining:
-
-- **`lowerdir`:** The stacked, read-only image layers (shared across every container started from that image).
-- **`upperdir`:** One empty, private writable directory allocated for this specific container.
-- **`workdir`:** An internal scratch directory required by OverlayFS for atomic file moves.
-- **`merged`:** The unified directory tree mounted as `/` inside the container.
-
-<LayerStack
-  title="OverlayFS Union Mount: Shared Image Layers + Private Container upperdir"
-  subtitle="Docker does not copy image files when creating containers—all containers share lowerdir layers and write only to their own upperdir."
-  direction="top-down"
-  layers={[
-    {
-      id: "upper",
-      name: "Container Writable Layer (upperdir)",
-      badge: "Per-container · RW",
-      sublabel: "Copy-on-write edits + whiteout markers",
-      tone: "warn",
-      items: ["Container A upperdir", "Container B upperdir"],
-      detail: "Reads check upperdir first, then fall through to lowerdir. Modifying an image file copies it into upperdir; deleting an image file creates a zero-byte whiteout marker. Deleted permanently on docker rm."
-    },
-    {
-      id: "l3",
-      name: "Image Layer 3 · Application Binary",
-      badge: "Read-only (lowerdir)",
-      sublabel: "COPY --from=builder /app/booking-service",
-      tone: "workload",
-      detail: "Immutable application layer built from Go/Python source. Rebuilding creates a new layer digest; existing containers stay bound to the old digest until recreated."
-    },
-    {
-      id: "l2",
-      name: "Image Layer 2 · Dependencies & Runtime User",
-      badge: "Read-only (lowerdir)",
-      sublabel: "ca-certificates + USER apollo",
-      tone: "control",
-      detail: "Intermediate layer shared across containers using the same base dependency stage."
-    },
-    {
-      id: "l1",
-      name: "Image Layer 1 · Base OS Rootfs",
-      badge: "Read-only (lowerdir)",
-      sublabel: "alpine:3.19 / python:3.12-slim",
-      tone: "data",
-      detail: "Stored once in containerd/Docker's content store regardless of whether 1 or 100 containers run from it."
-    }
-  ]}
-/>
-
-Reads traverse `upperdir` first, then `lowerdir` top-to-bottom. Writes go exclusively to `upperdir` (*copy-on-write*): modifying a file from the image copies it up into `upperdir`, and deleting an image file creates a zero-byte *whiteout* marker in `upperdir`. The shared image layers remain untouched.
-
-| Artifact | Where it lives | What destroys it | What it does NOT do |
-|---|---|---|---|
-| **Image** | Local `containerd`/Docker content store or OCI registry | `docker rmi` / image prune | Does not execute code, allocate RAM, or auto-update running containers when rebuilt |
-| **Container** | Runtime metadata + OverlayFS `upperdir` on host disk | `docker rm` / `docker compose down` | Does not guarantee a running process (`Created` and `Exited` containers still exist on disk) |
-| **Process** | Host kernel process table, CPU registers, and RAM | Process exit, `SIGKILL`, or host reboot | Does not persist files written only to RAM/process heap or survive container removal |
-
-## How the Linux kernel builds container isolation: namespaces and cgroups v2
-
-A virtual machine emulates hardware through a hypervisor and boots a separate guest kernel per VM. A container runs no guest kernel: PID 1 inside `booking` is an ordinary Linux process scheduled by the **same host kernel** as every other container and host daemon.
-
-<ComparisonView
-  title="Virtual Machines vs. Linux Containers"
-  subtitle="Containers run directly on the host Linux kernel—isolated by namespaces and cgroups v2 rather than a hypervisor and guest OS."
-  left={{
-    title: "Virtual Machines",
-    badge: "Hardware Virtualization",
-    tone: "warn",
-    summary: "Each VM boots a complete guest kernel and OS on virtualized hardware via a hypervisor.",
-    points: [
-      {label: "Kernel boundary", value: "Separate guest kernel per VM (strongest isolation)"},
-      {label: "Boot & footprint", value: "Seconds to minutes · GBs of RAM/disk per guest OS"},
-      {label: "Process view", value: "Isolated inside guest kernel"}
-    ],
-    verdict: "Heavy per-instance kernel overhead; strong hardware boundary"
-  }}
-  right={{
-    title: "Linux Containers",
-    badge: "Shared Host Kernel",
-    tone: "data",
-    summary: "booking and flight are ordinary Linux processes scheduled by the same host kernel.",
-    points: [
-      {label: "Kernel boundary", value: "One shared host Linux kernel (namespaces + cgroups v2)"},
-      {label: "Boot & footprint", value: "Milliseconds · shares host page cache and lowerdir layers"},
-      {label: "Security note", value: "UID 0 inside container == UID 0 on host unless non-root USER is set"}
-    ],
-    verdict: "Near-native process speed; kernel isolation relies on non-root + seccomp + capabilities"
-  }}
-/>
-
-The Linux kernel enforces two orthogonal boundaries around that process:
-
-1. **Namespaces control visibility** (exposed under `/proc/<pid>/ns/` and inspectable with `lsns`):
-   - `pid`: gives the container its own PID tree (`booking-service` sees itself as PID `1`, while the host kernel sees a normal host PID such as `41892`).
-   - `net`: gives the container its own network interfaces (`lo`, `eth0`), routing table, IP address, and TCP/UDP port space.
-   - `mnt`: scopes filesystem mount points to the container's OverlayFS `merged` root plus explicit volumes/tmpfs mounts.
-   - `uts`: isolates hostname and domain name.
-   - `ipc`: isolates System V IPC and POSIX message queues.
-   - `cgroup`: hides host cgroup hierarchy paths outside the container's own cgroup subtree.
-   - `user`: maps UIDs/GIDs if enabled (not enabled by default in standard Docker Engine/Compose—meaning UID `0` inside a container is UID `0` on the host kernel unless mapped or set to non-root).
-
-2. **Control groups (cgroups v2) control resource consumption** (exposed under `/sys/fs/cgroup/`):
-   - `memory.max` & `memory.current`: hard memory ceiling and current usage. Exceeding `memory.max` triggers the kernel OOM killer, terminating the process with `SIGKILL` (`Exit Code 137`).
-   - `cpu.max`: CPU bandwidth quota per period (for example, `200000 100000` allows 2 CPU cores worth of time per 100ms).
-   - `pids.max`: maximum number of processes/threads the container can fork, preventing fork bombs from exhausting host PIDs.
-
-:::note[On macOS and Windows]
-Linux namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs a lightweight Linux VM transparently and runs every container inside that VM's kernel. All mechanics in this chapter apply identically inside that Linux VM.
-:::
-
-## Container lifecycle states: why rebuilding an image leaves old containers running
-
-<FlowStepper
-  title="Container Lifecycle States: Why Rebuilding an Image Leaves Old Containers Running"
-  subtitle="Follow how a container binds to an immutable image sha256—and what survives docker stop vs. docker rm."
-  viewBox="0 0 900 310"
-  nodes={[
-    {id: "img", label: "OCI Image", sublabel: "sha256:9d4f2c (immutable)", x: 20, y: 120, width: 164, height: 58, tone: "control"},
-    {id: "created", label: "Created", sublabel: "upperdir allocated", x: 224, y: 120, width: 148, height: 58, tone: "edge"},
-    {id: "running", label: "Running", sublabel: "PID 1 + namespaces + RAM", x: 420, y: 54, width: 184, height: 58, tone: "data"},
-    {id: "exited", label: "Exited", sublabel: "RAM gone · upperdir kept", x: 420, y: 192, width: 184, height: 58, tone: "warn"},
-    {id: "removed", label: "Removed", sublabel: "upperdir deleted · vols kept", x: 676, y: 192, width: 198, height: 58, tone: "danger"}
-  ]}
-  edges={[
-    {id: "e1", from: "img", to: "created", label: "docker create"},
-    {id: "e2", from: "created", to: "running", label: "docker start"},
-    {id: "e3", from: "running", to: "exited", label: "stop / exit"},
-    {id: "e4", from: "exited", to: "running", label: "docker start", dashed: true},
-    {id: "e5", from: "exited", to: "removed", label: "docker rm"}
-  ]}
-  steps={[
-    {
-      badge: "Step 1 · Bind Digest",
-      title: "docker create / run binds the container to a fixed image sha256",
-      description: "Docker resolves apollo11/booking:latest to its immutable sha256 digest and allocates a writable OverlayFS upperdir. Rebuilding the tag later never mutates this container.",
-      activeNodes: ["img", "created"],
-      activeEdges: ["e1"]
-    },
-    {
-      badge: "Step 2 · Running",
-      title: "docker start launches PID 1 inside Linux namespaces + cgroups",
-      description: "The container enters Running with isolated PID/network/mount namespaces. docker restart stops and starts PID 1 inside this same container and image digest.",
-      activeNodes: ["created", "running"],
-      activeEdges: ["e2"]
-    },
-    {
-      badge: "Step 3 · Exited",
-      title: "docker stop or crash clears RAM—but keeps upperdir on disk",
-      description: "When PID 1 exits (or hits 137 OOMKilled), process memory vanishes, yet the container's OverlayFS writable upperdir remains intact until removed.",
-      activeNodes: ["running", "exited"],
-      activeEdges: ["e3"]
-    },
-    {
-      badge: "Step 4 · Resume",
-      title: "docker start can resume an Exited container with its upperdir",
-      description: "Starting an Exited container spawns a new PID 1 against the same upperdir and same original image sha256—still ignoring any newer rebuilds.",
-      activeNodes: ["exited", "running"],
-      activeEdges: ["e4"]
-    },
-    {
-      badge: "Step 5 · Removed",
-      title: "docker rm deletes upperdir; image layers and volumes survive",
-      description: "Removing the container deletes its writable upperdir permanently. Named volumes and read-only image layers stay on disk; recreating picks up the new build.",
-      activeNodes: ["exited", "removed", "img"],
-      activeEdges: ["e5"]
-    }
-  ]}
-/>
-
-When you create a container from `apollo11/booking:latest`, Docker resolves the tag to its immutable image ID (`sha256:...`) and binds the container to **that digest**. Rebuilding the image moves the tag `latest` to a new digest, leaving existing containers untouched:
-
-- **`docker stop`** sends `SIGTERM` to PID 1 inside the container, waits for the grace period (10 seconds by default), and sends `SIGKILL` if PID 1 has not exited. Memory state vanishes, but the container enters `Exited` with its OverlayFS `upperdir` intact.
-- **`docker rm`** (or `docker compose down`) removes the container metadata and destroys its OverlayFS `upperdir`. The underlying image and any external named volumes survive.
-
-## Inspect, break, and recover on Apollo's booking container
-
-<LabCard
-  title="Inspect Image Layers, Trigger OOM Exit 137 & Recreate Container"
-  badge="LAUNCHPAD LAB"
-  directory="Apollo11/stages/launchpad"
-  command="docker compose up -d && docker compose ps booking && docker inspect -f 'Image={{.Image}} PID={{.State.Pid}}' launchpad-booking-1"
-  environment="Docker Engine + Compose v2"
-  duration="15 min"
-  verify="booking reports healthy and curl http://localhost:8082/readyz returns 200 OK."
-  walkthroughTo="/docs/launchpad"
-  walkthroughLabel="Open Launchpad walkthrough →"
-/>
-
-From `Apollo11/stages/launchpad/` with the Launchpad stack running (`docker compose up -d`):
-
-### 1. Inspect the image digest, host PID, and OverlayFS mount
-
-<TerminalOutput
-  title="Inspect booking container image & PID"
-  command={`cd stages/launchpad
-docker compose ps booking
-docker inspect -f 'Image={{.Image}} PID={{.State.Pid}} Driver={{.GraphDriver.Name}}' launchpad-booking-1
-docker inspect -f '{{.GraphDriver.Data.UpperDir}}' launchpad-booking-1`}
-  output={`NAME                  IMAGE               COMMAND                  SERVICE   STATUS                   PORTS
-launchpad-booking-1   launchpad-booking   "/app/booking-service"   booking   Up 2 minutes (healthy)   0.0.0.0:8082->8082/tcp
-
-Image=sha256:9d4f2c... PID=41892 Driver=overlay2
-/var/lib/docker/overlay2/8c3e1b.../diff`}
-/>
-
-Verify the namespace boundary from the container versus the host kernel (on Linux, or inside the Docker Desktop VM):
+You do not need the Apollo repository yet. Run a tiny Linux shell inside a container right now:
 
 ```bash
-docker compose exec booking ps -ef
-lsns -p 41892   # Linux host: shows distinct mnt, uts, ipc, pid, net, cgroup namespaces
+docker run -it --rm alpine:3.20 sh
+```
+
+Inside that prompt, run three quick commands, then exit:
+
+```sh
+ps
+hostname
+ls /
+exit
 ```
 
 ```text
 PID   USER     TIME  COMMAND
-    1 apollo    0:00 /app/booking-service
-   19 apollo    0:00 ps -ef
+    1 root      0:00 sh
+    7 root      0:00 ps
 ```
 
-Inspect the image layers and build history:
+Notice two things: it booted in under a second, and `sh` thinks it is **PID 1** on its own machine with its own hostname and root filesystem.
+
+That speed is the biggest clue about what a container really is. There is **no virtual machine and no second operating system booting**. Your container is an ordinary Linux process running directly on the host kernel, wrapped in two Linux kernel boundaries:
+
+- **Namespaces** control what the process can *see*: its own process list (`PID 1`), filesystem, hostname, and network interfaces.
+- **Cgroups** control how much the process can *use*: hard caps on memory, CPU, and process count so one runaway app cannot starve the host.
+
+:::note[On macOS and Windows]
+Namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs a single lightweight Linux VM in the background, and all of your containers share that VM's kernel.
+:::
+
+| Aspect | Virtual Machine | Container |
+|---|---|---|
+| **Kernel** | Boots its own separate guest kernel via a hypervisor | Shares the single host Linux kernel |
+| **Boot & footprint** | Seconds to minutes · GBs of RAM and disk per OS | Milliseconds · shares read-only image files on disk |
+| **Isolation boundary** | Hardware virtualization (strongest boundary) | Kernel namespaces + cgroups (fast, lightweight) |
+
+## Step 2: Build your first container image
+
+Now build a real image yourself. Create a temporary folder and write two small files—an HTML page and a 2-line `Dockerfile`:
 
 ```bash
-docker history --no-trunc launchpad-booking | head -n 6
+mkdir -p /tmp/hello-apollo && cd /tmp/hello-apollo
+echo '<h1>Apollo Airlines v1</h1>' > index.html
+cat <<'EOF' > Dockerfile
+FROM nginx:1.27-alpine
+COPY index.html /usr/share/nginx/html/index.html
+EOF
 ```
 
-*(If you have not started Launchpad yet, you can test the same namespace/writable-layer behavior standalone with `docker run -d --name demo alpine:3.20 sleep 600`.)*
+Turn those two files into an image, start a container from it on port `8088`, and test it with `curl`:
 
-### 2. Break: prove writable-layer loss and OOM kill (`Exit 137`)
+```bash
+docker build -t hello-apollo:v1 .
+docker run -d --name apollo-1 -p 8088:80 hello-apollo:v1
+curl http://localhost:8088
+```
 
-First, observe how cgroups v2 enforce memory caps (`Exit 137`) using a bounded disposable container:
+```text
+<h1>Apollo Airlines v1</h1>
+```
+
+Look at the three distinct things you just created:
+1. **`hello-apollo:v1` (Image):** `docker build` froze the NGINX base filesystem plus your `index.html` into a read-only template on disk.
+2. **`apollo-1` (Container):** `docker run` created a named instance from that image and gave it its own private writable space on disk.
+3. **`nginx` (Process):** Inside `apollo-1`, the kernel started the actual running NGINX worker processes in RAM serving port `80`.
+
+## Step 3: Three 1-minute experiments (image vs. container vs. process)
+
+Most early container bugs come from mixing up those three words. Prove how each one behaves on `apollo-1`.
+
+### Experiment A — Stop vs. Remove (where runtime changes live)
+
+Write a file inside the running container, stop it, and start it again:
+
+```bash
+docker exec apollo-1 sh -c 'echo temp > /tmp/note.txt'
+docker stop apollo-1
+docker start apollo-1
+docker exec apollo-1 cat /tmp/note.txt
+```
+
+`temp` is still there. `docker stop` killed the running **process** and cleared its RAM, but the **container** and its private writable filesystem stayed intact on disk.
+
+Now remove the container and start a fresh one from the same image:
+
+```bash
+docker rm -f apollo-1
+docker run -d --name apollo-1 -p 8088:80 hello-apollo:v1
+docker exec apollo-1 cat /tmp/note.txt
+```
+
+```text
+cat: can't open '/tmp/note.txt': No such file or directory
+```
+
+`docker rm` destroyed the container's writable layer permanently. The `hello-apollo:v1` **image** itself was untouched, so the new container booted clean.
+
+### Experiment B — Rebuilding an image does not update running containers
+
+Update `index.html` to `v2` and rebuild the exact same tag (`hello-apollo:v1`):
+
+```bash
+echo '<h1>Apollo Airlines v2</h1>' > index.html
+docker build -t hello-apollo:v1 .
+curl http://localhost:8088
+```
+
+```text
+<h1>Apollo Airlines v1</h1>
+```
+
+It still serves `v1`. When `apollo-1` was created, Docker bound it to the exact image snapshot (`sha256` ID) that `hello-apollo:v1` pointed to at that moment. Rebuilding moved the tag to a new snapshot, leaving existing containers on the old one.
+
+To pick up the new build, replace the container:
+
+```bash
+docker rm -f apollo-1
+docker run -d --name apollo-1 -p 8088:80 hello-apollo:v1
+curl http://localhost:8088
+```
+
+```text
+<h1>Apollo Airlines v2</h1>
+```
+
+### Experiment C — Watch a memory limit kill a process (`Exit 137`)
+
+Now see **cgroups** in action by giving a disposable container a strict 16 MB memory cap and trying to allocate 32 MB:
 
 ```bash
 docker run --name oom-test --memory=16m --memory-swap=16m alpine:3.20 \
@@ -323,39 +162,121 @@ docker rm oom-test
 Status=exited ExitCode=137 OOMKilled=true
 ```
 
-Second, verify that rebuilding an image does **not** mutate a running container: if you edit `stages/launchpad/code/booking/main.go` and run `docker compose build booking`, `docker compose ps booking` keeps its original container ID and old image digest until recreated.
+When the process crossed its 16 MB ceiling, the Linux kernel's Out-Of-Memory (OOM) killer terminated it with `SIGKILL` (signal `9`, reported as exit code `128 + 9 = 137`). Notice that the container stayed on disk as `exited` until `docker rm` cleaned it up.
 
-### 3. Recover and prove behavioral readiness
+## The mental model: image, container, process
 
-Recreate the `booking` container against the freshly built image and verify live HTTP behavior—not just `Up` status:
-
-```bash
-docker compose up -d --build booking
-curl -i http://localhost:8082/healthz
-curl -i http://localhost:8082/readyz
-```
-
-```text
-HTTP/1.1 200 OK
-Content-Type: application/json; charset=utf-8
-{"status":"ok"}
-```
-
-## Diagnosing container lifecycle failures
-
-| Observed state / symptom | Underlying kernel or runtime cause | First diagnostic command | Fix |
+| Artifact | What it is | What destroys it | Common trap |
 |---|---|---|---|
-| `Exited (137)` (`OOMKilled=true`) | Process exceeded cgroup `memory.max` or received `SIGKILL` | `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <c>` | Raise memory limit or fix memory spike; never ignore `137` |
-| `Exited (1)` or `Restarting` | Application process exited due to config/runtime error | `docker compose logs --tail=50 <service>` | Fix the config/dependency error logged by the app |
-| Code change missing after `docker build` | Existing container still pinned to previous image `sha256` | `docker inspect -f '{{.Image}}' <c>` vs `docker images --no-trunc` | Replace container (`docker compose up -d --build <service>`) |
-| Data vanished after `docker compose down` | Files were written to OverlayFS `upperdir`, not a volume | `docker inspect -f '{{json .Mounts}}' <c>` | Move persistent state into a named volume |
+| **Image** | Immutable read-only bundle of files + startup defaults | `docker rmi` | Does not run code or auto-update running containers when rebuilt |
+| **Container** | Runtime record + private writable layer on disk | `docker rm` / `docker compose down` | `docker stop` leaves it (and its writable files) on disk |
+| **Process** | Live OS execution state in RAM (`PID 1` inside container) | App exit, `docker stop`, or `SIGKILL` (`137`) | Process `Up` does not prove the app's database or API is ready |
 
-## Common misconceptions
+<FlowStepper
+  title="Container Lifecycle: Image → Container → Process"
+  subtitle="Step through how a container binds to a specific image snapshot and what survives stop vs. remove."
+  viewBox="0 0 900 310"
+  nodes={[
+    {id: "img", label: "Image", sublabel: "Immutable snapshot (sha256)", x: 20, y: 120, width: 172, height: 58, tone: "control"},
+    {id: "created", label: "Created", sublabel: "Writable layer allocated", x: 232, y: 120, width: 158, height: 58, tone: "edge"},
+    {id: "running", label: "Running", sublabel: "Live process + RAM", x: 432, y: 54, width: 176, height: 58, tone: "data"},
+    {id: "exited", label: "Exited", sublabel: "RAM gone · disk kept", x: 432, y: 192, width: 176, height: 58, tone: "warn"},
+    {id: "removed", label: "Removed", sublabel: "Container disk deleted", x: 676, y: 192, width: 192, height: 58, tone: "danger"}
+  ]}
+  edges={[
+    {id: "e1", from: "img", to: "created", label: "docker create"},
+    {id: "e2", from: "created", to: "running", label: "docker start"},
+    {id: "e3", from: "running", to: "exited", label: "stop / crash"},
+    {id: "e4", from: "exited", to: "running", label: "docker start", dashed: true},
+    {id: "e5", from: "exited", to: "removed", label: "docker rm"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Bind",
+      title: "Creating a container pins it to one image snapshot",
+      description: "Docker resolves the tag (like hello-apollo:v1) to its immutable sha256 ID and gives the container an empty writable layer. Rebuilding the tag later does not touch this container.",
+      activeNodes: ["img", "created"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Run",
+      title: "Starting launches PID 1 inside namespaces and cgroups",
+      description: "The kernel starts the process in RAM with isolated visibility (namespaces) and resource caps (cgroups).",
+      activeNodes: ["created", "running"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Exit",
+      title: "Stopping clears RAM—but keeps the container's writable files",
+      description: "When the process stops or hits OOM (Exit 137), memory disappears, while files written inside the container stay on disk.",
+      activeNodes: ["running", "exited"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · Resume",
+      title: "docker start resumes the same container and old image",
+      description: "Restarting an Exited container launches a fresh process against the same writable layer and the same original image snapshot.",
+      activeNodes: ["exited", "running"],
+      activeEdges: ["e4"]
+    },
+    {
+      badge: "Step 5 · Remove",
+      title: "docker rm deletes the container's writable layer",
+      description: "Removing the container deletes its writable disk space permanently. The underlying image and any external volumes stay intact; a new container picks up new builds.",
+      activeNodes: ["exited", "removed", "img"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
-- **"I rebuilt the image, so my container is updated."** `docker build` produces a new image and moves the tag. Running containers stay bound to the original `sha256` image ID until replaced.
-- **"A container is a lightweight VM."** There is no guest kernel or hypervisor layer inside a Linux container. It is an ordinary host kernel process constrained by namespaces and cgroups.
-- **"Stopping a container wipes its filesystem."** `docker stop` kills PID 1 and clears RAM, but keeps the OverlayFS `upperdir`. Only `docker rm` / `docker compose down` deletes the container's writable layer.
-- **"Container `Up` means the application works."** Process status confirms only that PID 1 has not exited; application readiness requires checking `/readyz` and real requests.
+## How this maps to Apollo Airlines
+
+In the [Launchpad walkthrough](../../launchpad), you will run all 10 Apollo Airlines services together with Docker Compose. Under the hood, every service uses the exact pattern you just built:
+
+```dockerfile
+# stages/launchpad/code/booking/Dockerfile (runtime stage)
+FROM alpine:3.19
+RUN apk --no-cache add ca-certificates \
+    && addgroup -S apollo \
+    && adduser -S -G apollo apollo
+WORKDIR /app
+COPY --from=builder --chown=apollo:apollo /booking-service /app/booking-service
+EXPOSE 8082
+USER apollo
+CMD ["/app/booking-service"]
+```
+
+- Just like your `hello-apollo` `Dockerfile`, Apollo's `booking` image packages a Linux base (`alpine:3.19`), system certificates, the compiled binary, and a default startup command (`CMD`).
+- When you edit `booking` code later and run `docker compose up -d --build booking`, Compose automates Experiment B for you: it builds a new image and replaces the old container so the running process actually updates.
+
+## Quick troubleshooting cheat sheet
+
+| Symptom | Likely cause | First command to run | Fix |
+|---|---|---|---|
+| `Exited (137)` (`OOMKilled=true`) | Process exceeded its cgroup memory cap | `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <c>` | Raise memory limit or fix the memory spike |
+| `Exited (1)` or `Restarting` | App crashed on startup (bad config/missing DB) | `docker compose logs --tail=50 <service>` | Fix the config or dependency error printed in logs |
+| Code change missing after `docker build` | Old container is still pinned to the previous image | `docker inspect -f '{{.Image}}' <c>` | Recreate the container (`docker compose up -d --build <service>`) |
+| Data vanished after `docker compose down` | Files were saved to the container's writable layer | `docker inspect -f '{{json .Mounts}}' <c>` | Store persistent data in a named volume |
+
+## Under the hood (optional)
+
+<details>
+<summary>Under the hood (optional): OCI image structure, OverlayFS, and Linux kernel paths</summary>
+
+If you want to know how Docker and `containerd` implement what you just observed:
+
+1. **Inside an OCI image:** An image is made of (a) compressed read-only **layer tarballs** (one per `FROM`/`RUN`/`COPY` instruction, each content-addressed by `sha256`), (b) a **config JSON** storing defaults (`Cmd`, `Entrypoint`, `Env`, `User`, `WorkingDir`) and layer `diff_ids`, and (c) an **image manifest** binding them under one immutable digest.
+2. **How OverlayFS shares image layers:** Rather than copying image files for every container, the kernel mounts an **OverlayFS** union filesystem combining:
+   - `lowerdir`: the stacked, read-only image layers (stored once on disk and shared across 1 or 100 containers).
+   - `upperdir`: one private writable directory per container. Modifying an image file copies it up into `upperdir` (*copy-on-write*); deleting an image file writes a zero-byte *whiteout* marker.
+   - `workdir`: an internal scratch directory OverlayFS uses for atomic moves.
+   - `merged`: the unified `/` tree seen inside the container.
+3. **The 7 Linux namespaces** (visible under `/proc/<pid>/ns/` and via `lsns -p <host-pid>` on Linux):
+   - `pid` (process tree), `net` (network interfaces, routes, ports), `mnt` (filesystem mount points), `uts` (hostname), `ipc` (shared memory/IPC), `cgroup` (cgroup hierarchy view), and `user` (UID/GID mapping—disabled by default in standard Docker Engine, which is why running as non-root `USER` matters).
+4. **cgroups v2 resource controls** (exposed under `/sys/fs/cgroup/`):
+   - `memory.max` / `memory.current` (hard memory ceiling that triggers `OOMKilled` / `137`), `cpu.max` (CPU bandwidth quota per period), and `pids.max` (fork-bomb protection).
+
+</details>
 
 ## Check your understanding
 
@@ -363,38 +284,44 @@ Content-Type: application/json; charset=utf-8
   title="Check your understanding: processes, images, and containers"
   questions={[
     {
-      question: "You rebuild launchpad-booking while launchpad-booking-1 is running. Which image does the running container execute?",
+      question: "You rebuild hello-apollo:v1 while apollo-1 is still running. What does curl http://localhost:8088 return?",
       options: [
-        "The newly rebuilt image immediately.",
-        "The old image digest until the container is removed and recreated.",
-        "Both images simultaneously."
+        "The new v2 page immediately.",
+        "The old v1 page, because apollo-1 stays bound to the image snapshot it was created from.",
+        "A 502 error until Docker restarts itself."
       ],
       answer: 1,
-      explanation: "A container binds to the immutable image sha256 resolved at creation time and does not switch until replaced."
+      explanation: "Rebuilding moves the tag to a new image sha256, but running containers keep executing their original image until removed and recreated."
     },
     {
-      question: "A container exits with code 137 (OOMKilled=true) and has not been removed yet. What remains on disk?",
+      question: "You write /tmp/note.txt inside a container, then run docker stop followed by docker start. What happens to /tmp/note.txt?",
       options: [
-        "Nothing—exit 137 auto-deletes the container and its writable layer.",
-        "The read-only image layers and the container's OverlayFS upperdir remain until docker rm.",
-        "Only RAM contents are preserved."
+        "It is deleted as soon as the container stops.",
+        "It survives, because stopping kills the process in RAM while keeping the container's writable layer on disk.",
+        "It is baked permanently into the image."
       ],
       answer: 1,
-      explanation: "Process memory is cleared, while image layers and the container's upperdir stay on disk until container removal."
+      explanation: "Only docker rm (or docker compose down) deletes a container's writable layer; docker stop leaves the container and its disk changes intact."
     },
     {
-      question: "Ten containers start from the same 200 MB OCI image. How many times are the read-only image layers stored on disk?",
+      question: "A container exits with ExitCode=137 and OOMKilled=true. What happened?",
       options: [
-        "Ten times (2 GB total).",
-        "Once—OverlayFS shares lowerdir layers across all ten containers.",
-        "Once per CPU core."
+        "The container's process hit its cgroup memory limit and the kernel killed it with SIGKILL.",
+        "The Dockerfile had a syntax error.",
+        "Docker automatically deleted the container's image."
       ],
-      answer: 1,
-      explanation: "OverlayFS shares read-only lowerdir layers and allocates only a private upperdir per container."
+      answer: 0,
+      explanation: "Exceeding the cgroup memory limit triggers the Linux kernel OOM killer, sending SIGKILL (signal 9 -> exit code 128 + 9 = 137)."
     }
   ]}
 />
 
-## Where this leads
+## Clean up & where this leads
 
-An image must remain identical across your laptop, CI, and Kubernetes clusters, which means separating baked build artifacts from runtime configuration. [Images and runtime configuration](./images-and-configuration) inspects Apollo's real Dockerfiles, `.dockerignore` boundaries, and the build-time `VITE_*` trap, while [State and dependencies](./state-and-dependencies) and [Least privilege for containers](./least-privilege) examine persistent volumes and kernel security controls.
+Remove the temporary `hello-apollo` test container and folder when you are done:
+
+```bash
+docker rm -f apollo-1 && rm -rf /tmp/hello-apollo
+```
+
+Next, [Images and runtime configuration](./images-and-configuration) shows how Apollo builds multi-stage Go, Python, and React images—and how to keep secrets and environment URLs out of baked images. Then [State and dependencies](./state-and-dependencies) and [Least privilege for containers](./least-privilege) cover persistent volumes and container hardening.

@@ -1,26 +1,26 @@
 ---
 title: "Meet Apollo Airlines"
-description: "The ten components, exact /api routes and booking call chain, probe progression, and how each stage grows the platform."
+description: "The ten components, how one booking flows end to end, and how each stage grows the platform."
 ---
 
 # Meet Apollo Airlines
 
-**You will be able to:** name all 10 components, trace `POST /api/bookings` through exact `/api/...` endpoints, and distinguish runnable stages from planned ones.
+**You will be able to:** name all 10 components, trace one passenger booking from browser to database, and see how the course progresses from one laptop to Kubernetes.
 
 ## Components
 
 | Component | Tech | Port | Job |
 |---|---|---|---|
-| `frontend` | React + NGINX | 3000 | Passenger SPA; browser JavaScript calls backend APIs directly |
-| `identity` | Python / FastAPI | 8080 | Registration, HS256 JWT login (`24h`), passenger profiles |
-| `flight` | Go / Gin | 8081 | Airports, flight inventory, seat availability updates |
-| `booking` | Go / Gin | 8082 | Reservations (the flagship multi-service workflow) |
-| `search` | Go / Gin | 8083 | Flight search proxy (`flight /api/flights`); adds Redis cache-aside in Stage 7 |
-| `notification` | Go / Gin | 8084 | Confirmation fan-out; pushes events onto Redis `notifications:queue` from Launchpad |
+| `frontend` | React + NGINX | 3000 | Passenger web UI; browser calls backend APIs directly |
+| `identity` | Python / FastAPI | 8080 | Registration, login tokens (JWT), passenger profiles |
+| `flight` | Go / Gin | 8081 | Airports, flight schedules, seat availability updates |
+| `booking` | Go / Gin | 8082 | Reservations (coordinates the multi-service booking flow) |
+| `search` | Go / Gin | 8083 | Flight search service (queries `flight`; adds Redis caching in Stage 7) |
+| `notification` | Go / Gin | 8084 | Confirmation worker; pushes events onto Redis `notifications:queue` |
 | `identity-db`, `flight-db`, `booking-db` | PostgreSQL 15 | 5432 | One dedicated database per stateful service |
-| `redis` | Redis 7 | 6379 | `notification` event queue (`notifications:queue`) from Launchpad; `search` cache-aside (`search:{origin}:{destination}:{date}`) added in Stage 7 |
+| `redis` | Redis 7 | 6379 | Async notification queue (`notifications:queue`) and search cache in Stage 7 |
 
-Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `8085`). It is tooling only, not an Apollo Airlines workload.
+Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `8085`). It is a helper tool, not part of the airline itself.
 
 ## One booking, end to end
 
@@ -39,10 +39,10 @@ Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `
           id: "browser",
           name: "Passenger Browser",
           badge: "Client",
-          sublabel: "React SPA + JWT Bearer token",
+          sublabel: "React SPA + Bearer token",
           tone: "edge",
           connectsTo: ["frontend"],
-          detail: "Authenticates with identity, searches routes via search, and submits POST /api/bookings with a Bearer JWT."
+          detail: "Logs in via identity, searches flights via search, and sends POST /api/bookings with a Bearer token."
         },
         {
           id: "frontend",
@@ -51,7 +51,7 @@ Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `
           sublabel: "Port 3000",
           tone: "edge",
           connectsTo: ["booking"],
-          detail: "Serves static SPA assets from NGINX and routes passenger actions to the backend APIs."
+          detail: "Serves static UI assets from NGINX; the browser then calls backend APIs."
         }
       ]
     },
@@ -65,24 +65,24 @@ Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `
           id: "booking",
           name: "booking",
           badge: "Go · :8082",
-          sublabel: "Orchestrates reservation flow",
+          sublabel: "Coordinates reservation flow",
           tone: "control",
           connectsTo: ["identity", "flight", "bookingdb", "notification"],
-          detail: "Validates JWT locally, checks user status with identity, reserves seats on flight with a 5-min SERVICE JWT, writes booking-db (compensating if insert fails), and notifies asynchronously."
+          detail: "Validates the user token, checks user status with identity, reserves a seat on flight, writes booking-db (restoring the seat if insert fails), and notifies asynchronously."
         },
         {
           id: "identity",
           name: "identity",
           badge: "Python · :8080",
-          sublabel: "Users + JWT issuance -> identity-db",
+          sublabel: "Users + login -> identity-db",
           tone: "workload",
-          detail: "Manages passenger accounts, issues JWTs at POST /api/users/login, and confirms active user status."
+          detail: "Manages passenger accounts, issues login tokens at POST /api/users/login, and confirms active users."
         },
         {
           id: "flight",
           name: "flight",
           badge: "Go · :8081",
-          sublabel: "Routes + seat inventory -> flight-db",
+          sublabel: "Routes + seats -> flight-db",
           tone: "workload",
           detail: "Owns flight schedules and atomic seat decrements via PATCH /api/flights/{id}/seats."
         }
@@ -100,7 +100,7 @@ Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `
           badge: "Postgres 15",
           sublabel: "Durable booking records",
           tone: "data",
-          detail: "Persists confirmed reservations. If booking-db fails after flight decremented a seat, booking sends a compensating +1 seat request."
+          detail: "Stores confirmed bookings. If saving fails after a seat was decremented, booking sends a compensating +1 seat restore."
         },
         {
           id: "notification",
@@ -108,44 +108,43 @@ Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `
           badge: "Go · :8084",
           sublabel: "202 Accepted -> notifications:queue",
           tone: "warn",
-          detail: "Accepts async POST /api/notify payloads from booking and pushes them onto Redis list notifications:queue."
+          detail: "Accepts async POST /api/notify payloads from booking and queues them in Redis."
         }
       ]
     }
   ]}
 />
 
-All Apollo API routes use strict `/api/...` prefixes (there is no `/api/v1/...`):
+Every Apollo API uses `/api/...` routes:
 
-1. A passenger logs in via `identity` (`POST /api/users/login`) and submits `POST /api/bookings` (with `Bearer` JWT) to `booking` (`:8082`).
-2. `booking` validates the JWT signature locally (`JWT_SECRET`), then forwards the passenger token to `identity` (`GET /api/users/{id}`) to confirm the passenger is active.
-3. `booking` reads flight details from `flight` (`GET /api/flights/{id}`), mints a short-lived (5-minute) `SERVICE` JWT, and decrements inventory via `PATCH /api/flights/{id}/seats` (`{"delta": -1}`).
-4. `booking` inserts the reservation into `booking-db`. If that database insert fails after the seat was decremented, `booking` runs a compensating `PATCH /api/flights/{id}/seats` (`{"delta": 1}`) (using `context.WithoutCancel` from Stage 6 onward).
-5. `booking` dispatches an asynchronous `POST /api/notify` (`202 Accepted`) to `notification` (`:8084`), which pushes the payload onto Redis list `notifications:queue`.
+1. A passenger logs in through `identity` (`POST /api/users/login`) and sends `POST /api/bookings` to `booking` (`:8082`).
+2. `booking` checks the passenger's token and asks `identity` (`GET /api/users/{id}`) whether the account is active.
+3. `booking` checks the flight on `flight` (`GET /api/flights/{id}`) and reserves a seat (`PATCH /api/flights/{id}/seats` with `{"delta": -1}`).
+4. `booking` saves the reservation in `booking-db` (and restores the seat with `{"delta": 1}` if the database write fails).
+5. `booking` sends an async notification (`POST /api/notify`) to `notification` (`:8084`), which queues it in Redis (`notifications:queue`).
 
-Notice the operational consequence: **`booking` can stay running as a process while `booking-db`, `identity`, `flight`, or `notification` is unreachable, and reservations will still fail.**
+Notice why this app makes a great Kubernetes lab: **`booking` can keep running as a process while `booking-db`, `identity`, `flight`, or `notification` is broken—and reservations will fail.**
 
-- **Health & metrics contract:** Launchpad through Stage 3 expose `/healthz` (process alive), `/readyz` (dependency checks), and `/metrics`. Stage 4 onward adds dedicated Kubernetes probe endpoints `/healthz/startup`, `/healthz/live`, and `/healthz/ready` while keeping `/healthz` and `/readyz` compatibility.
+## How the runnable course progresses
 
-## What each stage adds
+You deploy Apollo Airlines again at each stage, solving one real operational limit at a time:
 
-| Stage | Status | Adds | New boundary |
-|---|---|---|---|
-| Launchpad | Runnable | 10 containers on one Docker bridge network, non-root + hardened flags | One host |
-| Ignition | Runnable | 3-node `kind` cluster (`kind-apollo11`), one bare Pod | Control plane + 2 workers |
-| 1 Liftoff | Runnable | Deployments, ClusterIP Services, ConfigMaps, Secrets, Jobs, 13 tokenless SAs | Namespace `apollo-airlines` |
-| 2 Guidance | Runnable | 5-substage access ladder (DNS → NodePort → Traefik+TLS → MetalLB → Envoy Gateway) | `apollo-airlines-apps` + `apollo-airlines-ui` |
-| 3 Mission Data | Runnable | StatefulSets, headless Services, `1Gi` PVCs, `pg-backup` CronJob, Redis AOF | Data survives Pod replacement |
-| 4 Flight Control | Runnable | Probes (`/healthz/{startup,live,ready}`), `preStop`/SIGTERM, Guaranteed QoS, `LimitRange`, `ResourceQuota`, `PriorityClass`, scheduling/spread, PDBs | Safe restarts, quotas, and drains |
-| 5 Payload | Runnable | Helm chart (`19` templates), Kustomize overlays, GitHub Actions CI/GHCR, optional Argo CD | Git and chart values drive deployments |
-| 6 Operations | Runnable | Prometheus, Alertmanager, Loki, Grafana Alloy, Tempo, Grafana, OTel | `apollo-observability` |
-| 7 Orbital | Runnable | `search` Redis cache-aside (`X-Cache: HIT\|MISS`), `metrics-server`, HPA, VPA, k6 load testing | Load-driven scaling & cache performance |
-| 8 Command Module | *Planned clean rebuild* | RBAC, PSA `restricted`, Calico NetworkPolicy, Vault + ESO + Reloader, Kyverno/Trivy/Cosign | Security enforcement (not yet built) |
-| 9 Lunar Orbit | *Planned* | Terraform + AWS EKS lifecycle, EKS Pod Identity, Cluster Autoscaler, Velero restore, GKE analysis | Cloud capstone (not yet built) |
-| 10 Mission Extensions | *2 live, catalog planned* | Runnable `cloudnativepg` & `falco` optional missions; Linkerd, Argo Rollouts, Kubeshark, Chaos Mesh planned | Independent optional labs |
-| 11 Towards Mars | *Planned* | Operators/CRDs, KEDA, k3s, Backstage, Kubecost, Cluster API | Independent specializations |
+| Stage | Adds | Problem it solves |
+|---|---|---|
+| **Launchpad** | 10 Docker containers on one Compose network | Replaces manual local setup on one machine |
+| **Ignition** | 3-node local `kind` Kubernetes cluster + first Pod | Leaves single-host limits; teaches cluster parts live |
+| **1 · Liftoff** | Deployments, Services, ConfigMaps, Secrets, Jobs | Self-healing, rolling updates, and internal discovery |
+| **2 · Guidance** | Namespaces, NodePort, Ingress + TLS, LoadBalancer, Gateway | One clean front door instead of five `port-forward` tunnels |
+| **3 · Mission Data** | Persistent volumes, StatefulSets, backup CronJob, Redis AOF | Database rows survive Pod restarts and node rescheduling |
+| **4 · Flight Control** | Startup/liveness/readiness probes, quotas, scheduling, PDBs | Safe restarts, resource limits, and zero-downtime node drains |
+| **5 · Payload** | Helm, Kustomize, CI builds, optional GitOps (Argo CD) | Repeatable `dev` / `staging` / `prod` environments without YAML drift |
+| **6 · Operations** | Metrics (Prometheus), Logs (Loki), Traces (Tempo), Grafana | Finding *why* a booking is slow or failing across services |
+| **7 · Orbital** | Redis caching on `search`, HPA & VPA autoscaling, `k6` load tests | Handling traffic spikes without over-provisioning |
 
-Note also `stages/eks/`: it is a **Prototype / Research input only** combining Stage 2 Substage 5 and Stage 3 workloads on AWS EKS—not a validated learner lifecycle.
+:::note[Beyond Stage 7 (optional & planned)]
+- **Stage 10 (2 live optional labs):** Standalone labs for PostgreSQL operators ([CloudNativePG](../labs/cloudnativepg)) and runtime security ([Falco](../labs/falco)).
+- **Stages 8, 9, and 11:** **Planned** design chapters covering cluster security, AWS EKS cloud deployment, and advanced extensions (no runnable labs yet; `stages/eks/` is a prototype only).
+:::
 
 ## Keep one question in mind
 

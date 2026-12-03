@@ -110,88 +110,41 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Services and readiness](../learn/workloads/services-and-readiness) | Stable ClusterIP names, label selectors, and routing only to ready Pod endpoints | 30 min |
-| 2 | [ConfigMaps and Secrets](../learn/workloads/configmaps-and-secrets) | Decoupling runtime env with ConfigMaps/Secrets, `$(VAR)` ordering, and restart rules | 25 min |
-| 3 | [Namespaces and workload identity](../learn/workloads/workload-identity-and-namespaces) | Namespace scope and disabling default ServiceAccount token automounts | 20 min |
-| 4 | [Jobs and initialization](../learn/workloads/jobs-and-initialization) | Finite run-to-completion work (`psql` with `ON_ERROR_STOP`) vs always-on Deployments | 25 min |
-| 5 | [Rollouts and rollback](../learn/workloads/rollouts-and-rollback) | Deployment revision history, `maxUnavailable`/`maxSurge`, failed rollouts, and `kubectl rollout undo` | 30 min |
-| 6 | [Ephemeral state](../learn/workloads/ephemeral-state) | Why replacing a database Pod backed by `emptyDir` wipes bookings—the exact limit Stage 3 solves | 25 min |
+| — | [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) | Optional `kubectl` refresher (selectors, JSONPath, watches, dry-runs) before diving in | 20 min |
+| 1 | [Services and readiness](../learn/workloads/services-and-readiness) | Deploy Stage 1, inspect `ClusterIP` Services & `EndpointSlice`s, and prove broken selectors | 20 min |
+| 2 | [ConfigMaps and Secrets](../learn/workloads/configmaps-and-secrets) | Separate runtime URLs from credentials, `$(VAR)` order, and why Pods need a restart | 20 min |
+| 3 | [Namespaces and workload identity](../learn/workloads/workload-identity-and-namespaces) | Namespace boundaries and why Apollo disables default API tokens on all 13 ServiceAccounts | 15 min |
+| 4 | [Jobs and initialization](../learn/workloads/jobs-and-initialization) | Run finite DB seeding once (`ON_ERROR_STOP=1`) and trigger a bounded Job failure | 20 min |
+| 5 | [Rollouts and rollback](../learn/workloads/rollouts-and-rollback) | What triggers a rollout vs. what does not, history, and `kubectl rollout undo` | 20 min |
+| 6 | [Ephemeral state](../learn/workloads/ephemeral-state) | Delete `booking-db` and watch `emptyDir` wipe all tables even as it shows `1/1 Running` | 20 min |
 
 ## Hands-on walkthrough & lab track
 
 Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 
 <LabCard
-  title="Stage 1: Deploy Apollo Airlines & Author Offline Manifests"
-  badge="OFFLINE + LIVE"
+  title="Stage 1: Author Manifests & Deploy Apollo Airlines"
+  badge="AUTHOR + LIVE"
   directory="Apollo11"
   command="bash learner-work/stage1/check.sh && bash stages/stage1/scripts/apply.sh && bash stages/stage1/scripts/verify.sh"
   environment="kind-apollo11 (namespace: apollo-airlines)"
   duration="30–40 min"
-  verify="Offline manifests pass check.sh, all 10 workloads Ready, and verify.sh passes."
+  verify="Your authored manifests pass check.sh, all 10 workloads Ready, and 197/197 verify checks pass."
   walkthroughTo="/docs/stage-1"
   walkthroughLabel="Open Stage 1 walkthrough →"
 />
 
-In the walkthrough you will:
-- **Author first (optional offline lab):** Practice writing `booking-cm.yaml`, `booking-dep.yaml`, and `booking-svc.yaml` (`type: ClusterIP`) from scratch in `Apollo11/learner-work/stage1/` and validate them offline with `bash learner-work/stage1/check.sh`.
-- **Build & deploy** all 35 manifests (42 resources) with `scripts/apply.sh`, loading all 6 non-root images into `kind` and running the 3 strict init Jobs.
-- **Inspect** ReplicaSet ownership, ClusterIP endpoints, 13 ServiceAccounts with `automountServiceAccountToken: false`, and end-to-end passenger booking calls.
-- **Break & recover** by deleting a live Pod to watch replacement identity/IP turnover, triggering a broken image rollout, rolling back with `kubectl rollout undo`, and running `scripts/verify.sh` (197 checks).
+In this module you will:
+- **Author-Before-Bootstrap:** Practice writing `booking-cm.yaml`, `booking-dep.yaml`, and `booking-svc.yaml` (`type: ClusterIP`) from starter templates in `Apollo11/learner-work/stage1/` and validate them with `bash learner-work/stage1/check.sh`.
+- **Build & deploy** all 35 manifests (42 resources) with `stages/stage1/scripts/apply.sh`.
+- **Inspect, break & recover** live endpoints, ConfigMap reloads, tokenless ServiceAccounts, bounded Jobs, rollouts, and `emptyDir` data loss, then confirm with `scripts/verify.sh` (197 checks).
 
-### Flight deck: the tools you'll use from here on
+### Flight deck: your daily cluster tools
 
-After the walkthrough, and **before you tear Stage 1 down**, learn the daily operator instruments against the same running airline:
+Once Stage 1 is running—and **before tearing it down**—try the daily cluster UIs against the live airline:
 
-1. [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) — API discovery, selectors, JSONPath, watches, log streaming, and server-side dry runs.
-2. [Contexts and a second cluster](../flight-deck/contexts-and-clusters) — spinning up a side `kind` cluster, managing kubeconfig contexts, and preventing cross-cluster mistakes.
-3. [k9s](../flight-deck/k9s) — running every Ignition and Stage 1 inspection inside a fast terminal UI.
-4. [Headlamp](../flight-deck/headlamp) — visual cluster inspection and live object-relationship graphs.
+1. [Contexts and a second cluster](../flight-deck/contexts-and-clusters) — preventing cross-cluster mistakes.
+2. [k9s](../flight-deck/k9s) — fast terminal UI for inspecting Apollo live.
+3. [Headlamp](../flight-deck/headlamp) — visual object-relationship graphs.
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Stage 1 readiness check"
-  questions={[
-    {
-      question: "Which field actually establishes ownership of a Pod by a specific ReplicaSet?",
-      options: [
-        "metadata.labels alone",
-        "metadata.ownerReferences (backed by matching labels)",
-        "spec.serviceAccountName"
-      ],
-      answer: 1,
-      explanation: "Selectors match labels, while metadata.ownerReferences records the owning controller UID for lifecycle and garbage collection."
-    },
-    {
-      question: "When a booking Pod is deleted and replaced by its Deployment, what stays stable?",
-      options: [
-        "Pod name and Pod IP",
-        "The booking Service ClusterIP and DNS name",
-        "The container's ephemeral writable layer"
-      ],
-      answer: 1,
-      explanation: "The replacement Pod gets a new name and IP, while the ClusterIP Service keeps its stable virtual IP and DNS name."
-    },
-    {
-      question: "Why is database initialization implemented as a Job rather than a Deployment?",
-      options: [
-        "Jobs run finite work to completion (exit 0), whereas Deployments restart exited containers forever.",
-        "Deployments cannot mount ConfigMaps.",
-        "Jobs bypass etcd persistence."
-      ],
-      answer: 0,
-      explanation: "Schema creation and seeding should execute once to completion rather than looping in a Deployment."
-    },
-    {
-      question: "What does deleting a booking-db Pod in Stage 1 lose, even though the Service stays reachable?",
-      options: [
-        "Nothing—ClusterIP Services store database rows.",
-        "All passenger bookings written after seeding, because Stage 1 databases still use emptyDir.",
-        "The Deployment YAML manifest."
-      ],
-      answer: 1,
-      explanation: "emptyDir is tied to the Pod's lifetime; replacing the Pod creates a fresh empty database."
-    }
-  ]}
-/>
+**Start reading:** [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) (or jump straight into [Services and readiness](../learn/workloads/services-and-readiness)).

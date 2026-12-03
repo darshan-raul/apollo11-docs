@@ -110,11 +110,11 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Process, image, container](../learn/containers/process-image-container) | Linux namespaces, cgroups, immutable image layers vs writable container runtime state | 25 min |
-| 2 | [Images and runtime configuration](../learn/containers/images-and-configuration) | Build-time artifacts (`VITE_*`, compiled binaries) vs start-time env injection (`.env`) | 25 min |
-| 3 | [Networks and clients](../learn/containers/networks-and-clients) | Why the browser hits `localhost:8080` while `booking` resolves `identity:8080` on the bridge | 25 min |
-| 4 | [State and dependencies](../learn/containers/state-and-dependencies) | Named volumes vs anonymous storage, `/healthz` vs `/readyz`, and startup ordering | 30 min |
-| 5 | [Least privilege for containers](../learn/containers/least-privilege) | Non-root runtime UIDs, read-only root filesystems, `/tmp` tmpfs, `no-new-privileges`, `cap_drop: ALL` | 25 min |
+| 1 | [Process, image, container](../learn/containers/process-image-container) | Run and build your first container; image vs. container vs. process, namespaces, and memory caps | 20 min |
+| 2 | [Images and runtime configuration](../learn/containers/images-and-configuration) | Prove `ARG` vs. `ENV`, read Apollo's Dockerfiles and `.dockerignore`, and avoid the `VITE_*` build-time trap | 20 min |
+| 3 | [Networks and clients](../learn/containers/networks-and-clients) | Build a 2-container network, see why `localhost` differs inside containers, and trace browser vs. bridge DNS | 20 min |
+| 4 | [State and dependencies](../learn/containers/state-and-dependencies) | Prove volume persistence, learn Postgres `init.sql` rules, and separate `/healthz` from `/readyz` | 20 min |
+| 5 | [Least privilege for containers](../learn/containers/least-privilege) | Lock down a container with 5 hardening flags, see how NGINX adapts, and spot the `docker.sock` trap | 20 min |
 
 ## Hands-on walkthrough & lab track
 
@@ -139,50 +139,4 @@ In the walkthrough you will:
 - **Break** `booking-db` while the stack is live and watch `booking` stay alive on `/healthz` while failing `/readyz` with HTTP 503.
 - **Recover** the database, verify persisted bookings survive container recreation, and observe the boundary between `docker compose down` and `docker compose down -v`.
 
-## Readiness gate: before you move on
-
-<KnowledgeCheck
-  title="Launchpad readiness check"
-  questions={[
-    {
-      question: "If you rebuild the booking image while the old container is running, what happens to the running process?",
-      options: [
-        "The running container automatically hot-reloads the new binary.",
-        "Nothing changes until the old container is stopped and recreated from the new image.",
-        "Docker updates the container's read-only layer in place."
-      ],
-      answer: 1,
-      explanation: "Running containers keep using their original image layers until recreated (e.g., via docker compose up -d --build)."
-    },
-    {
-      question: "Which command actually deletes PostgreSQL named volumes and wipes persisted bookings?",
-      options: [
-        "docker compose stop",
-        "docker compose down",
-        "docker compose down -v"
-      ],
-      answer: 2,
-      explanation: "docker compose down removes containers and networks, but named volumes survive until -v is passed."
-    },
-    {
-      question: "Why does the React frontend call localhost:8080 while booking calls identity:8080?",
-      options: [
-        "The browser executes on the host outside Compose's bridge network, whereas booking resolves service DNS inside Compose.",
-        "NGINX rewrites identity:8080 into localhost:8080 automatically.",
-        "Go services cannot bind to localhost."
-      ],
-      answer: 0,
-      explanation: "Browser code runs on the user's host machine and needs published host ports; backend containers share Compose's internal DNS."
-    },
-    {
-      question: "Which failure causes booking to return 200 on /healthz while returning 503 on /readyz?",
-      options: [
-        "The booking process itself panicked and exited.",
-        "booking-db is stopped or unreachable while the booking HTTP process stays alive.",
-        "The frontend container failed to start."
-      ],
-      answer: 1,
-      explanation: "/healthz checks liveness of the booking process, while /readyz verifies downstream dependencies such as booking-db."
-    }
-  ]}
-/>
+**Start reading:** [Process, image, and container](../learn/containers/process-image-container).
