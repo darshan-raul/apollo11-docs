@@ -1,6 +1,6 @@
 ---
 title: "Promotion and rollback"
-description: "Promote immutable image tags from dev to staging to prod via Git, contrast helm rollback with Git revert, and understand stateful rollback limits."
+description: "Promote immutable image tags from dev -> staging -> prod via Git PRs, pick the right rollback mechanism (rollout undo vs helm rollback vs git revert), and understand DB limits."
 ---
 
 # Promotion and rollback
@@ -8,32 +8,56 @@ description: "Promote immutable image tags from dev to staging to prod via Git, 
 *Stage 5 · Payload Integration*
 
 :::info[What you will build and learn]
-- Promote the **exact same built image** across `dev` → `staging` → `prod` by changing only environment values in Git.
-- Contrast **`helm rollback`** (cluster-side) with **`git revert`** (GitOps source of truth).
-- Know what **no** Kubernetes or Helm rollback can undo (PostgreSQL schema/data writes).
+- Implement **build once, promote through Git** across `dev` → `staging` → `prod` using immutable `sha-<commit>` tags.
+- Contrast the three Kubernetes rollback tools (`kubectl rollout undo`, `helm rollback`, `git revert`) so they never fight each other.
+- Know what **zero** Kubernetes rollback can undo (`booking-db` rows and schema changes) and how expand-and-contract migrations protect you.
 :::
 
 ## Promotion in Apollo
 
-Promotion means **building an image once** in CI, verifying it in `dev` and `staging`, and then updating `values-prod.yaml` (or the Kustomize `prod` overlay) in Git to reference that exact tested `sha-<commit>` tag. You never rebuild a separate binary "for production"—only the environment's replica counts, PDBs, and image tag pointer change across `values-{dev,staging,prod}.yaml`.
+Promotion means **building and Trivy-scanning a container image once**, proving it in `dev` and `staging`, and then opening a small Git pull request updating only the **image tag pointer** in `values-prod.yaml` (or `stages/stage5/overlays/prod/kustomization.yaml`).
 
-## Emergency rollback: Helm vs. GitOps
+Look at how clean an environment promotion diff looks in Git:
 
-| Situation | Command | Watch out for |
-|---|---|---|
-| **Plain Helm workflow** (`apply.sh --mode helm`) | `helm rollback apollo11 <rev> -n apollo-airlines-apps --wait` | Leaves your local `values-*.yaml` in Git out of sync until you fix Git too |
-| **GitOps workflow** (Argo CD `selfHeal`) | `git revert <bad-commit>` and push to Git | Running `helm rollback` directly under Argo CD causes **`OutOfSync`**—and `selfHeal` immediately re-applies the broken Git commit! |
+```diff
+# Promoting a tested GHCR sha-<commit> tag from staging -> prod (never rebuilding a separate binary)
+ # stages/stage5/helm/apollo11/values-prod.yaml
+ image:
+   repository: ghcr.io/darshan-raul/apollo11/stage5
+-  tag: sha-111aaaa
++  tag: sha-18c887e    # Exact image digest already verified in dev & staging
+   pullPolicy: Always
+ apps:
+   booking:
+     replicas: 3       # Environment knobs (replicas, PDBs) stay separate from the artifact
+```
+
+*(Reminder for Argo CD fork workflows: Argo CD only sees commits **pushed to your remote branch** matching `targetRevision`. Unpushed edits on your laptop never reach the cluster; see Step 6 of the [Stage 5 walkthrough](../../stage-5#step-6-argo-cd-git-applies-the-change).)*
+
+## Choosing the right rollback mechanism
+
+Using the wrong undo command under the wrong tool creates instant confusion—for example, running `helm rollback` directly while Argo CD's `selfHeal: true` is watching will immediately revert your rollback back to the broken Git commit!
+
+| Active deployment tool | Command to roll back | Scope restored | Watch out for |
+|---|---|---|---|
+| **Raw `kubectl` (Stage 1–4)** | `kubectl rollout undo deploy/booking -n apollo-airlines-apps` | **One Deployment only** (`booking`) | Leaves other Deployments, ConfigMaps, and HTTPRoutes untouched |
+| **Plain Helm (`apply.sh --mode helm`)** | `helm rollback apollo11 1 -n apollo-airlines-apps --wait` | **Entire release** as new revision `N+1` | Your local `values-*.yaml` in Git still holds the bad tag until you fix Git too |
+| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync) | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift |
+
+Notice also how Helm numbers history: rolling back from revision `2` to revision `1` does **not** erase revision `2`—it appends revision `3` (`Rollback to 1`) so your audit trail stays intact.
 
 ## What rollback does NOT undo
 
-`helm rollback` and `git revert` restore **Kubernetes manifests** (image tags, replicas, env vars). They **never**:
-- Revert `INSERT`/`UPDATE`/`DELETE` rows already committed in `booking-db`
-- Undo destructive `DROP TABLE` / `ALTER TABLE` schema migrations
-- Roll back secrets rotated externally or side effects sent outside the cluster
+Kubernetes, Helm, and Argo CD only restore **API object specs** (image tags, replicas, env vars). They **never**:
+- Delete rows written into `booking-db` by a buggy release
+- Reverse a destructive `DROP COLUMN` or `ALTER TABLE` schema migration
+- Cancel emails/notifications or external payments already dispatched
 
-Always design database changes to be backward-compatible (expand-and-contract migrations) so rolling back an app container never crashes against a newer database schema.
+**Rule for database changes (expand-and-contract):** Always split breaking schema changes across two releases:
+1. Release 1 adds new columns/tables in a backward-compatible way while both old and new code still work.
+2. Release 2 drops deprecated columns only **after** you are confident no rollback will ever return to Release 1's image.
 
-*(Practice breaking a live Helm release and recovering with `helm rollback` + `helm test` via `bash stages/stage5/scripts/release-lab.sh` in Step 4 of the [Stage 5 walkthrough](../../stage-5).)*
+*(Run the live bad-upgrade → `helm rollback` → `helm test` sequence via `bash stages/stage5/scripts/release-lab.sh` in Step 4 of the [Stage 5 walkthrough](../../stage-5).)*
 
 ## Check your understanding
 
@@ -41,36 +65,36 @@ Always design database changes to be backward-compatible (expand-and-contract mi
   title="Check your understanding: promotion and rollback"
   questions={[
     {
-      question: "An Argo CD-managed Deployment with selfHeal enabled ships a bad image from Git. If you run `helm rollback` directly on the cluster instead of `git revert`, what happens?",
+      question: "An Argo CD-managed Deployment with selfHeal enabled deploys a bad image from Git. If you try fixing it directly on the cluster instead of running `git revert`, what happens?",
       options: [
-        "Argo CD updates Git automatically to match the rollback.",
+        "Argo CD commits your cluster fix back into Git.",
         "Argo CD detects OutOfSync drift against Git and re-applies the broken commit.",
-        "Helm locks Argo CD out."
+        "Helm prevents Argo CD from reconciling."
       ],
       answer: 1,
-      explanation: "Under GitOps, Git is the source of truth—emergency rollbacks must revert the Git commit so Argo CD reconciles to the known-good state."
+      explanation: "Under GitOps, Git is the single source of truth—emergency rollbacks must revert the Git commit."
     },
     {
-      question: "A bad app release wrote corrupted rows to booking-db before you rolled back the Helm chart to revision 1. Did helm rollback fix the database?",
+      question: "You roll back Helm release apollo11 from revision 2 to revision 1. What revision number does `helm history apollo11` add, and why?",
       options: [
-        "Yes—Helm snapshots PostgreSQL PVCs on every upgrade.",
-        "No—helm rollback only restores Kubernetes resource definitions, never SQL rows or schema changes.",
-        "Only if --wait was passed."
+        "It deletes revision 2 and resets to 1.",
+        "It creates revision 3 copying revision 1's manifests, preserving full audit history.",
+        "It stays at revision 2."
       ],
       answer: 1,
-      explanation: "Manifest rollback does not roll back database state; database recovery requires forward-compatible migrations and backups."
+      explanation: "Helm history is append-only: rollbacks create a new revision whose content matches the earlier good revision."
     },
     {
-      question: "When promoting a verified release from staging to prod, should CI recompile a brand-new binary for prod?",
+      question: "A buggy release ran `DROP COLUMN seat_class` on booking-db before you ran `helm rollback` to the previous working Deployment image. Does the app recover immediately?",
       options: [
-        "Yes—every environment needs its own compiled binary.",
-        "No—promote the exact same immutable image tag/digest tested in staging and update only environment config (replicas, PDBs) in prod values.",
-        "Only for Python services."
+        "Yes—Helm snapshots PostgreSQL PVCs before every upgrade.",
+        "No—helm rollback restores Pod specs only, leaving the dropped database column broken for the older code.",
+        "Only if --rollback-on-failure was passed."
       ],
       answer: 1,
-      explanation: "Build once, promote across environments: rebuilding introduces compiler or dependency drift between staging and prod."
+      explanation: "Use expand-and-contract migrations so an older app version can still run safely against the current DB schema."
     }
   ]}
 />
 
-Now run the full [Stage 5 walkthrough](../../stage-5) (`compare-lab.sh`, `release-lab.sh`, and optional Argo CD drift drill), then add full metrics, logs, and traces in [Stage 6 · Mission Operations](../../missions/mission-operations).
+Now complete the hands-on [Stage 5 walkthrough](../../stage-5) (`compare-lab.sh`, `release-lab.sh`, and optional Argo CD drift drill), then add metrics, logs, and distributed traces in [Stage 6 · Mission Operations](../../missions/mission-operations).

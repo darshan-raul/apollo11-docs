@@ -1,6 +1,6 @@
 ---
 title: "Discovery and collection"
-description: "See how Prometheus Operator turns ServiceMonitor CRDs into scrape targets, why silent selector mismatches happen, and how OTel Collector and Alloy fit in."
+description: "Trace the Prometheus -> ServiceMonitor -> Service selector chain, see Alloy and OTel Collector configs, and avoid silent scrape/collection drops."
 ---
 
 # Discovery and collection
@@ -8,45 +8,67 @@ description: "See how Prometheus Operator turns ServiceMonitor CRDs into scrape 
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- Separate the **Prometheus Operator** (watches CRDs) from **Prometheus** (actually scrapes `/metrics`).
-- Trace the three-hop selector chain from `Prometheus` → `ServiceMonitor` → `Service` (named port `http`).
-- Inspect live `ServiceMonitor`s, Prometheus targets, OTel Collector, and Grafana Alloy in `apollo-observability`.
+- Separate the **Prometheus Operator** (reconciles CRDs) from **Prometheus** (executes scrapes).
+- Trace every hop of the `Prometheus` → `ServiceMonitor` → `Service` (named `http` port) discovery chain.
+- Read the real `Alloy` log collector and `OTel Collector` pipelines in `apollo-observability`.
+- Know why `ServiceMonitor` existing is not proof—only `up` targets in `/api/v1/targets` prove scraping works.
 :::
 
-## How Prometheus discovers Apollo Pods without hardcoded IPs
+Pods get recreated constantly with brand-new IPs, so hardcoding Pod IPs in a `prometheus.yml` breaks on the first rollout. Stage 6 solves discovery declaratively for **all three signals** inside the shared `apollo-observability` namespace.
 
-In `apollo-observability`, you never edit a static `prometheus.yml` list of Pod IPs. Instead, **Prometheus Operator** watches `ServiceMonitor` and `PrometheusRule` Custom Resources and generates Prometheus's scrape config automatically:
+## 1. Metrics: The `Prometheus` → `ServiceMonitor` → `Service` chain
+
+The **Prometheus Operator** (installed in `bundles/prometheus-operator-v0.93.0.yaml` outside the chart so its massive CRDs don't bloat Helm release Secrets) watches `ServiceMonitor` and `PrometheusRule` custom resources and generates Prometheus's scrape config automatically.
+
+Compare the two objects side by side (`stages/stage6/helm/apollo11/templates/observability/`):
 
 ```yaml
-# ServiceMonitor for booking (trimmed)
+# prometheus/deployment.yaml (trimmed)
+kind: Prometheus                         # Operator creates a StatefulSet from this CRD
+spec:
+  serviceMonitorSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: apollo-airlines   # Hop 1: which ServiceMonitors Prometheus watches
+  retention: "30d"
+  storage: {volumeClaimTemplate: ...}    # 1Gi PVC preserves history across restarts
+---
+# servicemonitors/booking-sm.yaml (trimmed)
 kind: ServiceMonitor
 metadata:
   name: booking
   namespace: apollo-observability
   labels:
-    app.kubernetes.io/part-of: apollo-airlines   # 1. Matched by Prometheus.spec.serviceMonitorSelector
+    app.kubernetes.io/part-of: apollo-airlines     # Matches Hop 1 above
 spec:
   selector:
-    matchLabels: {app: booking}                  # 2. Matches Service/booking labels
+    matchLabels: {app: booking}                    # Hop 2: matches Service/booking labels
   namespaceSelector:
-    any: true                                    # 3. Looks across namespaces (apollo-airlines-apps)
+    any: true                                      # Hop 3: searches across namespaces (apollo-airlines-apps)
   endpoints:
-    - port: http                                 # 4. MUST match Service.spec.ports[].name ("http", not "8082")
+    - port: http                                   # Hop 4: MUST match Service.spec.ports[].name ("http", not 8082!)
       path: /metrics
       interval: 30s
 ```
 
-**The #1 silent failure in Prometheus Operator:** If `app.kubernetes.io/part-of: apollo-airlines` is missing on the `ServiceMonitor`, or `namespaceSelector` misses `apollo-airlines-apps`, or `Service/booking` omits `name: http` on port `8082`, `kubectl apply` succeeds quietly and Prometheus scrapes **zero** targets!
+### The #1 silent failure in Prometheus Operator
 
-*(Note: Stage 6 also keeps `prometheus.io/scrape` Pod annotations in templates, yet this Operator-managed Prometheus ignores them—only `ServiceMonitor`s register scrape targets.)*
+Notice why `kubectl apply` gives zero warnings if discovery breaks:
+1. Missing `app.kubernetes.io/part-of: apollo-airlines` on the `ServiceMonitor` → **ignored silently**.
+2. Writing `port: 8082` (integer) instead of **`port: http` (the Service's named port)** → **matches zero endpoints silently**.
+3. Using Pod annotations (`prometheus.io/scrape: "true"`) → **ignored completely** by Prometheus Operator unless a `ServiceMonitor` exists.
 
-## Inspect collectors and live targets
+## 2. Logs & Traces: Alloy DaemonSet and OTel Collector
+
+- **Logs (`loki/alloy.yaml`):** `grafana/alloy` runs as a `DaemonSet` (one Pod per node scoped to `spec.nodeName`), reads Pod logs over the Kubernetes `pods/log` API (`loki.source.kubernetes`—no host `/var/log/pods` mounts needed), filters to `apollo-airlines-(.*-)?(apps|ui)`, and pushes streams (`namespace`, `service`, `pod`, `container`) to Loki.
+- **Traces (`otel-collector/config.yaml`):** Instrumented Pods push OTLP gRPC (`:4317`) to one nearby `otel-collector` endpoint, which enforces `memory_limiter` + `batch` (`timeout: 2s`) before exporting to `tempo:4317`.
+
+## Inspect live discovery targets and collectors
 
 ```bash
 kubectl get servicemonitor,prometheusrule -n apollo-observability
 kubectl get pods -n apollo-observability
 
-# Port-forward Prometheus and inspect active scrape targets
+# Inspect active targets inside Prometheus itself
 kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
 PF_PID=$!
 sleep 2
@@ -54,7 +76,7 @@ curl -s localhost:19090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labe
 kill $PF_PID
 ```
 
-Confirm all five Apollo services (`booking`, `flight`, `identity`, `notification`, `search`) show `up`—and remember: `ServiceMonitor` existing is only configuration; **`up` targets in `/api/v1/targets` prove collection.**
+*(Want to author a `ServiceMonitor` from scratch? Complete the offline `flight` `ServiceMonitor` authoring exercise in `Apollo11/learner-work/stage6/` before running the full Stage 6 walkthrough.)*
 
 ## Check your understanding
 
@@ -69,29 +91,29 @@ Confirm all five Apollo services (`booking`, `flight`, `identity`, `notification
         "Grafana Alloy scrapes /metrics."
       ],
       answer: 1,
-      explanation: "ServiceMonitor is declarative discovery metadata; Prometheus executes the scrapes."
+      explanation: "ServiceMonitor is declarative discovery metadata; the Prometheus Pods execute the scrapes."
     },
     {
-      question: "You deploy a new ServiceMonitor in apollo-observability, yet Prometheus /api/v1/targets never lists it. What are the top three things to check?",
+      question: "If a ServiceMonitor sets endpoints[0].port to 8082 instead of 'http', what happens?",
       options: [
-        "ServiceMonitor metadata.labels (serviceMonitorSelector), spec.namespaceSelector, and matching named port (port: http) on the target Service.",
-        "Restarting Grafana.",
-        "Changing imagePullPolicy to Always."
+        "Prometheus scrapes zero targets silently because ServiceMonitor endpoints reference Service.spec.ports[].name, not port numbers.",
+        "Prometheus automatically falls back to 8082.",
+        "kube-apiserver rejects the YAML."
       ],
       answer: 0,
-      explanation: "Every hop in the selector chain (Prometheus -> ServiceMonitor -> Service -> named port) must match or the ServiceMonitor is silently skipped."
+      explanation: "Always verify the target Service exposes a matching named port (name: http)."
     },
     {
-      question: "In Stage 6, if a ServiceMonitor points at port: 8082 instead of port: http, what happens?",
+      question: "Why does Stage 6 deploy Alloy as a DaemonSet scoped to spec.nodeName instead of a 1-replica Deployment?",
       options: [
-        "Prometheus fails to match the endpoint because ServiceMonitor endpoints reference port names (http), not raw port numbers.",
-        "Prometheus automatically guesses 8082.",
-        "kube-apiserver rewrites 8082 to http."
+        "To distribute log streaming per node across every Pod without overwhelming one collector.",
+        "Because Deployments cannot talk to Loki.",
+        "To replace Prometheus."
       ],
       answer: 0,
-      explanation: "ServiceMonitor endpoints.port matches Service.spec.ports[].name (http), not the integer port number."
+      explanation: "One Alloy collector per node scales log ingestion naturally with node count."
     }
   ]}
 />
 
-Next: [Queries, alerts and objectives](./queries-alerts-and-objectives) turns those scraped metrics into PromQL latency/error queries, an error-budget SLO, and Alertmanager notifications.
+Next: [Queries, alerts and objectives](./queries-alerts-and-objectives) teaches PromQL step by step and builds Apollo's 99.5% booking SLO.

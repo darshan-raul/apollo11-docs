@@ -1,6 +1,6 @@
 ---
 title: "How signals leave a service"
-description: "See how Apollo's Go and Python services expose /metrics (pull), push OTLP spans (:4317), propagate W3C traceparent, and log JSON to stdout."
+description: "Read Apollo's Go Prometheus counter/histogram middleware and W3C traceparent propagation, contrast pull vs push vs stdout, and inspect live booking signals."
 ---
 
 # How signals leave a service
@@ -8,31 +8,64 @@ description: "See how Apollo's Go and Python services expose /metrics (pull), pu
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- Contrast the three delivery directions: **pull** (`/metrics`), **push** (OTLP gRPC `:4317`), and **stdout** (JSON logs).
-- Inspect live Prometheus metrics and structured JSON logs (`request_id`, `trace_id`, `span_id`) straight from `booking`.
-- Understand how W3C `traceparent` links `booking` → `identity` / `flight` / `notification` into one trace.
+- Contrast the three telemetry delivery paths: **pull** (`/metrics`), **push** (OTLP gRPC `:4317`), and **stdout** (single-line JSON logs).
+- Read real instrumentation code from `stages/stage6/code/booking/main.go` (`CounterVec`, `HistogramVec`, `otelgin.Middleware`, and W3C `traceparent`).
+- Know why routes use `c.FullPath()` (`/api/bookings/:id`, never `/api/bookings/42`) so metric cardinality stays bounded.
+- Inspect live `/metrics` buckets and JSON logs carrying separated `request_id` and `trace_id` fields.
 :::
 
-Stage 6 instruments all five Apollo backends (`booking`, `flight`, `search`, `notification` in Go; `identity` in Python) without changing their public REST APIs:
+Stage 6 instruments all five Apollo backends (`booking`, `flight`, `search`, `notification` in Go; `identity` in Python) without changing any REST API contract. Instead of wiring apps directly to Grafana, each signal leaves the container in its own decoupled way:
 
-| Signal | Direction | Endpoint / Output | Where it goes |
+| Signal | Direction | Endpoint / Output | Destination |
 |---|---|---|---|
-| **Metrics** | **Pulled** by Prometheus | `GET /metrics` (`:8080`–`:8084`) | Prometheus scrapes every 30s |
-| **Traces** | **Pushed** by app OTel SDK | OTLP gRPC (`otel-collector.apollo-observability.svc.cluster.local:4317`) | OTel Collector → Tempo |
-| **Logs** | **Written** to `stdout` | Single-line JSON (`request_id`, `trace_id`, `span_id`, `level`, `msg`) | `kubelet` log file → Alloy DaemonSet → Loki |
+| **Metrics** | **Pulled** by Prometheus | `GET /metrics` (`:8080`–`:8084`) | Prometheus scrapes every `30s` |
+| **Traces** | **Pushed** asynchronously by OTel SDK | OTLP gRPC (`otel-collector.apollo-observability.svc.cluster.local:4317`) | OTel Collector → Tempo |
+| **Logs** | **Written** to `stdout` | Single-line JSON (`request_id`, `trace_id`, `span_id`, `level`, `msg`) | `kubelet` log API → Alloy DaemonSet → Loki |
 
-**Two separate correlation IDs:** Stage 6 logs keep `request_id` (from `X-Request-ID`) and `trace_id` / `span_id` (from OpenTelemetry) as distinct JSON fields. And whenever `booking` calls `identity`, `flight`, or `notification`, it injects the W3C `traceparent` HTTP header so the downstream service joins the same trace instead of starting an orphaned root trace.
+## Reading the instrumentation in `stages/stage6/code/booking/main.go`
 
-## Inspect live metrics and structured JSON logs from `booking`
+In Stage 5, `/metrics` returned a hardcoded placeholder JSON stub. In Stage 6, `booking/main.go` registers real Prometheus metric types and wraps every request in middleware:
+
+```go
+// stages/stage6/code/booking/main.go (trimmed)
+httpRequestsTotal = prometheus.NewCounterVec(
+    prometheus.CounterOpts{Name: "http_requests_total"},
+    []string{"service", "method", "path", "status"},   // fixed, low-cardinality label sets
+)
+httpRequestDurationMs = prometheus.NewHistogramVec(
+    prometheus.HistogramOpts{
+        Name:    "http_request_duration_ms",
+        Buckets: []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000},
+    },
+    []string{"service", "method", "path"},
+)
+
+// Middleware executed after every HTTP request:
+path := c.FullPath() // e.g. /api/bookings/:id (route pattern, NOT /api/bookings/42)
+httpRequestsTotal.WithLabelValues(service, c.Request.Method, path, status).Inc()
+httpRequestDurationMs.WithLabelValues(service, c.Request.Method, path).Observe(ms)
+```
+
+Notice two crucial engineering choices in those 15 lines:
+1. **`c.FullPath()`, never raw request URLs:** Every distinct combination of Prometheus label values creates a brand-new time series in RAM. Putting booking IDs or user emails into metric labels explodes Prometheus memory (**cardinality explosion**). High-cardinality IDs belong in **logs and traces**, never metric labels.
+2. **Pre-defined histogram buckets (`_bucket`, `_sum`, `_count`):** Recording exact durations into buckets lets Prometheus compute arbitrary percentiles like `p95` across all `booking` Pods cleanly (covered in Chapter 4).
+
+## Correlating requests across services (`traceparent` vs `X-Request-ID`)
+
+Stage 6 separates two IDs that Stage 5 used to overload:
+- **`request_id` (`X-Request-ID`):** Edge/application correlation string logged on every hop.
+- **`trace_id` & `span_id` (OpenTelemetry):** Generated/read by `otelgin.Middleware("booking")` via the W3C **`traceparent`** header (`00-<trace_id>-<span_id>-01`). Whenever `booking` calls `identity`, `flight`, or `notification`, `addTraceparent(req)` injects the active `SpanContext` into outbound HTTP headers so downstream services join the same trace instead of starting disconnected root traces.
+
+## Inspect live metrics and JSON logs from `booking`
 
 ```bash
 kubectl exec -n apollo-airlines-apps deploy/booking -- \
-  wget -qO- http://127.0.0.1:8082/metrics | grep -E '^http_requests_total' | head -n 5
+  wget -qO- http://127.0.0.1:8082/metrics | grep -E '^http_request(s_total|_duration_ms_bucket)' | head -n 10
 
 kubectl logs -n apollo-airlines-apps deploy/booking --tail=5
 ```
 
-Look for real Prometheus counter/histogram lines and single-line JSON logs containing `"service"`, `"level"`, `"trace_id"`, and `"request_id"`.
+Confirm you see Prometheus text format (`_bucket{...,le="50"}`) and single-line JSON logs containing `"service"`, `"level"`, `"request_id"`, `"trace_id"`, and `"span_id"`.
 
 ## Check your understanding
 
@@ -40,36 +73,36 @@ Look for real Prometheus counter/histogram lines and single-line JSON logs conta
   title="Check your understanding: how signals leave a service"
   questions={[
     {
+      question: "Why does booking/main.go pass c.FullPath() (/api/bookings/:id) to http_requests_total instead of the raw URL path (/api/bookings/42)?",
+      options: [
+        "Prometheus rejects numbers inside HTTP paths.",
+        "Each unique label value creates a separate time series in memory; booking IDs would cause a cardinality explosion.",
+        "c.FullPath() encrypts the path."
+      ],
+      answer: 1,
+      explanation: "Keep metric labels bounded (route templates, status codes); put high-cardinality booking or trace IDs inside logs and spans."
+    },
+    {
       question: "How do metrics, traces, and logs leave an Apollo Pod differently?",
       options: [
-        "Prometheus pulls GET /metrics, the OTel SDK pushes spans to OTel Collector :4317, and JSON logs go to stdout for Alloy to collect.",
+        "Prometheus pulls GET /metrics, the OTel SDK pushes OTLP spans asynchronously to OTel Collector :4317, and JSON logs write to stdout for Alloy.",
         "All three are pushed directly into Grafana.",
         "Prometheus scrapes stdout logs."
       ],
       answer: 0,
-      explanation: "Metrics use pull scraping; OTLP traces push asynchronously to the Collector; logs write to stdout so pods stay decoupled from Loki."
+      explanation: "Pull metrics, asynchronous OTLP trace batching, and stdout logging prevent telemetry backends from blocking API handlers."
     },
     {
-      question: "If booking forgets to inject the W3C traceparent header when calling flight, what happens in Tempo?",
+      question: "If booking omits addTraceparent(req) when calling flight, what breaks in Tempo?",
       options: [
-        "flight creates a separate, disconnected root trace instead of a child span under booking.",
+        "flight creates an orphaned root trace instead of a child span inside booking's trace.",
         "flight rejects the HTTP request with 400.",
-        "OTel Collector guesses the parent span by timestamp."
+        "Prometheus stops scraping /metrics."
       ],
       answer: 0,
-      explanation: "Distributed tracing relies on explicit traceparent propagation across every HTTP boundary."
-    },
-    {
-      question: "Why do Apollo Pods write JSON logs to stdout instead of directly opening HTTP connections to Loki?",
-      options: [
-        "Writing to stdout keeps app code simple and fast while the node's Alloy DaemonSet handles buffering and shipping to Loki.",
-        "Loki only accepts plain text over SSH.",
-        "Go cannot send JSON over HTTP."
-      ],
-      answer: 0,
-      explanation: "Decoupling stdout logging from log shipping prevents a slow log backend from blocking application handlers."
+      explanation: "Distributed traces stitch hops together strictly via propagated W3C traceparent headers."
     }
   ]}
 />
 
-Next: [Discovery and collection](./discovery-and-collection) shows how Prometheus finds Targets via `ServiceMonitor`s and how Alloy and the OTel Collector run in `apollo-observability`.
+Next: [Discovery and collection](./discovery-and-collection) shows how Prometheus finds Targets via `ServiceMonitor`s and how Alloy and OTel Collector ship telemetry inside `apollo-observability`.

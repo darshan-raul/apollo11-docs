@@ -1,6 +1,6 @@
 ---
 title: "GitOps and ownership"
-description: "Understand pull-based GitOps with Argo CD (Substage 5B), OutOfSync vs Degraded status, and how selfHeal reverts manual kubectl drift."
+description: "Read real Argo CD Application YAML, separate Synced/OutOfSync from Healthy/Degraded, see why prod disables selfHeal, and test drift reconciliation."
 ---
 
 # GitOps and ownership
@@ -8,17 +8,19 @@ description: "Understand pull-based GitOps with Argo CD (Substage 5B), OutOfSync
 *Stage 5 · Payload Integration*
 
 :::info[What you will build and learn]
-- Contrast **push-based scripts** (`apply.sh`) with **pull-based GitOps** (**Argo CD**).
+- Contrast **push-based scripts** (`helm upgrade` / `apply.sh`) with **pull-based GitOps** (**Argo CD**).
+- Read an Apollo Argo CD `Application` manifest (`source`, `destination`, `project`, `syncPolicy.automated`).
 - Separate Argo CD's two status axes: **Sync** (`Synced` vs. `OutOfSync`) and **Health** (`Healthy` vs. `Degraded`).
-- Understand `AppProject`, environment `Application`s (`dev`, `staging`, `prod`), and how `selfHeal` reverts ad-hoc `kubectl` edits back to Git.
+- Understand why **`apollo11-prod` disables auto-sync and ignores `/spec/replicas`**, and why shared cluster singletons live in `platform/platform.yaml`.
 :::
 
-Even with Helm and CI, someone running `kubectl scale deploy/booking --replicas=5` in production creates **silent drift** between Git and the live cluster.
+Helm and Kustomize still wait for **a human or CI script** to run a command—and neither notices if someone later runs `kubectl scale deploy/booking --replicas=5` directly on the cluster. That silent divergence between Git and reality is **configuration drift**.
 
-**Argo CD** (Stage 5's optional Substage 5B in `stages/stage5/argocd/`) closes that loop using the same reconciliation pattern you saw in Ignition:
-1. `argocd-repo-server` pulls the Git repository and runs `helm template` with `values-{dev,staging,prod}.yaml`.
-2. `argocd-application-controller` diffs that rendered YAML against the live cluster (`ServerSideDiff=true`).
-3. When `selfHeal` is enabled (in `dev` and `staging`), any manual `kubectl` edit makes the Application **`OutOfSync`** and Argo CD automatically reverts it back to match Git!
+**Argo CD** (Stage 5's Substage 5B in `stages/stage5/argocd/`) flips delivery from push to pull:
+
+1. **`argocd-repo-server`** pulls your Git repository and runs `helm template` with `values-{dev,staging,prod}.yaml`.
+2. **`argocd-application-controller`** continuously diffs rendered YAML against the live cluster (`ServerSideDiff=true`).
+3. On `dev` and `staging` (`selfHeal: true`), manual `kubectl` edits mark the Application **`OutOfSync`** and Argo CD reverts them automatically back to Git.
 
 <FlowStepper
   title="Pull-Based GitOps Loop with Argo CD"
@@ -63,19 +65,65 @@ Even with Helm and CI, someone running `kubectl scale deploy/booking --replicas=
   ]}
 />
 
-## Sync vs. Health (never confuse the two!)
+## Reading a real Argo CD `Application` (`argocd/applications/dev.yaml`)
 
-| Argo CD status | What it checks | Example |
+Notice Argo CD is just Kubernetes custom resources (`Application` and `AppProject`) pointing a Git source at a cluster destination:
+
+```yaml
+# stages/stage5/argocd/applications/dev.yaml (trimmed)
+kind: Application
+metadata:
+  name: apollo11-dev
+  namespace: argocd
+spec:
+  project: apollo-airlines               # Restricts allowed Git repos, namespaces, and cluster kinds
+  source:
+    repoURL: https://github.com/darshan-raul/Apollo11.git
+    targetRevision: HEAD
+    path: stages/stage5/helm/apollo11    # Uses the exact same Helm chart from Chapter 1
+    helm:
+      valueFiles: [values-dev.yaml]
+      parameters:
+        - {name: namespaces.apps, value: apollo-airlines-dev-apps}
+        - {name: image.repository, value: ghcr.io/darshan-raul/apollo11/stage5}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: apollo-airlines-dev-apps
+  syncPolicy:
+    automated:
+      prune: true                        # Delete Kubernetes objects removed from Git
+      selfHeal: true                     # Revert manual kubectl changes back to Git
+```
+
+Remember one key boundary: **Argo CD renders the chart via `helm template` and applies the YAML itself**—so under Argo CD, `helm list -A` is **empty** (`sh.helm.release.v1.*` Secrets are not created, and Argo CD's sync history replaces `helm history`).
+
+## Sync vs. Health—and why `prod` is configured differently
+
+| Argo CD status axis | Question it answers | Example failure |
 |---|---|---|
-| **`Synced` vs. `OutOfSync`** | Does the live cluster YAML match Git? | Someone ran `kubectl scale` → **`OutOfSync`** |
-| **`Healthy` vs. `Degraded`** | Are the Pods/Deployments actually passing probes and running? | Git points to a broken image tag → **`Synced` + `Degraded`**! |
+| **`Synced` vs. `OutOfSync`** | Does live cluster YAML equal Git? | Someone ran `kubectl scale` manually → **`OutOfSync`** |
+| **`Healthy` vs. `Degraded`** | Are Pods/Deployments passing probes and running? | Git commits a bad image tag (`v999-missing`) → **`Synced` + `Degraded`**! |
 
-## How Apollo scopes Argo CD (`AppProject` + `platform.yaml`)
+Three intentional safety rules separate Apollo's environments:
+1. **`apollo11-prod` has NO `automated:` sync block:** Argo CD computes and displays the diff (`OutOfSync`), then waits for a human operator to review and click/run Sync.
+2. **`apollo11-prod` ignores `/spec/replicas`:** If an on-call engineer manually scales `booking` up during a traffic incident (or an HPA scales it in Stage 7), Argo CD won't fight the emergency scaling back down to Git's baseline.
+3. **One owner for cluster singletons (`platform.yaml` + `AppProject`):** Cluster-scoped objects (`PriorityClass`, `GatewayClass`, MetalLB pools) live once in `stages/stage5/argocd/platform/platform.yaml`, while `apollo11-dev`, `-staging`, and `-prod` are restricted by `AppProject/apollo-airlines` from modifying cluster-scoped resources so three Applications never fight over them.
 
-- **`AppProject` (`apollo-airlines`):** Restricts which Git repos and target namespaces Argo CD may deploy into.
-- **Three `Application`s (`apollo11-dev`, `apollo11-staging`, `apollo11-prod`):** Each owns its own namespace pair (`apollo-airlines-<env>-apps` and `-ui`), while cluster-wide resources (`PriorityClass`, `GatewayClass`) live in shared `platform/platform.yaml` so the three apps don't fight over them.
+## Validate offline or test live drift self-healing
 
-*(You can validate the Argo CD manifests offline with `bash stages/stage5/argocd/scripts/validate.sh`, or run the full Substage 5B drift drill in Step 6 of the [Stage 5 walkthrough](../../stage-5).)*
+Validate all Argo CD YAML offline right now:
+
+```bash
+bash stages/stage5/argocd/scripts/validate.sh
+```
+
+Once Argo CD is bootstrapped in Step 6 of the [Stage 5 walkthrough](../../stage-5#step-6-argo-cd-git-applies-the-change) (note: for local self-healing without GHCR dependency, follow Step 6's `targetRevision` + local `apollo11` parameter instructions), test live drift reversal:
+
+```bash
+kubectl scale deploy/booking -n apollo-airlines-dev-apps --replicas=5
+kubectl get application apollo11-dev -n argocd -w            # OutOfSync -> Synced
+kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.replicas}{"\n"}'   # back to 1
+```
 
 ## Check your understanding
 
@@ -83,34 +131,44 @@ Even with Helm and CI, someone running `kubectl scale deploy/booking --replicas=
   title="Check your understanding: GitOps and ownership"
   questions={[
     {
-      question: "Someone pushes a broken image tag (v999-missing) to Git and Argo CD syncs it. What do Sync and Health show?",
+      question: "Someone merges a broken image tag (v999-missing) to Git and Argo CD syncs it. What do Argo CD's Sync and Health statuses show?",
       options: [
         "OutOfSync and Healthy.",
-        "Synced (the cluster YAML matches Git) and Degraded/Progressing (Pods fail ImagePullBackOff).",
-        "Argo CD automatically rewrites the Git tag."
+        "Synced (the cluster YAML matches Git) and Degraded/Progressing (Pods fail in ImagePullBackOff).",
+        "Argo CD automatically edits Git back."
       ],
       answer: 1,
-      explanation: "Sync measures equality with Git, not runtime health—Argo CD faithfully applies whatever is in Git."
+      explanation: "Sync compares cluster YAML against Git; Health measures whether the resulting Pods actually work."
     },
     {
-      question: "An engineer runs `kubectl scale deploy/booking --replicas=5` in dev while Argo CD selfHeal is enabled. What happens?",
+      question: "An engineer runs `kubectl scale deploy/booking --replicas=5` in dev while Argo CD selfHeal: true is active. What happens?",
       options: [
-        "Argo CD commits replicas: 5 back to Git.",
-        "Argo CD marks the app OutOfSync and reverts booking back to the replica count declared in Git.",
-        "kube-apiserver blocks kubectl scale."
+        "Argo CD pushes a new Git commit with replicas: 5.",
+        "Argo CD flags apollo11-dev as OutOfSync and reverts booking replicas back to values-dev.yaml.",
+        "kube-apiserver rejects kubectl scale."
       ],
       answer: 1,
-      explanation: "GitOps is one-way from Git to cluster: selfHeal overwrites manual cluster drift back to Git truth."
+      explanation: "GitOps is strictly Git -> cluster; selfHeal undoes manual out-of-band mutations."
     },
     {
-      question: "Why do apollo11-dev, staging, and prod disable cluster-scoped PriorityClasses and GatewayClass in their Applications?",
+      question: "Why does apollo11-prod omit automated: syncPolicy and ignoreDifferences on /spec/replicas?",
       options: [
-        "So three environment Applications don't fight over owning the same cluster-wide singleton objects (platform.yaml owns them once).",
-        "Argo CD cannot sync cluster-scoped resources.",
-        "Prod doesn't use Envoy Gateway."
+        "So humans approve production rollouts explicitly and on-call/HPA scaling isn't reverted mid-incident.",
+        "Argo CD cannot sync namespaces named prod.",
+        "Prod has no Deployments."
       ],
       answer: 0,
-      explanation: "Cluster-scoped singletons must have exactly one owner rather than being managed by three separate environment Applications."
+      explanation: "Production separates visibility (OutOfSync diff alerts) from unattended mutation and preserves dynamic replica scaling."
+    },
+    {
+      question: "After deploying Apollo through Argo CD, why does `helm list -n apollo-airlines-dev-apps` show nothing?",
+      options: [
+        "Argo CD deletes Helm Charts.",
+        "Argo CD renders the chart via helm template and applies plain YAML itself via ServerSideApply instead of running helm install release Secrets.",
+        "helm list only checks default namespace."
+      ],
+      answer: 1,
+      explanation: "Argo CD uses Helm only as a template renderer and tracks history via Argo CD revisions rather than Helm Secrets."
     }
   ]}
 />
