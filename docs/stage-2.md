@@ -108,12 +108,14 @@ kubectl get svc -n apollo-airlines-apps        # all ClusterIP
 - **What a namespace is:** a boundary for names. Two objects can share a name if they live in different namespaces. Quotas, RBAC and NetworkPolicies are also set per namespace.
 - **Why split here:** the UI and the backends have different owners, different risks and (from Stage 8) different network rules. A namespace is the cheapest boundary to draw early.
 - **Why two copies of config:** a Pod can only read ConfigMaps and Secrets from its own namespace. That restriction is the point: the UI namespace never holds `POSTGRES_PASSWORD`.
-- **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (`k8s/networkpolicies/` files exist in the repo for reference, but `apply.sh` does not apply them because kind's `kindnet` CNI does not enforce `NetworkPolicy`; enforcement waits for Calico in Stage 8.)
+- **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (There is no `k8s/networkpolicies/` folder in Stage 2; `NetworkPolicy` enforcement is deferred to Stage 8 with Calico because kind's `kindnet` CNI does not enforce `NetworkPolicy`.)
 
 ### Step 3: Substage 1, find services by name across namespaces
 
 ```bash
 kubectl get pod curl-client -n apollo-airlines-ui
+kubectl get pods,cm -n kube-system -l k8s-app=kube-dns
+kubectl get cm coredns -n kube-system -o yaml       # Corefile search & kubernetes cluster.local rules
 C="kubectl exec -n apollo-airlines-ui curl-client --"
 $C cat /etc/resolv.conf
 $C nslookup identity                                   # fails
@@ -131,6 +133,12 @@ kubectl get endpointslices -n apollo-airlines-apps
 - **What it means:** a Service's full DNS name is `<service>.<namespace>.svc.cluster.local`. CoreDNS answers it. Inside the same namespace the short name still works, which is why booking's `FLIGHT_SERVICE_URL=http://flight:8081` didn't change.
 - **The ClusterIP is virtual:** no Pod has that address. kube-proxy on each node rewrites packets for it into one **ready** Pod IP from the EndpointSlice. See [Service control and data paths](./learn/networking/service-control-and-data-paths).
 - **Readiness still decides who gets traffic:** search's `/readyz` calls flight's `/readyz`. If flight has no ready Pods, search's Pods stay `Running` but drop out of search's EndpointSlice (`ready=false`). Nothing restarts. This is the Stage 1 rule ("ready Pods only"), now across a call chain.
+- **Guided observation — selector mismatch:** breaking `identity`'s label selector empties its EndpointSlice while the Pods stay `Running`, then restoring the manifest repopulates it:
+  ```bash
+  kubectl patch svc identity -n apollo-airlines-apps --type=merge -p '{"spec":{"selector":{"app":"identity-drift"}}}'
+  kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=identity   # ENDPOINTS empty
+  kubectl apply -f stages/stage2/k8s/apps/identity/identity-svc.yaml                            # restores endpoints
+  ```
 - **The wall:** a ClusterIP only exists inside the cluster. Your laptop can't route to `10.96.x.x`.
 
 ### Step 4: Substage 2, NodePort, the first door out
@@ -159,7 +167,12 @@ spec:
 
 - **What happens:** every node now listens on 30081 and forwards to a ready flight Pod, on any node.
 - **Why it works on your laptop:** kind's [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/kind-config.yaml) maps host ports 30080–30084 and 30443 to the control-plane container. A NodePort outside that list is open on the nodes but not on `localhost`.
-- **Three port numbers, three jobs:** `port` is what other Pods call. `targetPort` is what the container listens on. `nodePort` is what the outside calls. A wrong `targetPort` gives "connection refused" even though the Pod is healthy.
+- **Three port numbers, three jobs:** `port` is what other Pods call. `targetPort` is what the container listens on. `nodePort` is what the outside calls. A wrong `targetPort` gives "connection refused" even though the Pod is healthy:
+  ```bash
+  kubectl patch svc flight -n apollo-airlines-apps --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":9999}]'
+  curl -v http://localhost:30081/healthz                 # Connection refused / empty reply while Pod stays Running
+  kubectl apply -f stages/stage2/k8s/substages/02-nodeport/nodeport-services.yaml   # restores targetPort: 8081
+  ```
 - **Compared with Stage 1:** Stage 1 kept all Services as `ClusterIP` with `kubectl port-forward`; this substage introduces `NodePort` (`30080–30084`) for the first time to show why raw L4 node ports are an awkward edge before L7 Ingress.
 - **The wall:**
   - One port per service. Exposing a sixth means editing `kind-config.yaml` and recreating the cluster.
@@ -213,7 +226,12 @@ spec:
 - **What happens:** every request arrives at the same port. Traefik reads the `Host` header and picks the Service. `identity/flight/booking/search` return `200`. `nonexistent` returns `404`.
 - **Reading a 404 vs a 503:** the 404 is Traefik's own reply: no rule matched, no backend was contacted. If a rule matches but its Service has no ready Pods, you get `503` instead. 404 means "routing", 5xx means "routing worked, backend didn't".
 - **TLS:** [`generate-certs.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh) makes one self-signed `*.apollo.local` certificate and stores it as `apollo-tls-secret` in **both** namespaces, because each Ingress can only reference a Secret in its own namespace. Traefik decrypts at the edge and talks plain HTTP to the Pods. This is **TLS termination**.
-- **Default certificate fallback (dual-namespace caveat):** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection—it serves `TRAEFIK DEFAULT CERT` instead. Because Traefik pools certificates across namespaces, triggering that fallback in a break drill requires deleting `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`; deleting only one copy leaves `*.apollo.local` active. `curl -k` hides the fallback, so inspect the issuer line (`subject:` / `issuer:`).
+- **Default certificate fallback (dual-namespace caveat):** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection—it serves `TRAEFIK DEFAULT CERT` instead. Because Traefik pools certificates across namespaces, triggering that fallback in an observation run requires deleting `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`; deleting only one copy leaves `*.apollo.local` active. `curl -k` hides the fallback, so inspect the issuer line (`subject:` / `issuer:`):
+  ```bash
+  for ns in apollo-airlines-apps apollo-airlines-ui; do kubectl delete secret apollo-tls-secret -n "$ns"; done
+  curl -kv --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep -E 'subject:|issuer:'   # TRAEFIK DEFAULT CERT
+  bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --context kind-apollo11
+  ```
 - **Compared with substage 2:** five ports became one pair. Routing moved from Layer 4 (port numbers) to Layer 7 (hostnames). TLS appeared.
 - **The wall:** the front door is still a NodePort on 30080 / 30443. Real clients expect ports 80 and 443 on a real address.
 
@@ -252,7 +270,13 @@ spec:
 
 - **What happens:** MetalLB's controller picks an IP from `apollo-pool` and writes it to the Service's status. Its speaker Pods answer ARP for that IP, so packets for it reach a node, and kube-proxy forwards them to Traefik.
 - **Why this way:** `type: LoadBalancer` is the portable request. The same Service YAML works on AWS or GCP; only the controller that fulfils it changes. MetalLB lets you learn that model on a laptop.
-- **What `<pending>` means:** no controller, no free address in the pool, or an address requested outside it. The API accepts the Service either way; the controller's events say why.
+- **What `<pending>` means:** no controller, no free address in the pool, or an address requested outside it. The API accepts the Service either way; the controller's events say why. Deleting the pool and recreating `traefik` shows `<pending>` until the pool returns:
+  ```bash
+  kubectl delete ipaddresspool apollo-pool -n metallb-system
+  kubectl delete svc traefik -n kube-system && kubectl apply -f stages/stage2/k8s/substages/04-metallb/traefik-loadbalancer-svc.yaml
+  kubectl get svc traefik -n kube-system                                 # EXTERNAL-IP stays <pending>
+  kubectl apply -f stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml # assigns 172.18.0.50 again
+  ```
 - **Compared with substage 3:** same Traefik, same Ingresses. Only the Service type changed, and the high ports disappeared.
 - **The wall:** the Ingress API itself.
   - One object mixes the platform's concerns (ports, certificates) with the app team's (hostname → Service).
@@ -281,9 +305,14 @@ The **Gateway API** is the successor to Ingress. It splits the edge into objects
 bash stages/stage2/scripts/apply.sh --substage 5      # no --skip-build: substage 5 needs the HTTPS frontend
 kubectl explain gateway.spec.listeners.allowedRoutes
 kubectl explain httproute.spec.rules.backendRefs
+kubectl get crd | grep -E 'gateway|envoyproxy'
+kubectl get pods -n envoy-gateway-system
 kubectl get gatewayclass,gateway -A
 kubectl get httproute -A
+kubectl get referencegrant -A
 kubectl get svc -n envoy-gateway-system               # the proxy Service, type LoadBalancer, MetalLB IP
+kubectl logs -n envoy-gateway-system -l control-plane=envoy-gateway --tail=30
+kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway --tail=30
 GW=$(kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.status.addresses[0].value}'); echo $GW
 kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
 # On Linux with host routing to kind:
@@ -301,12 +330,13 @@ curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -i
 From [`01-gateway.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml), [`00b-envoyproxy.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/00b-envoyproxy.yaml), [`07-httproute-frontend.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/07-httproute-frontend.yaml), [`01a-referencegrant.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/01a-referencegrant.yaml), [`08-httproute-cross-ns-refgrant.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/08-httproute-cross-ns-refgrant.yaml), and [`09-httproute-https-redirect.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/09-httproute-https-redirect.yaml):
 
 ```yaml
+# 01-gateway.yaml (trimmed)
 kind: Gateway
 metadata: {name: apollo-gateway, namespace: apollo-airlines-apps}
 spec:
   gatewayClassName: eg
   infrastructure:
-    parametersRef: {kind: EnvoyProxy, name: envoyproxy-lb-config}   # -> envoyService.type: LoadBalancer
+    parametersRef: {group: gateway.envoyproxy.io, kind: EnvoyProxy, name: envoyproxy-lb-config}   # -> envoyService.type: LoadBalancer
   listeners:
     - name: http
       port: 80
@@ -380,6 +410,7 @@ from a container on the kind network). On a routable host,
 check trust and hostname for real:
 
 ```bash
+GW=$(kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.status.addresses[0].value}')
 kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-ca.crt
 kubectl get gateway apollo-gateway -n apollo-airlines-apps \
   -o jsonpath='{.status.listeners[?(@.name=="https")].conditions}' | jq -r '.[]|"\(.type)=\(.status)"'

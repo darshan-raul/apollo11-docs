@@ -32,7 +32,19 @@ If a StatefulSet used a regular `volumes:` block, every replica would share the 
             storage: 1Gi
 ```
 
-*(Note: `volumeClaimTemplates` fields like `storageClassName` and `accessModes` cannot be edited in place on an existing StatefulSet.)*
+*(Note: `volumeClaimTemplates` fields like `storageClassName`, `accessModes`, and most template fields are **immutable** on an existing StatefulSet. If you edit them directly, `kubectl apply` fails with `Forbidden: updates to statefulset spec for fields other than 'replicas', 'ordinals', 'template', 'updateStrategy', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden`.)*
+
+## `OrderedReady` blocking & immutable `volumeClaimTemplates` edits
+
+- **`OrderedReady` ordinal blocking:** By default (`podManagementPolicy: OrderedReady`), a StatefulSet starts, scales, and rolls updates in strict ordinal order (`0`, then `1`, ...). If `<sts>-0` stalls in `Pending`, `Init:0/1`, or `CrashLoopBackOff`, **every higher ordinal and rolling update pauses behind `-0`** until `-0` becomes `Ready`. Inspect `-0` first (`kubectl describe pod <sts>-0 -n apollo-airlines-apps`) before touching `-1`.
+- **Safe recovery for immutable `volumeClaimTemplates` changes:** Recreate the StatefulSet metadata without killing running Pods or deleting PVCs by using `--cascade=orphan`:
+
+```bash
+kubectl delete sts <name> -n apollo-airlines-apps --cascade=orphan
+kubectl apply -f <updated-sts.yaml>
+```
+
+Because default `persistentVolumeClaimRetentionPolicy` is `Retain` and `--cascade=orphan` leaves existing Pods running, the recreated StatefulSet adopts the existing Pods and PVCs intact (new template settings apply to newly created PVCs).
 
 ## Two separate deletion rules: PVC retention vs. PV reclaim
 

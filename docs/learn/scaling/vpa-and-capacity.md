@@ -21,7 +21,17 @@ Never enable VPA `Auto` or `Recreate` mode on CPU for a workload already scaled 
 
 Apollo11 avoids that feedback loop by setting **`updateMode: "Off"`** on `search-vpa` (VPA `1.7.0`, disabled in `values-dev.yaml` to save cluster overhead and enabled in `values-staging.yaml` / `values-prod.yaml`). VPA publishes recommendations to `status.recommendation`; a human reviews them and commits updated tiers to Git (`values.yaml`) through Helm/Argo CD.
 
-## Hands-on: Inspect `search-vpa` without redeploying `staging`
+## The three VPA components
+
+Standard VPA splits observation, eviction, and Pod mutation across three controllers:
+
+| Component | Responsibility | In Apollo Stage 7 (`--with-vpa`) |
+|---|---|---|
+| `vpa-recommender` | Reads historical and live resource usage (`metrics-server` / Prometheus) and computes target CPU/memory bounds in `.status.recommendation`. | Deployed and active |
+| `vpa-updater` | Watches running Pods and evicts Pods whose current `requests` drift outside bounds (active only under `updateMode: "Auto"` or `"Recreate"`). | Deployed, idle under `updateMode: "Off"` |
+| `vpa-admission-controller` | Mutating admission webhook that patches `requests`/`limits` on new Pods at creation time. | **Omitted** (avoids webhook TLS certificate complexity since `Off` mode never mutates Pods) |
+
+## Hands-on: Inspect `search-vpa` (and enable it on `dev` with `--with-vpa`)
 
 You can inspect the rendered VPA manifest for `staging` directly from your workspace without tearing down `dev`:
 
@@ -30,10 +40,26 @@ C=stages/stage7/helm/apollo11
 helm template apollo11 $C -f $C/values-staging.yaml --show-only templates/autoscaling/search-vpa.yaml
 ```
 
-Look at three key fields:
+To run live VPA recommendations directly on your `dev` cluster without reinstalling `staging`, pass `--with-vpa` to `apply.sh`:
+
+```bash
+bash stages/stage7/scripts/apply.sh --env dev --skip-build --with-vpa
+kubectl get deploy,pods -n kube-system | grep vpa
+# Expect vpa-recommender and vpa-updater only (no vpa-admission-controller)
+kubectl describe vpa search-vpa -n apollo-airlines-apps
+kubectl logs -n kube-system deploy/vpa-recommender --tail=40
+```
+
+Look at three key fields (and use `vpa-recommender` logs if `Recommendation` stays empty):
 - `updatePolicy.updateMode: "Off"` — advisory only; never restarts or mutates Pods.
 - `minAllowed: {cpu: 50m, memory: 64Mi}` and `maxAllowed: {cpu: 1, memory: 512Mi}` — keeps advice inside safe bounds.
-- No admission webhook deployed — Stage 7 bundles `vpa-recommender` and `vpa-updater` only, avoiding webhook certificate complexity since nothing mutates Pods at creation time.
+- No admission webhook deployed — Stage 7 bundles `vpa-recommender` and `vpa-updater` only (`vpa-admission-controller` is intentionally omitted), avoiding webhook certificate complexity since nothing mutates Pods at creation time.
+
+### How `requests == limits` (`Guaranteed` QoS) interacts with VPA
+
+Stage 7 sets `requests` and `limits` identically from `tiers` in `values.yaml` (`Guaranteed` QoS — for example `100m / 128Mi` on `search`). When you apply a VPA recommendation by updating `tiers.default` in `values.yaml`, Helm updates **both `requests` and `limits`** together.
+
+By contrast, if someone switches a VPA to `updateMode: "Auto"` on a cluster with the admission controller, VPA scales `limits` proportionally with `requests` to preserve the original `limit/request` ratio (avoiding `requests > limits` validation errors)—unless `controlledValues: RequestsOnly` is set in `containerPolicies`, which locks `limits` at the Pod spec value while adjusting only `requests`.
 
 :::tip[Full capacity & staging VPA exercise]
 When you are ready to run the 14-minute normal-policy Gateway load curve (`stages/stage7/k6/capacity.js`, `10 → 50 → 100 → 200 req/s`) and collect live `search-vpa` recommendations on `staging`, follow the step-by-step instructions in the [Stage 7 walkthrough](../../stage-7#normal-policy-capacity-and-cache-correctness) and `stages/stage7/PERFORMANCE.md`. Remember: autoscalers can redistribute existing node capacity (`PriorityClass` preempts `apollo-airlines-app-low` if full), **not invent hardware** — once worker CPU/RAM fills up, new replicas wait in `Pending` until Stage 9's cloud Cluster Autoscaler adds nodes.

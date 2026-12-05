@@ -56,7 +56,7 @@ Stage 7 fixes these in a fixed order: **measure first, then cache, then scale ou
 | `scripts/apply.sh` | Installs metrics-server (and VPA outside dev) before the chart | Extends Stage 6's |
 | `scripts/scaling-lab.sh` | Real load → HPA scale-out across workers → scale-in, then restores everything | New |
 | `../../learner-work/stage7/` | Author-Before-Bootstrap `search-hpa.yaml` (`autoscaling/v2`) lab | Offline authoring practice before bootstrapping |
-| — | `signals-lab.sh`, `slo-lab.sh`, `select-signals.py` | Removed: the observability stack now installs in one go |
+| — | `signals-lab.sh`, `select-signals.py` | Removed (`observability-lab.sh` replaces them; `slo-lab.sh` remains) |
 
 ## Walkthrough
 
@@ -83,12 +83,14 @@ helm template apollo11 stages/stage7/helm/apollo11 \
 ```bash
 bash stages/stage7/scripts/apply.sh --env dev
 kubectl get deploy metrics-server -n kube-system
+kubectl get apiservice v1beta1.metrics.k8s.io
 kubectl top pods -n apollo-airlines-apps -l app=search        # works now
 kubectl get hpa search-hpa -n apollo-airlines-apps
 ```
 
-- **What happens:** [`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/scripts/apply.sh) installs the Stage 6 stack as before, plus metrics-server. In dev it skips the VPA bundle. The HPA starts reporting `TARGETS` like `3%/70%` within about 30 s.
+- **What happens:** [`apply.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/scripts/apply.sh) installs the Stage 6 stack as before, plus metrics-server. In dev it skips the VPA bundle unless `--with-vpa` is passed. The HPA starts reporting `TARGETS` like `3%/70%` within about 30 s.
 - **What metrics-server is:** a small cluster add-on that collects CPU and memory from each kubelet and serves them as the `metrics.k8s.io` API. `kubectl top` and the HPA both read it.
+- **Inspecting metrics-server:** if `kubectl top` or `search-hpa` returns errors or `<unknown>`, check `kubectl describe apiservice v1beta1.metrics.k8s.io`, `kubectl logs -n kube-system deploy/metrics-server --tail=40`, and its args (`kubectl get deploy metrics-server -n kube-system -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'`). `stages/stage7/helm/apollo11/bundles/metrics-server-install.yaml` configures `--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`, `--metric-resolution=15s`, and `--kubelet-insecure-tls` (required on `kind` because kind kubelets use self-signed serving certs without node `InternalIP` SANs).
 - **Why not use Prometheus for this?** Prometheus (Stage 6) is for people and alerts. The HPA reads the standard resource-metrics API, which metrics-server provides. Two consumers, two purposes.
 
 ### Step 2: Read the cache-aside code
@@ -127,15 +129,17 @@ A change is only "better" against a measured "before". The [k6 README](https://g
 
 ```bash
 NS=apollo-airlines-apps
-kubectl port-forward -n $NS svc/search 18083:8083 >/dev/null 2>&1 &   # bypass the Gateway: measure the app, not TLS
 kubectl delete hpa search-hpa -n $NS                  # pause autoscaling: replica count must not change mid-run
 kubectl scale deploy/search -n $NS --replicas=1
 export SEARCH_DATE=$(date -u +%F)
 
 kubectl set env deploy/search -n $NS CACHE_ENABLED=false
-kubectl rollout status deploy/search -n $NS            # restart the port-forward if the rollout ended it
+kubectl rollout status deploy/search -n $NS
+kubectl port-forward -n $NS svc/search 18083:8083 >/dev/null 2>&1 &   # bypass the Gateway: measure the app, not TLS
+PF_PID=$!; sleep 2
 BASE_URL=http://localhost:18083 EXPECT_CACHE=off \
   k6 run --summary-export baseline-summary.json stages/stage7/k6/search.js
+kill "$PF_PID" 2>/dev/null || true
 ```
 
 What [`search.js`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/k6/search.js) holds fixed:
@@ -155,15 +159,20 @@ thresholds: {
 - **What a fair comparison needs:** same image, date, routes, request rate and replica count. Only `CACHE_ENABLED` changes. That is why the HPA is paused: if replicas also changed, you couldn't tell which change helped.
 - **Why constant arrival rate:** k6 sends 50 requests/s whether responses are fast or slow. A slow service then shows up as latency or dropped iterations, not as fewer requests.
 - **Use Stage 6 while it runs:** in Prometheus, `sum(rate(http_requests_total{service="flight",path="/api/flights"}[1m]))` shows the load search puts on flight. With the cache off it matches search's rate.
-- **A failed threshold is a result:** if the baseline misses `p(95)<200`, k6 exits non-zero. That is data, not a broken lab.
+- **Reading k6 stdout and exit code `99`:** k6 prints `http_req_duration` (`avg`, `p(90)`, `p(95)`), `http_req_waiting` (server TTFB), `http_req_failed`, `iterations`, `dropped_iterations`, and `vus`/`vus_max`. If any threshold fails (such as `p(95)<200`), k6 exits with code `99` (`0` on pass). That is baseline data, not a broken lab.
+- **Script env knobs:** `search.js` honors `BASE_URL`, `RATE` (default `50`), `DURATION` (default `2m`), `SEARCH_DATE`, and `EXPECT_CACHE` (`on`/`off`); `capacity.js` honors `BASE_URL`, `HOST_HEADER` (default `search.apollo.local`), and `SEARCH_DATE`.
 
 ### Step 4: Turn the cache on, and prove it three ways
 
 ```bash
+NS=apollo-airlines-apps
 kubectl set env deploy/search -n $NS CACHE_ENABLED=true
 kubectl rollout status deploy/search -n $NS
+kubectl port-forward -n $NS svc/search 18083:8083 >/dev/null 2>&1 &
+PF_PID=$!; sleep 2
 BASE_URL=http://localhost:18083 EXPECT_CACHE=on \
   k6 run --summary-export optimized-summary.json stages/stage7/k6/search.js
+kill "$PF_PID" 2>/dev/null || true
 jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: .dropped_iterations.count}' \
   baseline-summary.json optimized-summary.json
 ```
@@ -171,6 +180,7 @@ jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value
 Then look at one key directly:
 
 ```bash
+NS=apollo-airlines-apps
 D=$(date -u +%F); URL="http://localhost:8083/api/search?origin=BOM&destination=SIN&date=$D"
 kubectl exec -n $NS redis-0 -- redis-cli del "search:BOM:SIN:$D"
 kubectl exec -n $NS deploy/search -- sh -c "wget -S -O /dev/null '$URL' 2>&1 | grep -i x-cache"   # MISS
@@ -182,7 +192,7 @@ kubectl exec -n $NS deploy/search -- wget -qO- http://127.0.0.1:8083/metrics | g
 - **The three proofs:** the header says which code path ran; the counters say how often; the Redis key says what is stored and for how long. The header alone could be wrong; the three together can't all be.
 - **What to expect:** hit rate 0 with the cache off, above 0.9 with it on. Flight's request rate in Prometheus drops sharply. Whether p95 improves on a laptop with six routes is **an observation, not a given**. Record what you measured.
 - **Why the hit rate is so high here:** six routes repeat. Each (origin, destination, date) is its own key, so real traffic spread over many routes and dates gets a lower hit rate.
-- **Restore before moving on:** exit the k6 README's terminal to trigger its restore, or run `bash stages/stage7/scripts/apply.sh --env dev --skip-build`. Check `kubectl get hpa search-hpa -n $NS` is back.
+- **Restore before moving on:** if you followed the k6 README's script, exit its terminal to trigger its restore trap; if you ran Step 3's `kubectl delete hpa` directly, restore the HPA via `bash stages/stage7/scripts/apply.sh --env dev --skip-build`. Check `kubectl get hpa search-hpa -n $NS` is back.
 
 What the cache costs, so you know it when you see it:
 
@@ -216,6 +226,7 @@ spec:
 ```
 
 ```bash
+NS=apollo-airlines-apps
 kubectl explain horizontalpodautoscaler.spec.behavior
 kubectl describe hpa search-hpa -n $NS | sed -n '/Metrics:/,/Events:/p'
 kubectl get deploy search -n $NS -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
@@ -257,7 +268,11 @@ affinity:
       - weight: 100
         preference: {matchExpressions: [{key: apollo11.io/search-pool, operator: In, values: [dedicated]}]}
 topologySpreadConstraints:           # preserved from Stage 4's search-dep.yaml into Helm values
-  - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, nodeTaintsPolicy: Honor}
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    nodeTaintsPolicy: Honor
+    labelSelector: {matchLabels: {app: search}}
 ```
 
 - **What you see:** `TARGETS` climbs above 10%, `REPLICAS` goes 1 → 3, the new Pods land across *both* workers, then it drops back to 1.
@@ -268,11 +283,15 @@ topologySpreadConstraints:           # preserved from Stage 4's search-dep.yaml 
 
 ### Step 7: VPA: advice on requests, not action
 
-A **VPA** (VerticalPodAutoscaler) watches a workload's real CPU and memory use and recommends requests. Dev turns it off, so render it for staging (and inspect the VPA schema with `kubectl explain verticalpodautoscaler.spec` on a cluster with the VPA CRD installed, such as `staging`):
+A **VPA** (VerticalPodAutoscaler) watches a workload's real CPU and memory use and recommends requests. Dev turns it off by default, so either render the staging template locally or pass `--with-vpa` to `apply.sh --env dev` (no need to reinstall `staging` first):
 
 ```bash
 C=stages/stage7/helm/apollo11
 helm template apollo11 $C -f $C/values-staging.yaml --show-only templates/autoscaling/search-vpa.yaml
+
+# Optional: enable search-vpa directly on dev without reinstalling staging
+bash stages/stage7/scripts/apply.sh --env dev --skip-build --with-vpa
+kubectl get deploy,pods -n kube-system | grep vpa   # vpa-recommender + vpa-updater only
 ```
 
 ```yaml
@@ -316,16 +335,33 @@ stage's chart to the running release.
 
 The cache benchmark fixes one replica to isolate cache impact. Capacity is a
 separate run through the Gateway, preserving the HPA's normal 70% target and
-stabilization windows. From the Apollo11 root, with trusted TLS and host name
-resolution (see [Local Gateway and browser access](./labs/local-access) for `/etc/hosts`
-setup; on Docker Desktop without host-to-MetalLB routing, see the port-forward or containerized test route):
+stabilization windows. First extract the edge certificate:
 
 ```bash
 export KUBE_CONTEXT=kind-apollo11
 kubectl --context "$KUBE_CONTEXT" -n apollo-airlines-apps get secret apollo-edge-tls \
   -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-capacity.crt
+```
+
+- **Linux (direct MetalLB + `/etc/hosts` for `search.apollo.local`):**
+
+```bash
 SSL_CERT_FILE=/tmp/apollo-capacity.crt BASE_URL=https://search.apollo.local \
   k6 run --summary-export capacity.json stages/stage7/k6/capacity.js
+```
+
+- **Docker Desktop (macOS / Windows, via Envoy Gateway `port-forward`):** forward port `18443` to the Envoy Gateway Service in one terminal and pass `HOST_HEADER=search.apollo.local` in a second:
+
+```bash
+# Terminal 1
+ENVOY_SERVICE=$(kubectl --context "$KUBE_CONTEXT" -n envoy-gateway-system get svc \
+  -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
+  -o jsonpath='{.items[0].metadata.name}')
+kubectl --context "$KUBE_CONTEXT" -n envoy-gateway-system port-forward "svc/$ENVOY_SERVICE" 18443:443
+
+# Terminal 2 (--insecure-skip-tls-verify is needed on 127.0.0.1 because apollo-edge-tls SANs are DNS:*.apollo.local)
+BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local \
+  k6 run --insecure-skip-tls-verify --summary-export capacity.json stages/stage7/k6/capacity.js
 ```
 
 Watch `kubectl get hpa,pods -n apollo-airlines-apps -w` in another terminal.
@@ -342,7 +378,7 @@ soft-spread example remains unchanged.
 For Redis outage/recovery, stale seat counts, concurrent misses, and the required
 staging VPA recommendation exercise, follow the pinned
 [PERFORMANCE.md](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/PERFORMANCE.md).
-Dev skips VPA. Tear dev down before installing staging; require nonempty lower,
+Dev skips VPA by default (pass `--with-vpa` to `apply.sh --env dev` for quick local testing, or tear dev down before installing staging); require nonempty lower,
 target and upper recommendations while update mode stays `Off`. These staging
 steps were not rerun in the October 22 verification pass.
 

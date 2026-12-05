@@ -6,11 +6,11 @@ sidebar_label: "Command Reference"
 
 # The Apollo11 Kubernetes Command Reference
 
-Commands grouped by task. Namespaces: `apollo-airlines` (Stage 1), `apollo-airlines-apps` / `-ui` (Stage 2+), `apollo-observability` (Stage 6+).
+Commands grouped by task across all stages. Namespaces: `apollo-airlines` (Stage 1), `apollo-airlines-apps` / `apollo-airlines-ui` (Stage 2+), `apollo-observability` (Stage 6+), `argocd` (Stage 5/7 GitOps).
 
 ---
 
-## 🏗️ 1. Cluster & Node Operations (`kind` & `kubectl`)
+## 🏗️ 1. Cluster, Nodes & Container Runtime (`kind`, `kubectl`, `crictl`)
 
 ### Managing Local Clusters
 ```bash
@@ -174,11 +174,10 @@ kubectl get svc -A
 kubectl get endpoints -n apollo-airlines-apps
 kubectl get endpointslices -n apollo-airlines-apps
 
-# Inspect Gateway API infrastructure
-kubectl get gatewayclass
-kubectl get gateway -A
-kubectl get httproutes -A
-kubectl get referencegrants -A
+# Inspect Gateway API infrastructure & Envoy Gateway
+kubectl get gatewayclass,envoyproxy -A
+kubectl get gateway,httproute,referencegrants -A
+kubectl get pods -n envoy-gateway-system
 
 # Check conditions on Envoy Gateway (verify Programmed=True)
 kubectl describe gateway apollo-gateway -n apollo-airlines-apps
@@ -186,11 +185,22 @@ kubectl describe gateway apollo-gateway -n apollo-airlines-apps
 # Retrieve the external LoadBalancer IP assigned by MetalLB
 kubectl get gateway apollo-gateway -n apollo-airlines-apps \
   -o jsonpath='{.status.addresses[0].value}'
+
+# Inspect MetalLB pools, advertisements & speaker/controller pods
+kubectl get ipaddresspool,l2advertisement -n metallb-system
+kubectl get pods -n metallb-system
+
+# Inspect CoreDNS & kube-proxy in kube-system
+kubectl get pods,cm -n kube-system -l k8s-app=kube-dns
+kubectl get pods -n kube-system -l k8s-app=kube-proxy
+
+# Inspect TLS certificate SANs & expiry from a Secret
+kubectl get secret apollo-edge-tls -n apollo-airlines-apps -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -dates -ext subjectAltName
 ```
 
 ---
 
-## 💾 6. StatefulSets & Storage
+## 💾 6. StatefulSets, Storage & PostgreSQL
 
 ```bash
 # List StatefulSets and their replicas
@@ -204,12 +214,22 @@ kubectl get pv
 
 # View available StorageClasses and provisioners
 kubectl get storageclass
+
+# Interactive psql & common inspection meta-commands (\l, \dt, \d <table>)
+kubectl exec -it -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity
+kubectl exec -n apollo-airlines-apps booking-db-0 -- psql -U postgres -d booking -c '\dt'
+kubectl exec -n apollo-airlines-apps booking-db-0 -- psql -U postgres -d booking -c 'SELECT pid, usename, datname, state FROM pg_stat_activity;'
+
+# Logical backup and restore rehearsal (plain SQL / custom format)
+kubectl exec -n apollo-airlines-apps identity-db-0 -- pg_dump -U postgres identity > /tmp/identity.sql
+kubectl exec -i -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity_restore_test < /tmp/identity.sql
 ```
 
 ---
 
-## 📦 7. Helm Release Management
+## 📦 7. Delivery: Helm, Kustomize & Argo CD
 
+### Helm Release Management
 ```bash
 # Check syntax and validate a chart
 helm lint stages/stage5/helm/apollo11
@@ -218,51 +238,182 @@ helm lint stages/stage5/helm/apollo11
 helm template apollo11 stages/stage5/helm/apollo11 \
   -f stages/stage5/helm/apollo11/values-dev.yaml
 
-# Install a chart with environment overrides
-helm install apollo11 stages/stage5/helm/apollo11 \
+# Install or upgrade a chart atomically with environment overrides
+helm upgrade --install apollo11 stages/stage5/helm/apollo11 \
   -f stages/stage5/helm/apollo11/values-dev.yaml \
-  -n apollo-airlines-apps
+  -n apollo-airlines-apps --wait --timeout 10m
 
-# Upgrade an existing release
-helm upgrade apollo11 stages/stage5/helm/apollo11 \
-  -f stages/stage5/helm/apollo11/values-prod.yaml \
-  -n apollo-airlines-apps
-
-# View release revision history
+# Inspect deployed values, live rendered manifest, and revision history
+helm get values apollo11 -n apollo-airlines-apps
+helm get manifest apollo11 -n apollo-airlines-apps
 helm history apollo11 -n apollo-airlines-apps
 
-# Roll back to a previous revision
+# Run chart smoke tests & roll back if needed
+helm test apollo11 -n apollo-airlines-apps --logs
 helm rollback apollo11 1 -n apollo-airlines-apps
 
-# Uninstall a release
-helm uninstall apollo11 -n apollo-airlines-apps
+# Uninstall a release cleanly
+helm uninstall apollo11 -n apollo-airlines-apps --wait
+```
+
+### Kustomize Overlays
+```bash
+# Render an overlay locally and preview cluster diff
+kubectl kustomize stages/stage5/overlays/dev/
+kubectl diff -k stages/stage5/overlays/dev/
+
+# Apply or delete an overlay (requires pre-installed Gateway/MetalLB CRDs)
+kubectl apply -k stages/stage5/overlays/dev/
+kubectl delete -k stages/stage5/overlays/dev/
+```
+
+### Argo CD (GitOps)
+```bash
+# Port-forward Argo CD UI (https://localhost:8080) & fetch initial admin password
+kubectl port-forward svc/argocd-server -n argocd 8080:443 &
+ARGOCD_PW=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+
+# Authenticate the argocd CLI over port-forward
+argocd login localhost:8080 --username admin --password "$ARGOCD_PW" --insecure --grpc-web
+
+# Inspect Applications, diff Git vs. cluster, and sync manually (e.g., prod)
+kubectl get application,appproject -n argocd
+argocd app list
+argocd app get apollo11-prod
+argocd app diff apollo11-prod
+argocd app sync apollo11-prod
+argocd app wait apollo11-prod --health --sync
+
+# View sync history, roll back, or delete an Application
+argocd app history apollo11-prod
+argocd app rollback apollo11-prod 1
+argocd app delete apollo11-dev
 ```
 
 ---
 
-## 📈 8. Metrics, Autoscaling & Resources
+## 🔭 8. Observability: Prometheus, Alertmanager, Grafana, Loki, Tempo & Blackbox
 
 ```bash
-# Check CPU and memory consumption across worker nodes
-kubectl top nodes
+# Port-forward the observability stack (Namespace: apollo-observability)
+kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 &
+kubectl port-forward -n apollo-observability svc/alertmanager 19093:9093 &
+kubectl port-forward -n apollo-observability svc/alert-receiver 18090:8080 &
+kubectl port-forward -n apollo-observability svc/grafana 13000:3000 &     # admin / apollo-admin
+kubectl port-forward -n apollo-observability svc/loki 13100:3100 &
+kubectl port-forward -n apollo-observability svc/tempo 13200:3100 &
+kubectl port-forward -n apollo-observability svc/blackbox 19115:9115 &
 
-# Check live CPU and memory consumption across Pods
+# Inspect Operator CRDs (must live in apollo-observability with part-of=apollo-airlines)
+kubectl get prometheus,servicemonitor,prometheusrule,probe -n apollo-observability
+
+# Prometheus HTTP API (instant query, targets, rules, Alertmanager discovery)
+curl -sG localhost:19090/api/v1/query --data-urlencode 'query=sum by (service) (rate(http_requests_total[2m]))' | jq '.data.result'
+curl -s localhost:19090/api/v1/targets | jq '.data.activeTargets[] | {job: .labels.job, health, lastError}'
+curl -s localhost:19090/api/v1/alertmanagers | jq '.data.activeAlertmanagers'
+
+# Validate and unit-test Prometheus rules offline with promtool
+promtool check rules /tmp/rules.yaml
+promtool test rules test/stage6_slo_rules_test.yaml
+
+# Alertmanager API & webhook receiver inspection
+curl -s localhost:19093/api/v2/status | jq '.cluster.status'
+curl -s localhost:19093/api/v2/alerts | jq '.[] | {name: .labels.alertname, state: .status.state}'
+curl -s localhost:19093/api/v2/silences | jq '.[] | {id, state: .status.state, matchers}'
+curl -s localhost:18090/ | jq '.[0]'
+
+# Loki HTTP API (stream label is service="booking", JSON log field is "message")
+curl -sG localhost:13100/loki/api/v1/label/service/values | jq '.data'
+curl -sG localhost:13100/loki/api/v1/query_range \
+  --data-urlencode 'query={namespace="apollo-airlines-apps", service="booking"} | json | level="ERROR"' \
+  --data-urlencode 'limit=10' | jq '.data.result[].values[]'
+
+# Tempo trace search & retrieval + OTel Collector health check
+curl -sG localhost:13200/api/search --data-urlencode 'q={ resource.service.name="booking" }' | jq '.traces[:3]'
+curl -s localhost:13200/api/traces/<trace_id> | jq '.batches | length'
+kubectl logs -n apollo-observability ds/alloy --tail=40
+kubectl logs -n apollo-observability ds/otel-collector --tail=40
+
+# Direct Blackbox Exporter probe test (with debug trace)
+curl -s "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true"
+```
+
+---
+
+## 📈 9. Metrics, Autoscaling, Redis & Load Testing (`k6`, `redis-cli`)
+
+```bash
+# Check Metrics Server APIService & logs (Stage 7+)
+kubectl get apiservice v1beta1.metrics.k8s.io
+kubectl logs -n kube-system deploy/metrics-server --tail=30
+
+# Check CPU and memory consumption across worker nodes and Pods
+kubectl top nodes
 kubectl top pods -n apollo-airlines-apps
 
-# Inspect Horizontal Pod Autoscalers (HPA)
+# Inspect Horizontal Pod Autoscaler (HPA) & conditions
 kubectl get hpa -A
 kubectl describe hpa search-hpa -n apollo-airlines-apps
+kubectl get hpa search-hpa -n apollo-airlines-apps -o yaml | grep -A 20 status:
 
-# Inspect Vertical Pod Autoscaler (VPA) recommendations
+# Inspect Vertical Pod Autoscaler (VPA) components & recommendations
+kubectl get deploy,pods -n kube-system | grep vpa
 kubectl get vpa -A -o yaml
 
 # Query the raw Metrics API endpoint
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/apollo-airlines-apps/pods
+
+# Redis operational inspection (avoid FLUSHALL/FLUSHDB: shares notifications:queue!)
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli PING
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli INFO stats | grep -E 'keyspace_hits|keyspace_misses|evicted_keys'
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli INFO memory | grep -E 'used_memory_human|maxmemory_human'
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli SCAN 0 MATCH 'search:*' COUNT 50
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli LLEN notifications:queue
+
+# k6 load testing (Linux MetalLB vs. Docker Desktop port-forward without 127.0.0.1 IP SAN)
+k6 run --summary-export=/tmp/k6-baseline.json stages/stage7/k6/search.js
+BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local k6 run --insecure-skip-tls-verify stages/stage7/k6/capacity.js
 ```
 
 ---
 
-## 🐳 9. Docker & Docker Compose (Launchpad)
+## 🛡️ 10. Security, Optional Labs & Planned Cloud Reference
+
+```bash
+# RBAC & Pod inspection (live on any stage)
+kubectl auth can-i --list -n apollo-airlines-apps --as=system:serviceaccount:apollo-airlines-apps:booking
+kubectl get role,rolebinding,clusterrole,clusterrolebinding -A
+kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> --profile=restricted -- sh
+
+# Trivy local container image CVE scan (mirrors CI gate) & illustrative Cosign check
+trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 apollo11/booking:latest
+# cosign verify --certificate-identity-regexp=... --certificate-oidc-issuer=https://token.actions.githubusercontent.com ghcr.io/darshan-raul/apollo11/stage5/booking@sha256:...
+
+# Apollo companion CLI (available on Apollo11 main / commit 6cf135f+; optional)
+# apollo doctor && apollo status && apollo cluster up && apollo stage up 5
+
+# Stage 10 Optional Lab: CloudNativePG (namespace: apollo-data-lab)
+kubectl get cluster,pods -n apollo-data-lab
+kubectl describe cluster booking-lab -n apollo-data-lab
+kubectl exec -n apollo-data-lab booking-lab-1 -c postgres -- psql -U postgres -c 'SELECT client_addr, state, sync_state FROM pg_stat_replication;'
+# If kubectl-cnpg plugin is installed: kubectl cnpg status booking-lab -n apollo-data-lab
+
+# Stage 10 Optional Lab: Falco (namespace: falco)
+kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=50
+kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml
+kubectl -n falco port-forward ds/falco 8765:8765 & curl -s localhost:8765/metrics | grep falco_
+
+# Stage 9 / EKS Reference (planned / prototype — illustrative)
+# velero backup get && velero backup describe <backup> --details
+# kubectl get clusterissuer,certificate,certificaterequest -A
+# terraform -chdir=stages/eks/terraform init -backend=false && terraform -chdir=stages/eks/terraform validate
+# aws ec2 describe-nat-gateways --filter Name=state,Values=available
+# aws elbv2 describe-load-balancers && aws ec2 describe-volumes --filters Name=status,Values=available
+```
+
+---
+
+## 🐳 11. Docker & Docker Compose (Launchpad)
 
 ```bash
 # Build and launch Apollo Airlines in background
@@ -286,11 +437,15 @@ docker compose down -v
 
 ---
 
-## 🔬 10. Stage-specific one-liners
+## 🔬 12. Node Runtime (`crictl`) & Stage One-Liners
 
 ```bash
-# Which container runtime view does a node have of a Pod? (kind nodes are containers)
-docker exec apollo11-worker crictl ps --name <container>
+# Container runtime view inside a kind node (crictl talks to containerd.sock)
+docker exec apollo11-worker crictl pods
+docker exec apollo11-worker crictl ps -a --name <container>
+docker exec apollo11-worker crictl images | grep apollo11
+docker exec apollo11-worker crictl logs <container-id>
+docker exec apollo11-worker crictl inspect <container-id> | jq '.status.exitCode'
 
 # Which component produced these events? (From column)
 kubectl describe pod <pod> | sed -n '/^Events:/,$p'

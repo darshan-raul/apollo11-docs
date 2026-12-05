@@ -41,7 +41,7 @@ Watch what happened:
 - `rollout restart` bumped `booking` to a new revision (`REVISION 2`), spun up replacement Pods one at a time, waited for `/readyz` (`200 OK`), and only then scaled the old ReplicaSet to `0`.
 - Remember: **`Service/booking` stays pointed at Ready Pods throughout** because `EndpointSlice` swaps new Pod IPs in and old Pod IPs out as readiness flips.
 
-*(You will run the full broken-image rollout and `kubectl rollout undo` drill on `booking` in Step 8 of the [Stage 1 walkthrough](../../stage-1).)*
+*(You will run the full broken-image rollout and `kubectl rollout undo` drill on `search` (`apollo11/search:missing-stage1-demo`) in Step 8 of the [Stage 1 walkthrough](../../stage-1).)*
 
 ## Quick troubleshooting & common traps
 

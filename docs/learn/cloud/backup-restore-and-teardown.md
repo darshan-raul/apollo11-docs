@@ -23,6 +23,16 @@ Replicating storage across disks does **not** protect against an accidental `DRO
 
 To verify a Velero backup is real, restore into a clean environment/namespace in dependency order (StorageClass/PVCs + Databases → Secrets/Configs → Apps) and query the restored `booking` API for pre-outage bookings. A green `velero backup get` status alone proves nothing.
 
+```bash
+# Planned / Illustrative — not yet in Apollo11 (requires Velero + S3 BackupStorageLocation)
+velero backup-location get
+velero backup create apollo11-pre-upgrade \
+  --include-namespaces apollo-airlines-apps,apollo-airlines-ui --wait
+velero backup get
+velero backup describe apollo11-pre-upgrade --details
+velero restore create --from-backup apollo11-pre-upgrade --wait
+```
+
 ## Zero-Residue Teardown Order
 
 Never run `terraform destroy` blindly first. Clean up in reverse ownership order:
@@ -30,7 +40,19 @@ Never run `terraform destroy` blindly first. Clean up in reverse ownership order
 1. Delete application Ingress/Gateway/`Service type: LoadBalancer` objects and wait for cloud NLBs/ALBs to disappear.
 2. Delete PVCs (`Retain` vs `Delete` policies) and confirm no EBS volumes remain `in-use` or orphaned `available`.
 3. Run `terraform destroy` to tear down the EKS cluster, node groups, NAT gateways, and VPC.
-4. **Audit cloud billing residue:** Check for stray load balancers, unattached EBS volumes/snapshots, Elastic IPs, NAT gateways, and ECR image tags.
+4. **Audit cloud billing residue:** Check for stray load balancers, unattached EBS volumes/snapshots, Elastic IPs, NAT gateways, and ECR image tags using read-only AWS CLI queries (adapted from `stages/eks/README.md`):
+
+```bash
+# Read-only AWS residue audit (zero output expected after clean teardown)
+aws ec2 describe-nat-gateways --region us-east-1 --filter Name=state,Values=available \
+  --query 'NatGateways[].NatGatewayId' --output text
+aws elbv2 describe-load-balancers --region us-east-1 \
+  --query 'LoadBalancers[?contains(LoadBalancerName, `apollo11-dev`)].LoadBalancerArn' --output text
+aws ec2 describe-volumes --region us-east-1 --filters Name=status,Values=available \
+  --query 'Volumes[].VolumeId' --output text
+aws ec2 describe-addresses --region us-east-1 \
+  --query 'Addresses[?AssociationId==null].AllocationId' --output text
+```
 
 ## Planned Portability Deliverable: EKS → GKE
 

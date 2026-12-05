@@ -38,10 +38,18 @@ for the canonical clone → pinned checkout → bootstrap → verification seque
 
 ## Optional glass-box lab CLI (`apollo`)
 
-Prefer one command for host checks, workspace syncing, multi-node `kind` lifecycle, and clean stage transitions while still seeing every real `git`, `kind`, and stage script invocation? Install `apollo` from the `Apollo11` repo:
+Prefer one command for host checks, workspace syncing, multi-node `kind` lifecycle, and clean stage transitions while still seeing every real `git`, `kind`, and stage script invocation? Install `apollo` from the `Apollo11` repo.
+
+:::note[Requires commit `6cf135f` or newer (`main`)]
+The pinned course baseline (`18c887e6c2dde6f86cccc521686c636d0e3c3f34`) does **not** include `cli/`—on that checkout, run `./prep.sh`, `kind`, and each stage's `scripts/*.sh` directly. `cli/` was added in commit `6cf135f` on `main`.
+:::
+
+To build `apollo`, check out `main` (or `6cf135f` or newer) inside `Apollo11` (or a separate worktree) and install the binary:
 
 ```bash
-cd Apollo11/cli && make install   # builds & installs ~/.local/bin/apollo
+cd Apollo11
+git checkout main                 # cli/ requires commit 6cf135f or newer
+cd cli && make install            # builds & installs ~/.local/bin/apollo
 ```
 
 Every `apollo` subcommand echoes each underlying command it executes (`→ ...`), and accepts `--dry-run` to preview without mutating anything:

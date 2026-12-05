@@ -6,7 +6,7 @@ sidebar_label: "Mission briefing"
 # Stage 4 · Flight Control: reliability
 
 :::info[Module overview]
-- **Status:** Runnable local lab (`Apollo11/stages/stage4`, 149/149 verify checks)
+- **Status:** Runnable local lab (`Apollo11/stages/stage4`, 165/165 verify checks)
 - **Prerequisites:** [Stage 3 · Mission Data](./mission-data) (StatefulSets, PVCs, Envoy Gateway + MetalLB stack)
 - **Estimated study time:** 4–5 hours (6 chapters + Stage 4 walkthrough)
 - **Architectural shift:** Best-effort Pods with abrupt `SIGTERM` termination → production-hardened workloads with startup/liveness/readiness probes, `preStop` drains, Guaranteed QoS (`requests == limits`), `LimitRange`/`ResourceQuota`, `PriorityClass`, placement rules, and `PodDisruptionBudget`s
@@ -122,9 +122,9 @@ Follow the [Stage 4 walkthrough](../stage-4) from `Apollo11/stages/stage4` (incl
 
 <LabCard
   title="Stage 4: Probes, QoS, Scheduling & Disruption Drills"
-  badge="AUTHOR + 149 CHECKS"
+  badge="AUTHOR + 165 CHECKS"
   directory="Apollo11"
-  command="bash learner-work/stage4/check.sh && bash stages/stage4/scripts/apply.sh && bash stages/stage4/scripts/verify.sh"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage4/check.sh && bash stages/stage4/scripts/apply.sh && bash stages/stage4/scripts/verify.sh"
   environment="kind-apollo11 (2 worker nodes)"
   duration="40–45 min"
   verify="Your authored manifests pass check.sh, all Pods Guaranteed QoS, spread across workers, PDB active, and verify.sh passes."
@@ -134,6 +134,6 @@ Follow the [Stage 4 walkthrough](../stage-4) from `Apollo11/stages/stage4` (incl
 
 In the walkthrough you will:
 - **Author & deploy** all 10 upgraded workloads with decoupled probes, `preStop: sleep 5`, `Guaranteed` QoS, `LimitRange`/`ResourceQuota`, `PriorityClass`es, `topologySpreadConstraints`, and `PodDisruptionBudget`s.
-- **Inspect, break & recover** failing readiness vs. liveness probes, zero-drop rolling restarts, a blocked Eviction API request (`429`), and the 5 blind `scripts/fault-drill.sh` scenarios (`bad-readiness-path`, `bad-liveness-path`, `missing-redis-url`, `taint-block`, `oom-limit`), then pass `scripts/verify.sh` (149 checks).
+- **Inspect, break & recover** failing readiness vs. liveness probes, zero-drop rolling restarts, a blocked Eviction API request (`429`), and the 5 blind `scripts/fault-drill.sh` scenarios (`bad-readiness-path`, `bad-liveness-path`, `missing-redis-url`, `taint-block`, `oom-limit`), then pass `scripts/verify.sh` (165 checks).
 
 **Start reading:** [Probes](../learn/reliability/probes).

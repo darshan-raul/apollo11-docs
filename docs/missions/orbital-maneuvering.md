@@ -129,7 +129,7 @@ Follow the [Stage 7 walkthrough](../stage-7) from `Apollo11/stages/stage7`.
   title="Stage 7: Redis Cache-Aside, HPA Scaling & k6 Baseline"
   badge="OFFLINE + 227 CHECKS"
   directory="Apollo11"
-  command="bash learner-work/stage7/check.sh && bash stages/stage7/scripts/apply.sh --env dev --mode helm && bash stages/stage7/scripts/scaling-lab.sh"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage7/check.sh && bash stages/stage7/scripts/apply.sh --env dev --mode helm && bash stages/stage7/scripts/scaling-lab.sh"
   environment="kind-apollo11 (metrics-server + HPA + Redis + k6)"
   duration="35–45 min"
   verify="X-Cache HITs verified, HPA scales search under k6 load, and Redis outage degrades gracefully."

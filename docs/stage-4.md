@@ -47,7 +47,7 @@ Stage 4 changes no features. It changes how every workload is described to Kuber
 | `k8s/config/limitrange.yaml`, `resourcequota.yaml` | Per-namespace container min/max/default bounds and total Pod/CPU/memory quotas | New, namespace-scoped |
 | `k8s/pdb/booking-pdb.yaml`, `frontend-pdb.yaml` | `minAvailable: 1` for booking and frontend | New |
 | `code/<service>/` | Same apps, plus `/healthz/{startup,live,ready}` and SIGTERM handling | Replaces Stage 3 code; old `/healthz` and `/readyz` still answer |
-| `k8s/gateway/`, `k8s/metallb/`, `k8s/jobs/`, `k8s/config/` (rest) | Envoy Gateway, MetalLB, seed Jobs, namespaces, ConfigMap, Secret, 13 ServiceAccounts (55 YAML files total under `k8s/`) | Carried over from Stage 3 |
+| `k8s/gateway/`, `k8s/metallb/`, `k8s/jobs/`, `k8s/config/` (rest) | Envoy Gateway, MetalLB, 6 files in `k8s/jobs/` (seed Jobs + ConfigMaps), namespaces, ConfigMap, Secret, 13 ServiceAccounts (55 YAML files total under `k8s/`) | Carried over from Stage 3 (`pg-backup-cronjob.yaml` and the `pg-backup` ServiceAccount are removed in Stage 4) |
 | `scripts/apply.sh` | 8 phases: build, config + PriorityClasses + governance, workloads + PDBs, waits, Jobs, MetalLB, Gateway | Replaces Stage 3's script |
 | `scripts/verify.sh`, `fault-drill.sh`, `teardown.sh` | Full verification (probes, QoS, OOM/CPU-throttle, zero-drop rollout, eviction, placement); 5 blind drills; clean removal | — |
 | `../../learner-work/stage4/` | Author-Before-Bootstrap `booking` reliability & `booking-pdb` lab | Offline authoring practice before bootstrapping |
@@ -73,7 +73,7 @@ bash stages/stage4/scripts/apply.sh   # add --skip-build to reuse loaded images
 ```
 
 - **What happens:** the script rebuilds the six images (the code changed), applies config, PriorityClasses, `LimitRange`, and `ResourceQuota`, then workloads and PDBs, waits for the StatefulSets and Deployments, runs the seed Jobs, and finally sets up MetalLB and Envoy Gateway. It prints the Gateway IP at the end.
-- **Object names are the same as Stage 3.** On a running Stage 3 the apply becomes a rolling update. For a clean start, run `bash stages/stage3/scripts/teardown.sh` first.
+- **Object names are the same as Stage 3.** On a running Stage 3 the apply becomes a rolling update, except Stage 3's `pg-backup-cronjob.yaml` (`CronJob/pg-backup`, `pvc/pg-backups`) and `pg-backup` ServiceAccount are **removed** in Stage 4 (13 ServiceAccounts, 6 files in `k8s/jobs/`). For a clean start, run `bash stages/stage3/scripts/teardown.sh` first.
 - **Why PriorityClasses go first:** a Pod that names a PriorityClass that doesn't exist is rejected. Config always comes before the things that refer to it, as in Stage 1.
 
 ### Step 2: Read the three probes on booking
@@ -166,9 +166,11 @@ Watch it happen:
 ```bash
 NS=apollo-airlines-apps
 P=$(kubectl get pod -n $NS -l app=booking -o jsonpath='{.items[0].metadata.name}')
-kubectl logs -n $NS $P -f --timestamps &
-kubectl delete pod -n $NS $P --wait=false
-sleep 12; kill %1
+kubectl logs -n $NS "$P" -f --timestamps &
+LOG_PID=$!
+kubectl delete pod -n $NS "$P" --wait=false
+sleep 12
+kill "$LOG_PID" 2>/dev/null || true
 ```
 
 - **What happens, in order:** the Pod is marked `Terminating`. Two things then start at the same time: the endpoint controller removes it from the Service, and the kubelet runs `preStop`. After the 5 s sleep the app gets SIGTERM, logs `Received SIGTERM, shutting down gracefully`, finishes open requests and closes its database connection.
@@ -205,7 +207,65 @@ kubectl describe node apollo11-worker | sed -n '/Allocated resources/,/Events/p'
 - **QoS class** (quality of service) is a label Kubernetes derives from those numbers. `requests == limits` for CPU and memory gives `Guaranteed`. Requests lower than limits gives `Burstable`. Nothing set gives `BestEffort`. When a node runs short of memory, the kubelet evicts `BestEffort` first and `Guaranteed` last.
 - **Compared with Stage 3:** every Pod was `BestEffort`, and the "Allocated resources" section of a node showed almost nothing requested. Now it shows what Apollo has reserved.
 - **Why booking gets double:** it calls flight, identity and notification on every request, so it is the busiest service.
-- **The trade-off:** `Guaranteed` means a Pod can't borrow idle CPU above its limit. Stage 7 measures real usage before changing these numbers.
+- **The trade-off:** `Guaranteed` means a Pod can't borrow idle CPU above its limit. Stage 7 measures real usage before changing these numbers. Note that `kubectl top nodes` and `kubectl top pods` require `metrics-server` (installed in [Stage 7](./stage-7)) and fail in Stage 4 with `error: Metrics API not available`.
+
+**Observe OOMKill (`ExitCode 137`) and CPU throttling (`cpu.stat`) directly:**
+
+```bash
+# 1) Memory limit enforcement -> OOMKilled (ExitCode 137)
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: stage4-oom-probe
+  namespace: apollo-airlines-apps
+spec:
+  restartPolicy: Never
+  priorityClassName: apollo-airlines-app-low
+  containers:
+    - name: oom
+      image: apollo11/identity:latest
+      imagePullPolicy: IfNotPresent
+      command: ["python3", "-c", "a = bytearray(64 * 1024 * 1024)"]
+      resources:
+        requests: {cpu: 20m, memory: 16Mi}
+        limits:   {cpu: 20m, memory: 16Mi}
+EOF
+sleep 6
+kubectl get pod stage4-oom-probe -n apollo-airlines-apps \
+  -o jsonpath='{.status.containerStatuses[0].state.terminated.reason} {.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'
+# Expected: OOMKilled 137
+kubectl delete pod stage4-oom-probe -n apollo-airlines-apps
+
+# 2) CPU quota enforcement -> throttling counters in /sys/fs/cgroup/cpu.stat
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: stage4-cpu-probe
+  namespace: apollo-airlines-apps
+spec:
+  restartPolicy: Never
+  priorityClassName: apollo-airlines-app-low
+  containers:
+    - name: burn
+      image: apollo11/identity:latest
+      imagePullPolicy: IfNotPresent
+      command:
+        - python3
+        - -c
+        - |
+          import time; end=time.time()+3.0; x=0
+          while time.time()<end: x+=1
+          print(open('/sys/fs/cgroup/cpu.stat').read())
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits:   {cpu: 10m, memory: 32Mi}
+EOF
+sleep 8
+kubectl logs -n apollo-airlines-apps stage4-cpu-probe   # nr_throttled > 0 and throttled_usec > 0
+kubectl delete pod stage4-cpu-probe -n apollo-airlines-apps
+```
 
 ### Step 5b: Namespace governance with `LimitRange` and `ResourceQuota`
 
@@ -233,6 +293,12 @@ spec:
 ```bash
 kubectl explain limitrange.spec.limits
 kubectl describe limitrange,resourcequota -n apollo-airlines-apps
+
+# Test ResourceQuota admission rejection (exceeds apollo-airlines-quota limits.memory=4Gi)
+kubectl run quota-test -n apollo-airlines-apps --image=busybox:1.36 --restart=Never \
+  --overrides='{"spec":{"containers":[{"name":"quota-test","image":"busybox:1.36","resources":{"requests":{"cpu":"100m","memory":"2Gi"},"limits":{"cpu":"100m","memory":"2Gi"}}}]}}' \
+  -- sleep 10
+# Error from server (Forbidden): pods "quota-test" is forbidden: exceeded quota: apollo-airlines-quota, requested: limits.memory=2Gi,requests.memory=2Gi, used: limits.memory=...,requests.memory=..., limited: limits.memory=4Gi,requests.memory=4Gi
 ```
 
 - **Negative boundary:** `LimitRange` and `ResourceQuota` operate strictly at `kube-apiserver` **admission time**—they inject defaults into Pods that omit `resources` (such as seed Jobs) and reject Pods that breach container or namespace totals. They do not throttle or kill already-running containers; runtime cgroup throttling and OOMKills are enforced on the node by `containerd` and the Linux kernel from each container's `resources.limits`.
@@ -305,6 +371,14 @@ evict ${PODS[0]}     # allowed
 evict ${PODS[1]}     # refused: "Cannot evict pod as it would violate the pod disruption budget"
 kubectl rollout status deploy/booking -n $NS
 kubectl get pdb booking-pdb -n $NS      # ALLOWED DISRUPTIONS back to 1
+
+# Hands-on PDB drain drill on the worker node not running booking-db-0 (multi-worker kind-apollo11):
+DB_NODE=$(kubectl get pod booking-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
+NODE=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx "$DB_NODE" | head -n1)
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data
+# Watches Eviction API respect booking-pdb/frontend-pdb (HTTP 429 retries until replacement is Ready)
+kubectl uncordon "$NODE"
+kubectl get nodes                       # Ready again; replacement/DB Pods can schedule back
 ```
 
 - **A voluntary disruption** is a Pod removal someone planned: `kubectl drain`, a cluster upgrade, an autoscaler removing a node. These go through the **Eviction API**, and the Eviction API checks PDBs.
@@ -319,7 +393,9 @@ Once Stage 4 is healthy, practice diagnosing live probe, config, taint, and OOM 
 ```bash
 bash stages/stage4/scripts/fault-drill.sh --list
 bash stages/stage4/scripts/fault-drill.sh --inject --context kind-apollo11
-# Diagnose via Status -> Events -> Detail -> Logs -> Behavior (record in learner-work/EVIDENCE_TEMPLATE.md)
+mkdir -p learner-work/stage4/work
+cp learner-work/EVIDENCE_TEMPLATE.md learner-work/stage4/work/fault-drill.md
+# Diagnose via Status -> Events -> Detail -> Logs -> Behavior in learner-work/stage4/work/fault-drill.md
 # Fix manually and prove recovery, then validate:
 bash stages/stage4/scripts/fault-drill.sh --verify --context kind-apollo11
 # Or reset cleanly:
@@ -332,11 +408,11 @@ Available drill IDs (`--inject-id <name>`): `bad-readiness-path`, `bad-liveness-
 
 | You see | Likely cause | First command |
 |---|---|---|
-| `0/1 Running`, `RESTARTS 0` | Readiness failing: its own DB or Redis is unreachable | `kubectl exec deploy/<svc> -- wget -qO- http://127.0.0.1:<port>/healthz/ready` |
+| `0/1 Running`, `RESTARTS 0` | Readiness failing: its own DB or Redis is unreachable | `kubectl exec -n apollo-airlines-apps deploy/<svc> -- sh -c 'wget -qO- http://127.0.0.1:<port>/healthz/ready 2>/dev/null \|\| python3 -c "import urllib.request; print(urllib.request.urlopen(\"http://127.0.0.1:<port>/healthz/ready\").read().decode())"'` (use `-n apollo-airlines-ui` for `frontend`; `identity` is `python:3.12-slim` without `wget`) |
 | Restarts climbing, `Liveness probe failed` events | Process hung, or liveness too strict | `kubectl describe pod <pod>` → Events; `kubectl logs <pod> --previous` |
 | Restarts during start-up, `Startup probe failed` | Start-up took longer than 30 s | `kubectl describe pod <pod>`; compare with `periodSeconds × failureThreshold` |
 | `Pending`, `FailedScheduling … Insufficient cpu/memory` | Requests don't fit on any node | `kubectl describe node <node>` → Allocated resources |
-| `OOMKilled`, exit code 137 | Container used more than its memory limit | `kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` |
+| `OOMKilled`, exit code 137 | Container used more than its memory limit | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` (use `.state.terminated.reason` for `restartPolicy: Never` Pods) |
 | Pod takes exactly its grace period to stop | App ignores SIGTERM, killed by SIGKILL | `kubectl logs <pod>` for the SIGTERM line |
 | `kubectl drain` hangs | A PDB allows 0 disruptions (too few ready replicas) | `kubectl get pdb -A` |
 | Pod rejected: PriorityClass not found | `config/` not applied first | `kubectl get priorityclass` |

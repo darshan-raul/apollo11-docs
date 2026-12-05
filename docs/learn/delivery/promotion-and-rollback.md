@@ -1,6 +1,6 @@
 ---
 title: "Promotion and rollback"
-description: "Promote immutable image tags from dev -> staging -> prod via Git PRs, pick the right rollback mechanism (rollout undo vs helm rollback vs git revert), and understand DB limits."
+description: "Promote convention-pinned sha-<commit> tags and cryptographically immutable @sha256 digests from dev -> staging -> prod via Git PRs, pick the right rollback mechanism (rollout undo vs helm rollback vs git revert), and understand DB limits."
 ---
 
 # Promotion and rollback
@@ -8,14 +8,14 @@ description: "Promote immutable image tags from dev -> staging -> prod via Git P
 *Stage 5 · Payload Integration*
 
 :::info[What you will build and learn]
-- Implement **build once, promote through Git** across `dev` → `staging` → `prod` using immutable `sha-<commit>` tags.
+- Implement **build once, promote through Git** across `dev` → `staging` → `prod` using convention-pinned `sha-<commit>` / `v1.0.0` tags or cryptographically immutable `@sha256:...` digests.
 - Contrast the three Kubernetes rollback tools (`kubectl rollout undo`, `helm rollback`, `git revert`) so they never fight each other.
 - Know what **zero** Kubernetes rollback can undo (`booking-db` rows and schema changes) and how expand-and-contract migrations protect you.
 :::
 
 ## Promotion in Apollo
 
-Promotion means **building and Trivy-scanning a container image once**, proving it in `dev` and `staging`, and then opening a small Git pull request updating only the **image tag pointer** in `values-prod.yaml` (or `stages/stage5/overlays/prod/kustomization.yaml`).
+Promotion means **building and Trivy-scanning a container image once**, proving it in `dev` and `staging`, and then opening a small Git pull request updating only the **image pointer** in `values-prod.yaml` (or `stages/stage5/overlays/prod/kustomization.yaml`).
 
 Look at how clean an environment promotion diff looks in Git:
 
@@ -25,14 +25,32 @@ Look at how clean an environment promotion diff looks in Git:
  image:
    repository: ghcr.io/darshan-raul/apollo11/stage5
 -  tag: sha-111aaaa
-+  tag: sha-18c887e    # Exact image digest already verified in dev & staging
++  tag: sha-18c887e    # Exact image tag already verified in dev & staging
    pullPolicy: Always
  apps:
    booking:
      replicas: 3       # Environment knobs (replicas, PDBs) stay separate from the artifact
 ```
 
+Tags such as `sha-<commit>` and `v1.0.0` are **convention-pinned**—CI never re-pushes them, though all OCI tags remain mutable registry pointers by protocol. When strict **cryptographic immutability** is required (guaranteeing identical manifest bytes even if someone overwrote a tag), pin an `@sha256:...` digest directly in the manifest or Kustomize `images:` block:
+
+```yaml
+# Pinning by registry digest guarantees identical image bytes across every pull
+images:
+  - name: apollo11/booking
+    newName: ghcr.io/darshan-raul/apollo11/stage5/booking
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
 *(Reminder for Argo CD fork workflows: Argo CD only sees commits **pushed to your remote branch** matching `targetRevision`. Unpushed edits on your laptop never reach the cluster; see Step 6 of the [Stage 5 walkthrough](../../stage-5#step-6-argo-cd-git-applies-the-change).)*
+
+Because `apollo11-prod` uses manual sync, after merging the promotion PR you review the diff and approve the rollout with the `argocd` CLI:
+
+```bash
+argocd app diff apollo11-prod --grpc-web        # Verify only the promoted image tag/digest changed
+argocd app sync apollo11-prod --grpc-web        # Apply the approved promotion to prod
+argocd app wait apollo11-prod --health --sync --grpc-web
+```
 
 ## Choosing the right rollback mechanism
 
@@ -42,7 +60,14 @@ Using the wrong undo command under the wrong tool creates instant confusion—fo
 |---|---|---|---|
 | **Raw `kubectl` (Stage 1–4)** | `kubectl rollout undo deploy/booking -n apollo-airlines-apps` | **One Deployment only** (`booking`) | Leaves other Deployments, ConfigMaps, and HTTPRoutes untouched |
 | **Plain Helm (`apply.sh --mode helm`)** | `helm rollback apollo11 1 -n apollo-airlines-apps --wait` | **Entire release** as new revision `N+1` | Your local `values-*.yaml` in Git still holds the bad tag until you fix Git too |
-| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync) | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift |
+| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync), or `argocd app rollback apollo11-prod <id>` | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift; on `auto-sync` apps (`dev`/`staging`), `argocd app rollback` is overwritten unless Git is reverted too |
+
+For manual-sync production (`apollo11-prod`), inspect sync revisions and roll back via Argo CD CLI (then open a `git revert` PR so Git matches):
+
+```bash
+argocd app history apollo11-prod --grpc-web
+argocd app rollback apollo11-prod 0 --grpc-web
+```
 
 Notice also how Helm numbers history: rolling back from revision `2` to revision `1` does **not** erase revision `2`—it appends revision `3` (`Rollback to 1`) so your audit trail stays intact.
 

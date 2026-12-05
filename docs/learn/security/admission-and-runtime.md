@@ -17,8 +17,41 @@ Stages 5–7 already build backend images with non-root users (`USER 10001:10001
 
 ## Two separate boundaries: Admission vs. Node Runtime
 
-- **Pre-persistence admission (`kube-apiserver`):** Built-in **Pod Security Admission (PSA)** (`privileged`, `baseline`, `restricted` namespace labels with `enforce`/`audit`/`warn`) and webhooks like **Kyverno** inspect manifests *before* `etcd` stores them. Anything violating `restricted` (for example `runAsUser: 0` or `privileged: true`) is rejected before scheduling. Note: PSA applies to newly created Pods, not retro-killing already-running ones.
+- **Pre-persistence admission (`kube-apiserver`, `Mutating → Validating`):** Admission always runs in two sequential phases *before* `etcd` stores an object:
+  1. **Mutating phase first:** Built-in controllers (like `LimitRange` default injection) and mutating webhooks (like Kyverno mutate rules) modify the incoming Pod spec.
+  2. **Validating phase second:** Validating webhooks, built-in **Pod Security Admission (PSA)** (`privileged`, `baseline`, `restricted` namespace labels), and `ResourceQuota` inspect the **final mutated** Pod spec. Running mutators before validators guarantees that injected defaults or sidecars cannot bypass `restricted` or quota checks. Anything violating `restricted` (for example `runAsUser: 0` or `privileged: true`) is rejected before scheduling. Note: PSA applies to newly created Pods, not retro-killing already-running ones.
 - **Runtime sandboxing (`containerd` + Linux kernel):** Executes the `securityContext` on the node.
+
+Planned Stage 8 PSA namespace labels (`apollo-airlines-apps` and `apollo-airlines-ui`):
+
+```yaml
+# Planned / Illustrative — not yet in Apollo11
+metadata:
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+```
+
+Even before Stage 8 lands, you can test whether an arbitrary manifest passes server-side admission against a `restricted` namespace using `--dry-run=server` (no Pod is persisted to `etcd`):
+
+```bash
+kubectl apply --dry-run=server -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-probe
+  namespace: apollo-airlines-apps
+spec:
+  containers:
+    - name: test
+      image: busybox:1.37.0
+      securityContext:
+        runAsUser: 0
+EOF
+# Under a restricted namespace, kube-apiserver rejects this at admission before etcd persistence.
+```
 
 ## The four planned Pod hardening settings
 
@@ -37,7 +70,7 @@ Hardening images (distroless or read-only filesystems without `sh`, `curl`, or p
 2. **How do you debug a shell-less, read-only container?** Never add `curl` back into production images or relax `readOnlyRootFilesystem`. Use **ephemeral containers** via `kubectl debug --profile=restricted`:
 
 ```bash
-kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.36 --target=<container> --profile=restricted
+kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> --profile=restricted -- sh
 ```
 
 That attaches a temporary troubleshooting container sharing the target Pod's network/process view without changing your runtime image or restarting traffic.

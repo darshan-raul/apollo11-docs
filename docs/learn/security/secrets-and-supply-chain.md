@@ -13,7 +13,13 @@ Only the CI **Trivy** vulnerability gate runs today in `.github/workflows/main.y
 
 Stage 7 leaves two security gaps at opposite ends of delivery:
 
-1. **Plaintext credentials in Git:** `POSTGRES_PASSWORD` and `JWT_SECRET` live as Helm defaults and render into base64 Kubernetes `Secret`s (`base64` is encoding, not encryption).
+1. **Plaintext credentials in Git:** `POSTGRES_PASSWORD` and `JWT_SECRET` live as Helm defaults and render into base64 Kubernetes `Secret`s (`base64` is encoding, not encryption). Inspect Stage 7's live Secret directly to prove it:
+
+```bash
+kubectl --context kind-apollo11 -n apollo-airlines-apps get secret apollo-airlines-secrets \
+  -o jsonpath='{.data.JWT_SECRET}' | base64 -d; echo
+```
+
 2. **Untrusted runtime provenance:** CI scans images with Trivy before pushing to GHCR, but the cluster itself does not verify cryptographic signatures or block unsigned images at admission.
 
 ## Vault + ESO: Keep real secrets out of Git
@@ -36,7 +42,20 @@ Also watch out for **`JWT_SECRET` rolling windows**: during a `RollingUpdate`, o
 
 ## Supply chain: Trivy + immutable digests + Cosign
 
-CI already scans built images with **Trivy** before pushing to GHCR. Stage 8 completes cluster enforcement by signing images with **Cosign**, referencing **immutable `@sha256:...` digests** instead of mutable tags (`:latest`), and enforcing a **Kyverno** verification policy (`Audit` first, then `Enforce`) so `kube-apiserver` rejects unsigned or unscanned images.
+CI already scans built images with **Trivy** before pushing to GHCR (`trivy` is also pre-installed by `Apollo11/prep.sh` / `mise.toml`), so you can scan your local Stage 7 image right now:
+
+```bash
+# Live against your local Stage 7 Docker image
+trivy image --severity HIGH,CRITICAL --ignore-unfixed apollo11/booking:latest
+```
+
+Stage 8 completes cluster enforcement by signing images with **Cosign**, referencing **immutable `@sha256:...` digests** instead of mutable tags (`:latest`), syncing Vault secrets via ESO, and enforcing a **Kyverno** verification policy (`Audit` first, then `Enforce`) so `kube-apiserver` rejects unsigned or unscanned images:
+
+```bash
+# Planned / Illustrative — not yet in Apollo11 (requires Vault/ESO and Cosign-signed registry images)
+kubectl get externalsecret -n apollo-airlines-apps
+cosign verify ghcr.io/<org>/apollo11-booking@sha256:<digest>
+```
 
 <KnowledgeCheck
   title="Check your understanding"

@@ -53,13 +53,27 @@ Install into `kube-system` only if a desktop app is unavailable, and uninstall a
 
 ```bash
 helm repo add headlamp https://kubernetes-sigs.github.io/headlamp/
+helm repo update
 helm install headlamp headlamp/headlamp --namespace kube-system
 kubectl -n kube-system rollout status deploy/headlamp
 kubectl -n kube-system create token headlamp
-kubectl -n kube-system port-forward svc/headlamp 8080:80
-# Open http://localhost:8080 and paste the ServiceAccount token
+# Port 8080 collides with Stage 1 svc/identity port-forward (8080:8080); use 18080:80 instead:
+kubectl -n kube-system port-forward svc/headlamp 18080:80
+# Open http://localhost:18080 and paste the ServiceAccount token
 # Cleanup: helm uninstall headlamp --namespace kube-system
 ```
+
+For read-only inspection without `cluster-admin`, create a separate ServiceAccount bound to the built-in `view` ClusterRole and mint its token instead:
+
+```bash
+kubectl -n kube-system create serviceaccount headlamp-ro
+kubectl create clusterrolebinding headlamp-ro-view \
+  --clusterrole=view \
+  --serviceaccount=kube-system:headlamp-ro
+kubectl -n kube-system create token headlamp-ro --duration=1h
+```
+
+*(Read-only `view` lets you browse Pods, Deployments, Services, ConfigMaps, and logs, while hiding Secrets and blocking edits/deletes. Clean up both objects alongside `helm uninstall`: `kubectl delete clusterrolebinding headlamp-ro-view && kubectl -n kube-system delete sa headlamp-ro`.)*
 
 ### Navigate the layout
 
@@ -151,8 +165,16 @@ kill "$PF_PID"
 
 ```text
 # Headlamp Pods table & Map briefly show the replacement Pod entering Running -> Ready (2/2)
-{"status":"ready"}
+{"status":"ok"}
 ```
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| In-cluster UI returns `401 Unauthorized` | Short-lived ServiceAccount JWT expired | Mint a fresh token with `kubectl -n kube-system create token headlamp --duration=1h` (or `headlamp-ro` for read-only) and sign in again |
+| Windows Headlamp cannot reach `127.0.0.1:6443` in WSL2 | Stale kubeconfig port after WSL/Docker restart, or Windows cannot reach WSL2 loopback forwarding | Confirm `kubectl --context kind-apollo11 get nodes` inside WSL2, re-import `\\wsl$\<distro>\home\<you>\.kube\config`, or run Linux Headlamp under WSLg |
+| Port `8080` already in use during `port-forward` | Stage 1 `svc/identity` already forwards `8080:8080` | Forward Headlamp on `18080:80` and open `http://localhost:18080` |
 
 ## Switch to the sandbox without mutating `~/.kube/config`
 

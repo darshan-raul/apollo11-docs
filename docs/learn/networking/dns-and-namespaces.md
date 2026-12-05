@@ -8,48 +8,20 @@ description: "Deploy Stage 2 Substage 1, split Apollo into apps and ui namespace
 *Stage 2 · Guidance*
 
 :::info[What you will build and learn]
+- Understand how CoreDNS, `/etc/resolv.conf` search paths, `ndots:5` query multiplication, `SRV` records, and Pod `dnsPolicy` modes work before running lookups.
 - Tear down Stage 1 and deploy Stage 2 Substage 1 with separate `apollo-airlines-apps` and `apollo-airlines-ui` namespaces.
 - Reproduce why a bare name (`identity`) fails across namespaces while `identity.apollo-airlines-apps` succeeds.
 - Know everything a Namespace isolates (names, Secrets, Service selectors)—and why it does **not** block network traffic on `kindnet`.
 :::
 
-## Step 1: Tear down Stage 1 and deploy Substage 1
+## How Kubernetes DNS resolves names (`search`, `ndots:5`, `SRV`, and `dnsPolicy`)
 
-Stage 1 put all 10 workloads inside one flat `apollo-airlines` namespace. Stage 2 splits the UI from the backends (`stages/stage2/k8s/config/00-namespaces.yaml`):
-
-- `apollo-airlines-apps`: `identity`, `flight`, `booking`, `search`, `notification`, 3 PostgreSQL databases, and `redis`.
-- `apollo-airlines-ui`: `frontend` (plus a `curl-client` test Pod in Substage 1).
-
-From the `Apollo11` repo root, replace Stage 1 with Substage 1:
-
-```bash
-bash stages/stage1/scripts/teardown.sh
-bash stages/stage2/scripts/apply.sh --substage 1
-kubectl get deploy,svc -n apollo-airlines-apps
-kubectl get deploy,pod -n apollo-airlines-ui
-```
-
-Notice why splitting namespaces helps immediately: Pods can only mount `ConfigMap`s and `Secret`s from their **own** namespace. `apollo-airlines-ui/apollo-airlines-secrets` contains only `JWT_SECRET`, so `frontend` never even sees `POSTGRES_PASSWORD`.
-
-## Step 2: Reproduce cross-namespace `NXDOMAIN` and fix it
-
-Inside `apollo-airlines-apps`, `booking` can still call `http://flight:8081` using a short name. Watch what happens when `curl-client` inside `apollo-airlines-ui` tries the same short name `identity`:
-
-```bash
-C="kubectl exec -n apollo-airlines-ui curl-client --"
-$C nslookup identity || echo "short name failed across namespaces"
-$C nslookup identity.apollo-airlines-apps
-$C curl -s http://identity.apollo-airlines-apps.svc.cluster.local:8080/healthz
-```
+CoreDNS runs inside `kube-system` behind the `kube-dns` Service (`10.96.0.10`). By default, `kubelet` writes an `/etc/resolv.conf` file into every Pod pointing at `nameserver 10.96.0.10` with three search suffixes and `options ndots:5`:
 
 ```text
-** server can't find identity.apollo-airlines-ui.svc.cluster.local: NXDOMAIN
-short name failed across namespaces
-
-Name:   identity.apollo-airlines-apps.svc.cluster.local
-Address: 10.96.x.y
-
-{"status":"ok"}
+nameserver 10.96.0.10
+search apollo-airlines-ui.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
 ```
 
 <FlowStepper
@@ -101,8 +73,119 @@ Address: 10.96.x.y
 />
 
 **The rule to remember:**
-- **Same namespace:** `<service>` (`http://flight:8081`) works.
-- **Different namespace:** `<service>.<namespace>` or `<service>.<namespace>.svc.cluster.local` is required.
+- **Same namespace:** `<service>` (`http://flight:8081`) works because Search #1 appends `.<caller-ns>.svc.cluster.local`.
+- **Different namespace:** `<service>.<namespace>` or `<service>.<namespace>.svc.cluster.local.` is required so Search #2 (`svc.cluster.local`) or the root zone matches.
+
+### Why `ndots:5` multiplies DNS lookups
+
+`options ndots:5` tells the container's C library resolver: *if a hostname has fewer than 5 dots and has no trailing `.`, treat it as a relative name and walk every search suffix before querying the root zone.*
+
+- **Query multiplication math for `api.example.com` (2 dots, fewer than 5):** The resolver expands all **3** search suffixes (`api.example.com.apollo-airlines-ui.svc.cluster.local`, `api.example.com.svc.cluster.local`, `api.example.com.cluster.local`), and sends both **`A`** (IPv4) and **`AAAA`** (IPv6) queries for each—producing **3 suffixes × 2 record types = 6 wasted `NXDOMAIN` lookups** before finally sending `A`/`AAAA` for `api.example.com.` to CoreDNS's upstream forwarder.
+- **Even a 4-dot FQDN without a trailing dot triggers the search path:** `identity.apollo-airlines-apps.svc.cluster.local` has **4 dots** (still fewer than `5`), so omitting the trailing `.` still causes 6 wasted search-suffix queries before trying the exact name! Adding a trailing dot (`api.example.com.` or `identity.apollo-airlines-apps.svc.cluster.local.`) or lowering `ndots` (for example to `"2"`) skips the search list immediately.
+
+### `A` vs. `SRV` records in CoreDNS
+
+| Record type | Query format | What CoreDNS returns | When it is used |
+|---|---|---|---|
+| **`A` / `AAAA`** | `<svc>.<ns>.svc.cluster.local` | The Service's virtual `ClusterIP` (or ready Pod IPs for headless Services) | Standard HTTP/TCP calls where the client already knows the port |
+| **`SRV`** | `_<port-name>._<proto>.<svc>.<ns>.svc.cluster.local` | Priority, weight, **port number**, and target hostname (e.g., `0 100 53 kube-dns.kube-system.svc.cluster.local.`) | Service discovery when clients need both the target address and port dynamically (for example, `_dns._udp.kube-dns`) |
+
+### Pod `dnsPolicy` modes
+
+| `dnsPolicy` | Source of `/etc/resolv.conf` | CoreDNS (`10.96.0.10`) reachable? | When to use it |
+|---|---|---|---|
+| **`ClusterFirst`** (default) | Cluster `kube-dns` + `search` + `ndots:5` (external names forward upstream) | **Yes** | Standard application Pods |
+| **`Default`** | Inherits the **node's** `/etc/resolv.conf` directly | **No** (bypasses CoreDNS) | Pods that intentionally resolve only node/corporate DNS and never `.svc.cluster.local` |
+| **`ClusterFirstWithHostNet`** | Cluster `kube-dns` + `search` + `ndots:5` | **Yes** | Required whenever `hostNetwork: true` is set and the Pod still needs cluster DNS (without it, `hostNetwork: true` falls back to `Default`) |
+| **`None`** | Empty cluster defaults; built solely from `spec.dnsConfig` | Only if you list `10.96.0.10` in `dnsConfig.nameservers` | Custom nameservers, search paths, or `ndots` overrides from scratch |
+
+## Step 1: Tear down Stage 1 and deploy Substage 1
+
+Stage 1 put all 10 workloads inside one flat `apollo-airlines` namespace. Stage 2 splits the UI from the backends (`stages/stage2/k8s/config/00-namespaces.yaml`):
+
+- `apollo-airlines-apps`: `identity`, `flight`, `booking`, `search`, `notification`, 3 PostgreSQL databases, and `redis`.
+- `apollo-airlines-ui`: `frontend` (plus a `curl-client` test Pod in Substage 1).
+
+From the `Apollo11` repo root, replace Stage 1 with Substage 1:
+
+```bash
+bash stages/stage1/scripts/teardown.sh
+bash stages/stage2/scripts/apply.sh --substage 1
+kubectl get deploy,svc -n apollo-airlines-apps
+kubectl get deploy,pod -n apollo-airlines-ui
+```
+
+Notice why splitting namespaces helps immediately: Pods can only mount `ConfigMap`s and `Secret`s from their **own** namespace. `apollo-airlines-ui/apollo-airlines-secrets` contains only `JWT_SECRET`, so `frontend` never even sees `POSTGRES_PASSWORD`.
+
+## Step 2: Reproduce cross-namespace `NXDOMAIN` and fix it
+
+Inside `apollo-airlines-apps`, `booking` can still call `http://flight:8081` using a short name. Watch what happens when `curl-client` inside `apollo-airlines-ui` tries the same short name `identity`:
+
+```bash
+C="kubectl exec -n apollo-airlines-ui curl-client --"
+$C nslookup identity || echo "short name failed across namespaces"
+$C nslookup identity.apollo-airlines-apps
+$C curl -s http://identity.apollo-airlines-apps.svc.cluster.local:8080/healthz
+```
+
+```text
+** server can't find identity.apollo-airlines-ui.svc.cluster.local: NXDOMAIN
+short name failed across namespaces
+
+Name:   identity.apollo-airlines-apps.svc.cluster.local
+Address: 10.96.x.y
+
+{"status":"ok"}
+```
+
+## Step 3: Inspect CoreDNS and verify `SRV` and `ndots:5` with `dig`
+
+Inspect CoreDNS Pods, its `kube-dns` Service, `Corefile` configuration, and logs directly:
+
+```bash
+kubectl get pods,svc -n kube-system -l k8s-app=kube-dns
+kubectl get cm coredns -n kube-system -o yaml
+kubectl logs -n kube-system -l k8s-app=kube-dns --tail=30
+```
+
+When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-airlines-ui` to trace `dig +search`, `SRV` records, direct `@10.96.0.10` queries, and `ndots:5` query expansion:
+
+```bash
+kubectl run dns-debug --rm -it --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -n apollo-airlines-ui -- sh -c '
+  dig +search +noall +answer identity.apollo-airlines-apps
+  dig @10.96.0.10 SRV _dns._udp.kube-dns.kube-system.svc.cluster.local +noall +answer
+  dig +search +stats example.com | grep -E "QUESTION SECTION|status:|Query time"
+  dig @10.96.0.10 example.com. +noall +answer +stats | grep -E "example\.com|Query time"
+'
+```
+
+```text
+identity.apollo-airlines-apps.svc.cluster.local. 30 IN A 10.96.x.y
+_dns._udp.kube-dns.kube-system.svc.cluster.local. 30 IN SRV 0 100 53 kube-dns.kube-system.svc.cluster.local.
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN ...   # example.com walks search suffixes under ndots:5 before querying upstream
+```
+
+Notice how the live output confirms both models above: `_dns._udp.kube-dns.kube-system.svc.cluster.local` resolves to port `53` on `kube-dns` via `SRV`, while `example.com` (1 dot) hits `NXDOMAIN` across the search list under `ndots:5` before reaching upstream unless you append a trailing `.`.
+
+To lower `ndots` or override DNS settings on a workload Pod, combine `dnsPolicy` and `dnsConfig`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: search-tuned-client
+  namespace: apollo-airlines-ui
+spec:
+  dnsPolicy: ClusterFirst
+  dnsConfig:
+    options:
+      - name: ndots
+        value: "2"
+  containers:
+    - name: curl
+      image: curlimages/curl:8.5.0
+      command: ["sleep", "3600"]
+```
 
 ## What else a Namespace scopes (and does NOT scope)
 
@@ -116,11 +199,10 @@ Address: 10.96.x.y
 ## Under the hood (optional)
 
 <details>
-<summary>Under the hood (optional): /etc/resolv.conf, ndots:5 overhead, dnsPolicy, and NodeLocal DNSCache</summary>
+<summary>Under the hood (optional): NodeLocal DNSCache and Service readiness</summary>
 
-1. **`/etc/resolv.conf` & `ndots:5`:** `kubelet` injects `search <ns>.svc.cluster.local svc.cluster.local cluster.local`, `nameserver 10.96.0.10` (`kube-dns`), and `options ndots:5`. Any hostname with fewer than 5 dots (including external hosts like `api.example.com` or `identity.apollo-airlines-apps.svc.cluster.local` without a trailing dot `.`) walks the internal search list before resolving as an absolute domain. High-throughput clusters mitigate external lookup overhead with a trailing `.`, custom `dnsConfig.options` (`ndots: "2"`), or `NodeLocal DNSCache`.
-2. **`dnsPolicy` options:** `ClusterFirst` (default), `ClusterFirstWithHostNet` (needed for `hostNetwork: true` Pods that still want CoreDNS), `Default` (node `/etc/resolv.conf`), and `None` (custom `dnsConfig`).
-3. **CoreDNS doesn't check Pod health:** CoreDNS returns a `ClusterIP` `A` record as soon as a `Service` exists, even if zero Pods are Ready.
+1. **NodeLocal DNSCache:** High-throughput clusters deploy a `NodeLocal DNSCache` DaemonSet listening on a node-local IP (`169.254.20.10`) to cache records in memory per node and avoid `conntrack` table pressure from high UDP DNS query volumes.
+2. **CoreDNS doesn't check Pod health:** CoreDNS returns a `ClusterIP` `A` record as soon as a `Service` exists, even if zero Pods are Ready (readiness only removes Pod IPs from `EndpointSlice`).
 
 </details>
 

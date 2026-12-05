@@ -126,7 +126,7 @@ Security in Kubernetes is never a single switch. Each control guards a different
 <LabCard
   title="Stage 8 (Planned): Review Clean Security Rebuild Scope"
   badge="PLANNED"
-  directory="Apollo11/stages/stage8"
+  directory="Apollo11"
   command="cat stages/stage8/README.md"
   environment="Design & architecture review (no runnable cluster manifests yet)"
   duration="15–20 min"

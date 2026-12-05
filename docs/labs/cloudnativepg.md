@@ -16,6 +16,9 @@ This mission creates a small `booking-evidence` database (`booking_evidence` tab
 
 - **Control plane (`cnpg` operator in `cnpg-system`):** Watches the `Cluster` custom resource (`postgresql.cnpg.io/v1`), provisions two Pods (`booking-lab-1`, `booking-lab-2`) and two `1Gi` PVCs (`local-path`), tracks replication health, updates `.status.currentPrimary`, and retargets the `booking-lab-rw` Service endpoints to whichever instance holds the primary role.
 - **Data plane (PostgreSQL `17.5`):** Runs `initdb` with `postInitApplicationSQL` on the primary, streams Write-Ahead Log (WAL) records asynchronously (`async`) to the standby instance, and answers SQL queries on port `5432`.
+- **Why an operator instead of a raw `StatefulSet`:** Kubernetes `StatefulSet` gives Pods stable identities (`-0`, `-1`) and per-Pod PVCs, but has no concept of PostgreSQL primary vs. standby roles, WAL streaming, or failover promotion. A raw `StatefulSet` behind a single Service would route writes to read-only standbys and leave replicas read-only if the primary dies; CNPG manages instance roles, promotion, and role-split Services (`-rw` primary only, `-ro` standbys, `-r` all instances).
+- **Async vs. synchronous commit durability:** Stage 10's default (`sync_state=async`) commits on the primary and acknowledges clients before the standby flushes WAL—keeping write latency low while risking loss of recent unshipped commits on abrupt primary loss (`RPO > 0`). Enabling PostgreSQL synchronous replication (`synchronous_commit` with CNPG `minSyncReplicas`) waits for standby WAL flush to achieve `RPO = 0` for committed transactions, at the cost of extra network round-trip latency per commit (and blocked writes if sync standbys drop below quorum).
+- **WAL-LSN primary election and fencing:** During failover, CNPG compares each surviving standby's received/replayed **WAL Log Sequence Number (LSN)** and promotes the most up-to-date replica to minimize data loss. It also **fences** the former primary (preventing it from accepting stale writes until it rejoins as a replica via `pg_rewind`), avoiding dual-primary **split-brain**.
 
 | Mechanism | What it proves | What it does NOT do |
 |---|---|---|
@@ -98,12 +101,23 @@ Identify `status.currentPrimary`, the replica Pod, and the `booking-lab-rw` read
 
 ## Inspect, break, recover
 
-First inspect the seeded row and replication stream on the active primary:
+First inspect the seeded row, replication stream, and `Cluster` status/conditions on the active primary:
 
 ```bash
+kubectl -n apollo-data-lab describe cluster booking-lab | sed -n '/Status:/,$p'
 primary=$(kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.currentPrimary}')
 kubectl -n apollo-data-lab exec "$primary" -- psql -U postgres -d booking -c 'TABLE booking_evidence'
 kubectl -n apollo-data-lab exec "$primary" -- psql -U postgres -c 'SELECT application_name,state,sync_state FROM pg_stat_replication'
+```
+
+*(Note: `Apollo11`'s `verify.sh` uses raw `kubectl` + `exec psql`, and `mise.toml` does not pre-install `kubectl-cnpg`. If you install the optional `kubectl cnpg` operator plugin separately, these shortcuts target the same `apollo-data-lab` mission cluster:)*
+
+```bash
+# Optional — requires the kubectl-cnpg plugin installed locally
+kubectl cnpg status booking-lab -n apollo-data-lab
+kubectl cnpg psql booking-lab -n apollo-data-lab -- -d booking -c 'TABLE booking_evidence'
+kubectl cnpg promote booking-lab booking-lab-2 -n apollo-data-lab
+kubectl cnpg logs cluster booking-lab -n apollo-data-lab
 ```
 
 ```text

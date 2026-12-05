@@ -1,6 +1,6 @@
 ---
 title: "Queries, alerts and objectives"
-description: "Learn PromQL step by step (instant vs range vectors, rate(), sum by (le) with histogram_quantile()), read Apollo's 99.5% booking SLO and multi-window burn alerts, and separate Alertmanager from remediation."
+description: "Understand PromQL evaluation mechanics, SLO burn-rate alerts, Alertmanager routing/timers/inhibition/gossip, and Blackbox multi-target TLS probing."
 ---
 
 # Queries, alerts and objectives
@@ -8,13 +8,30 @@ description: "Learn PromQL step by step (instant vs range vectors, rate(), sum b
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- Build PromQL expressions from scratch: **instant vs. range vectors (`[5m]`)**, why counters require **`rate()`**, grouping with **`sum by (...)`**, and preserving **`le`** in **`histogram_quantile()`**.
-- Query live Prometheus targets (`curl localhost:19090/api/v1/query`).
+- Understand **PromQL evaluation mechanics** (instant vs. range vectors vs. scalars, `5m` lookback, `on()`/`ignoring()`/`group_left`, `rate()` extrapolation, subqueries, and the `Inactive → Pending → Firing` alert state machine).
+- Build PromQL expressions from scratch: **`rate()` vs. `irate()` vs. `increase()`**, **`sum by (...)` vs. `without (...)`**, **`topk()`/`bottomk()`/`count()`/`avg()`/`min()`/`max()`**, **`absent()`/`absent_over_time()`**, **`offset`**, and preserving **`le`** in **`histogram_quantile()`**.
+- Query live Prometheus targets (`/api/v1/query` and `/api/v1/query_range`) and unit-test rules offline with **`promtool check rules`** and **`promtool test rules`**.
 - Read Apollo's **99.5% booking SLO** recording rules and multi-window burn-rate alert in `prometheus/rules.yaml`.
-- Separate **Prometheus** (`PrometheusRule`), **Alertmanager** (routes/silences notifications), and **Blackbox Exporter** (external HTTPS edge probes).
+- Understand **Alertmanager internals** (fingerprinting, routing tree, all 3 timers, `inhibit_rules`, HA gossip mesh, `amtool`) and **Blackbox multi-target TLS/SNI/`Host` probing** before operating them live.
 :::
 
-Having `/metrics` scraped means nothing if you don't know how to ask questions of the time-series data. Let's build the exact PromQL patterns Apollo's dashboards and SLO alerts rely on.
+Having `/metrics` scraped means nothing if you don't know how to ask questions of the time-series data. Let's cover PromQL's evaluation model first, then build the exact expressions Apollo's dashboards and SLO alerts rely on.
+
+## How PromQL evaluates expressions
+
+Before writing queries, keep three PromQL evaluation rules straight:
+
+| Concept | What it means in Prometheus | Why it matters in Stage 6 |
+|---|---|---|
+| **Instant vector** | One latest sample per matching series at evaluation timestamp `t` (searching back up to Prometheus's **5m lookback delta** unless marked stale) | Can be graphed directly and compared with arithmetic (`>`, `/`) |
+| **Range vector (`[5m]`)** | A slice of all raw `(timestamp, value)` samples per series across `[t - 5m, t]` | Cannot be graphed directly; must feed range functions (`rate()`, `increase()`) |
+| **Scalar** | A bare floating-point number without labels (e.g., `0.995` or `0`) | Set operators like `or` need vectors on both sides—so Apollo writes `or vector(0)` to convert scalar `0` into a label-less instant vector |
+
+### Vector matching, `rate()` extrapolation, and subqueries
+
+- **Vector matching (`on(...)` / `ignoring(...)` and `group_left` / `group_right`):** Binary operators (`/`, `*`) match left- and right-hand series with identical label sets. When label sets differ, specify `on(service)` or `ignoring(pod)` to control pairing; when enriching many series (per-Pod metrics) with a single metadata/info series, add `group_left` (many-to-one) or `group_right` (one-to-many).
+- **`rate()` and `increase()` extrapolation nuances:** Both require **at least 2 samples** in the window (always choose a range `>= 2×` your `scrape_interval`, such as `[2m]` for `30s` scrapes), handle Pod counter resets automatically, and **extrapolate** across window boundaries—so `increase()` can output fractional values (e.g., `1.33`) even for integer counters.
+- **Subqueries (`[30m:1m]`):** Evaluates an instant-vector expression repeatedly at a resolution step (`1m`) over a lookback window (`30m`) to produce a range vector (e.g., `max_over_time(rate(http_requests_total[5m])[30m:1m])`).
 
 ## PromQL fundamentals in four building blocks
 
@@ -22,23 +39,48 @@ Having `/metrics` scraped means nothing if you don't know how to ask questions o
    `http_requests_total{service="booking"}`
    Returns the latest cumulative total for each matching label set (`status="200"`, `status="502"`, …). Because **counters only go up** (resetting to `0` on Pod restart), querying a raw counter shows an ever-growing number, not current traffic.
 
-2. **Range vector + `rate()`:**
+2. **Range vector + `rate()`, `irate()`, and `increase()`:**
    `rate(http_requests_total{service="booking"}[2m])`
-   Adding `[2m]` selects all samples from the last 2 minutes; `rate()` converts that cumulative counter into **requests per second** and automatically handles Pod counter resets! *(Contrast with gauges like `process_resident_memory_bytes`, which go up and down naturally and do not use `rate()`.)*
+   Adding `[2m]` selects all samples from the last 2 minutes; `rate()` converts that cumulative counter into **requests per second** averaged across the window and automatically handles Pod counter resets!
+   - Use **`irate(...[2m])`** (instant rate from only the last two samples) for spiky interactive dashboards—never for alerting, because a brief spike triggers false pages.
+   - Use **`increase(...[1h])`** when you want total count over a window instead of per-second rate (e.g., `sum by (service) (increase(http_requests_total{status=~"5.."}[1h]))`).
+   - *(Contrast with gauges like `process_resident_memory_bytes`, which go up and down naturally and do not use `rate()`.)*
 
-3. **Label aggregation (`sum by (...)` + regex):**
+3. **Label aggregation (`sum by (...)` vs. `without (...)` + regex):**
    `sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))`
-   Sums across Pods/routes per service (keeping only `service`) and filters with regex `=~"5.."` for server failures.
+   Sums across Pods/routes per service (keeping only `service`) and filters with regex `=~"5.."` for server failures. Use **`without (...)`** when you want to drop specific high-detail labels (`pod`, `instance`) while preserving everything else: `sum without (pod, instance) (rate(http_requests_total[5m]))`.
 
 4. **Histograms & `histogram_quantile()` (keep `le`!):**
    `histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_ms_bucket[5m])))`
    Prometheus histograms store cumulative counts inside buckets labeled `le` ("less than or equal": `50`, `100`, `250`, `+Inf`). **Critical rule:** whenever you aggregate buckets with `sum`, you **must include `le` in `sum by (le, ...)`**—dropping `le` erases the bucket boundaries and breaks `histogram_quantile()`.
 
-Run these queries live against Prometheus (`kubectl port-forward -n apollo-observability svc/prometheus 19090:9090`):
+### Aggregators, missing targets (`absent()`), and `offset`
+
+| Operator | Example | What it solves |
+|---|---|---|
+| **`count()`, `avg()`, `min()`, `max()`** | `count(up{namespace=~"apollo-airlines-(.*-)?apps"} == 1)` | Count matching series or compute fleet averages/extremes (`avg by (service) (...)`, `min(...)`, `max(...)`) |
+| **`topk()` / `bottomk()`** | `topk(3, sum by (service) (rate(http_requests_total[5m])))` | Return only the top or bottom `k` series by current value (useful in noisy fleets) |
+| **`absent()` / `absent_over_time()`** | `absent(up{job="booking"})` or `absent_over_time(up{job="booking"}[15m])` | Catch **missing** targets—when a broken `ServiceMonitor` drops a target, Prometheus writes **zero series** so `up == 0` stays empty and never fires; `absent*()` returns `1` when no series exist |
+| **`offset`** | `rate(http_requests_total[5m] offset 1d)` | Shift the evaluation window backward (`1h`, `1d`, `7d`) to compare live traffic against yesterday's baseline |
+
+Run instant (`/api/v1/query`) and time-range (`/api/v1/query_range`) queries live against Prometheus:
 
 ```bash
+kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
+sleep 2
+
+# Instant query: current requests/sec per service
 curl -sG localhost:19090/api/v1/query \
-  --data-urlencode 'query=sum by (service) (rate(http_requests_total[2m]))' | jq -r '.data.result[] | "\(.metric.service) \(.value[1])"'
+  --data-urlencode 'query=sum by (service) (rate(http_requests_total[2m]))' \
+  | jq -r '.data.result[] | "\(.metric.service) \(.value[1])"'
+
+# Range query: 30s steps over the last 15 minutes
+curl -sG localhost:19090/api/v1/query_range \
+  --data-urlencode 'query=sum by (service) (rate(http_requests_total[2m]))' \
+  --data-urlencode "start=$(date -u -d '15 minutes ago' +%s)" \
+  --data-urlencode "end=$(date -u +%s)" \
+  --data-urlencode 'step=30s' \
+  | jq -r '.data.result[] | "\(.metric.service): \(.values | length) points"'
 ```
 
 ## Reading Apollo's 99.5% booking SLO (`prometheus/rules.yaml`)
@@ -64,15 +106,257 @@ Look closely at three subtle design details in that YAML:
 - **Why `and ... > 0` at the end:** When zero traffic arrives, dividing `0 / 0` yields `NaN`. Clamping "no traffic" to `100%` healthy would hide a complete DNS/Gateway outage where zero requests reach `booking`. Leaving it empty signals missing traffic.
 - **Multi-window burn-rate alerting (`14.4 × 0.005`):** At `14.4×` normal burn rate, you would exhaust a 30-day budget in ~2 days. Checking **both** `5m` (fast detection) and `1h` (sustained confirmation) for `for: 2m` catches real incidents quickly without paging on a brief 10-second hiccup.
 
+### How Prometheus evaluates an alert rule (`Inactive → Pending → Firing`)
+
+Every `evaluation_interval` (`30s`), each alerting rule walks a 3-state machine:
+1. **`Inactive`:** `expr` returns zero series—no problem.
+2. **`Pending`:** `expr` evaluates true, so Prometheus starts counting the `for:` timer (`for: 2m` above) without notifying Alertmanager yet. If `expr` clears before `for:` completes, the alert returns to `Inactive` without paging.
+3. **`Firing`:** `expr` remained true across the entire `for:` duration; Prometheus dispatches the alert to Alertmanager every evaluation cycle until the condition resolves.
+
+## Unit-testing rules offline with `promtool`
+
+`promtool` validates Prometheus rule syntax and simulates time-series inputs without waiting for live cluster traffic. Because `promtool` expects a plain rule file (`groups: [...]`) rather than a Kubernetes `PrometheusRule` CRD (`apiVersion`/`kind`/`metadata`), extract `.spec` first:
+
+```bash
+# 1a. Offline extraction (works without a running cluster) via Helm template:
+helm template apollo11 stages/stage6/helm/apollo11 \
+  --show-only templates/observability/prometheus/rules.yaml \
+  | python3 -c 'import sys, yaml; d = yaml.safe_load(sys.stdin); print(yaml.safe_dump({"groups": d["spec"]["groups"]}, sort_keys=False))' \
+  > /tmp/rules.yaml
+
+# 1b. Or extract .spec from the live cluster PrometheusRule:
+kubectl get prometheusrule apollo-services -n apollo-observability -o json \
+  | jq '{groups: .spec.groups}' > /tmp/rules.yaml
+
+# 2. Lint rule syntax and PromQL expressions
+promtool check rules /tmp/rules.yaml
+# Expected: Checking /tmp/rules.yaml
+#             SUCCESS: 9 rules found
+```
+
+Next, copy `test/stage6_slo_rules_test.yaml` beside `/tmp/rules.yaml` and run `promtool test rules`. Each test block feeds synthetic counter increments (`'0+90x10'` means start at `0`, add `90` per `interval: 1m` for `10` steps) and asserts both recording rules (`promql_expr_test`) and firing alerts (`alert_rule_test`):
+
+```yaml
+# test/stage6_slo_rules_test.yaml (excerpt)
+rule_files: [rules.yaml]
+evaluation_interval: 30s
+fuzzy_compare: true
+tests:
+  - name: ten percent server errors consume twenty times the allowed budget
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{service="booking",method="POST",path="/api/bookings",status="201"}'
+        values: '0+90x10'
+      - series: 'http_requests_total{service="booking",method="POST",path="/api/bookings",status="502"}'
+        values: '0+10x10'
+      - series: 'http_requests_total{service="booking",method="POST",path="/api/bookings",status="401"}'
+        values: '0+1000x10'              # 4xx must be excluded from error budget burn
+    promql_expr_test:
+      - expr: apollo:booking_error_ratio:5m
+        eval_time: 10m
+        exp_samples: [{labels: 'apollo:booking_error_ratio:5m', value: 0.1}]
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ApolloBookingErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: critical, service: booking}
+            exp_annotations:
+              summary: Booking creation consumes the 99.5 percent error budget at more than 14.4 times the allowed rate
+```
+
+```bash
+cp test/stage6_slo_rules_test.yaml /tmp/stage6_slo_rules_test.yaml
+promtool test rules /tmp/stage6_slo_rules_test.yaml
+# Expected: Unit Testing:  /tmp/stage6_slo_rules_test.yaml
+#             SUCCESS
+
+# Also run the offline authoring lab in learner-work/stage6/
+bash learner-work/stage6/check.sh --solution
+```
+
 ## Roles & negative boundaries: Prometheus vs. Alertmanager vs. Blackbox
 
 | Component | What it does | What it does **NOT** do |
 |---|---|---|
 | **Prometheus** | Evaluates recording rules and alerts every `30s`; pushes firing alerts to Alertmanager | Never restarts failing Pods or patches Deployments |
 | **Alertmanager** | Deduplicates, groups, silences, and routes notifications to receivers (`alert-receiver`) | Never runs `kubectl` or remediates outages |
-| **Blackbox Exporter** | Probes `https://booking.apollo.local` / `frontend` synthetically from outside the app Pods | Only verifies edge reachability & TLS cert expiry—not internal app internals |
+| **Blackbox Exporter** | Probes `http://frontend.apollo-airlines-ui.svc:3000/healthz` (`blackbox-internal`) and `https://<gateway-ip>/healthz` with `Host: frontend.apollo.local` (`blackbox-edge`) | Only verifies reachability, HTTP status, & TLS cert expiry—not internal app logic |
 
-*(Practice writing and unit-testing your own `PrometheusRule` offline with `promtool test rules` in `Apollo11/learner-work/stage6/`!)*
+## Alertmanager internals: deduplication, routing, timers, and inhibition
+
+Before interacting with Alertmanager's UI or `/api/v2`, understand how it transforms raw firing alerts into quiet, actionable pages:
+
+- **Deduplication & fingerprinting:** Alertmanager computes a unique fingerprint from each alert's **exact label set** (`alertname`, `service`, `namespace`, `severity`, etc.). Duplicate payloads sent by multiple Prometheus replicas or repeated `30s` evaluations merge into one alert instance.
+- **Hierarchical routing tree (`route`):** Every alert enters the root `route` (which defines the default `receiver`, `group_by`, and timers) and walks child `routes` top-down against `matchers`. With `continue: false` (default), routing stops at the first matching child; setting `continue: true` lets Alertmanager keep evaluating sibling routes to notify multiple teams.
+- **Why all three timers exist:**
+  - `group_wait` (`5s` in Stage 6): waits briefly after the first alert in a new group arrives so a simultaneous failure storm batches into **one** initial payload.
+  - `group_interval` (`10s`): waits before sending an updated payload when **new** alerts join an already-notified group.
+  - `repeat_interval` (`1h`): waits before re-paging when a group's alert state has not changed and remains un-silenced.
+- **Inhibition (`inhibit_rules`):** Suppresses noisy symptom alerts (`target_matchers`, e.g., `severity="warning"`) whenever a root-cause alert (`source_matchers`, e.g., `alertname="NodeDown"`) is actively firing and all labels listed in `equal` (`[namespace]` or `[node]`) match—no manual silence required.
+- **HA gossip mesh (`--cluster.listen-address`):** In multi-replica HA setups, Alertmanager Peers exchange silences and notification logs over a gossip mesh (`--cluster.listen-address`) so Prometheus pushes to all replicas while only one replica fires each notification. *(Stage 6 runs one Alertmanager replica backed by `emptyDir: {}`.)*
+
+## Operating Alertmanager: routing, silences, and webhook inspection
+
+Alertmanager (`alerting.yaml`) reads `ConfigMap/alertmanager-config` and ships notifications to the in-cluster `alert-receiver` webhook:
+
+```yaml
+# ConfigMap/alertmanager-config (alertmanager.yml — Stage 6 single-receiver lab config)
+route:
+  receiver: lab
+  group_by: [alertname, namespace]
+  group_wait: 5s              # Wait briefly to batch simultaneous alerts into one payload
+  group_interval: 10s         # Wait before sending newly added alerts in an existing group
+  repeat_interval: 1h         # Re-notify if an un-silenced alert stays firing
+receivers:
+  - name: lab
+    webhook_configs:
+      - url: http://alert-receiver:8080/
+        send_resolved: true
+```
+
+In multi-team production clusters, you extend `route` with child `routes:` (using `matchers` and `continue: true` to fan out) and `inhibit_rules:` to mute symptom alerts while a root cause fires:
+
+```yaml
+# Extended Alertmanager routing + inhibition example
+route:
+  receiver: platform-default
+  group_by: [alertname, namespace]
+  routes:
+    - matchers: ['team="payments"']
+      receiver: payments-oncall
+      continue: true                  # Keep evaluating sibling routes below
+    - matchers: ['severity="critical"']
+      receiver: pager-critical
+inhibit_rules:
+  - source_matchers: ['alertname="ApolloServiceDown"']
+    target_matchers: ['severity="warning"']
+    equal: [namespace]                # Suppress warning symptoms in the same namespace
+```
+
+### Verify Prometheus → Alertmanager → `alert-receiver`
+
+1. Confirm Prometheus sees the active Alertmanager endpoint (using the `svc/prometheus` port-forward on `19090` from above, or start it if needed):
+   ```bash
+   kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
+   sleep 2
+   curl -s localhost:19090/api/v1/alertmanagers | jq '.data.activeAlertmanagers[].url'
+   # Expected: "http://10.x.x.x:9093/api/v2/alerts"
+   ```
+2. Port-forward Alertmanager (`19093`) and the local webhook receiver (`18090`):
+   ```bash
+   kubectl port-forward -n apollo-observability svc/alertmanager 19093:9093 >/dev/null 2>&1 &
+   kubectl port-forward -n apollo-observability svc/alert-receiver 18090:8080 >/dev/null 2>&1 &
+   sleep 2
+   ```
+3. Inspect active alerts and delivered webhook JSON payloads (`alert-receiver` holds the last 100 payloads in memory):
+   ```bash
+   curl -s localhost:19093/api/v2/alerts | jq '.[] | {alertname: .labels.alertname, state: .status.state}'
+   curl -fsS http://localhost:18090/ | jq 'if length == 0 then "no payloads yet" else (.[-1] | {status, alerts: [.alerts[].labels.alertname]}) end'
+   ```
+
+### Silencing an alert (UI and HTTP API / `amtool`)
+
+- **Via Alertmanager UI (`http://localhost:19093`):**
+  1. Open **Alerts** and toggle the **Active**, **Silenced**, and **Inhibited** filter chips to see current alert state.
+  2. Click **Silence** on a firing alert (or open **Silences → New Silence**), set a matcher such as `alertname="ApolloBookingErrorBudgetBurn"`, pick a short duration (e.g., `5m`), enter an author/comment, and click **Create**.
+  3. Confirm the alert shifts from **Active** to **Silenced** and stops hitting `alert-receiver`; click **Expire** on the silence to resume delivery if the alert is still firing.
+- **Via HTTP API (`/api/v2/silences`) or `amtool`:**
+
+```bash
+# Query active alerts and silences with amtool
+amtool --alertmanager.url=http://localhost:19093 alert query
+amtool --alertmanager.url=http://localhost:19093 silence query
+
+# Create a 5-minute silence with amtool (or via HTTP POST below)
+amtool --alertmanager.url=http://localhost:19093 silence add \
+  alertname="ApolloBookingErrorBudgetBurn" \
+  --duration=5m --author=operator --comment="Investigating flight outage"
+
+# Validate an Alertmanager config offline and simulate how labels route
+amtool check-config /tmp/alertmanager.yml
+amtool config routes test --config.file=/tmp/alertmanager.yml team=payments severity=critical
+
+# Create a 5-minute silence via POST /api/v2/silences
+START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+END=$(date -u -d '+5 minutes' +%Y-%m-%dT%H:%M:%SZ)
+curl -sX POST localhost:19093/api/v2/silences \
+  -H 'Content-Type: application/json' \
+  -d "{\"matchers\":[{\"name\":\"alertname\",\"value\":\"ApolloBookingErrorBudgetBurn\",\"isRegex\":false}],\"startsAt\":\"$START\",\"endsAt\":\"$END\",\"createdBy\":\"operator\",\"comment\":\"Investigating flight outage\"}"
+```
+
+*(Caveat: Alertmanager mounts `--storage.path=/data` on an ephemeral `emptyDir: {}` volume, so active silences reset if the `alertmanager` Pod restarts.)*
+
+## Blackbox Exporter mechanics: multi-target probing & TLS/SNI
+
+- **Whitebox (`/metrics`) vs. Blackbox (synthetic edge):** Whitebox metrics measure internal Pod health (`http_requests_total`, Go heap) from inside the container. Blackbox probes endpoints externally like a passenger (DNS → TCP → TLS → HTTP)—catching Envoy Gateway, DNS, or TLS certificate failures even when application Pods report Ready.
+- **Multi-target exporter pattern:** Blackbox Exporter (`blackbox.yaml`) is stateless and stores no target URLs of its own. Prometheus discovers targets via `kind: Probe` (`monitoring.coreos.com/v1`), relabels each target URL into the `?target=` query parameter (`__param_target`), and scrapes `blackbox.apollo-observability.svc:9115/probe?target=...&module=...`.
+- **TLS / SNI / `Host` header mechanics:** When `blackbox-edge` probes Envoy Gateway's LoadBalancer IP (`https://<gateway-ip>/healthz`) directly over TCP, there is no hostname in the IP address. The `https_apollo` module therefore sets `tls_config.server_name: frontend.apollo.local` (SNI in the TLS `ClientHello` so Envoy selects the right certificate), `tls_config.ca_file: /trust/ca.crt` (trusts the cluster CA), and `headers.Host: frontend.apollo.local` (routes HTTP traffic to the matching `HTTPRoute`).
+
+## Operating Blackbox Exporter: internal & TLS edge probes
+
+Blackbox Exporter (`blackbox.yaml`) exposes `/probe` on port `9115` with two modules in `ConfigMap/blackbox-config`:
+
+```yaml
+# ConfigMap/blackbox-config (blackbox.yml)
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http: {preferred_ip_protocol: ip4}
+  https_apollo:
+    prober: http
+    timeout: 5s
+    http:
+      preferred_ip_protocol: ip4
+      valid_status_codes: [200]
+      fail_if_not_ssl: true
+      tls_config:
+        ca_file: /trust/ca.crt              # Populated by edge-probe.sh (ConfigMap/blackbox-trust)
+        server_name: frontend.apollo.local
+      headers:
+        Host: frontend.apollo.local         # Required when probing Envoy LoadBalancer IP directly
+```
+
+Prometheus discovers probes via `kind: Probe` (`monitoring.coreos.com/v1`): `blackbox-internal` is installed with the chart, and `bash stages/stage6/scripts/edge-probe.sh` creates `blackbox-edge` pointing at Envoy Gateway's LoadBalancer IP:
+
+```yaml
+# blackbox-internal Probe (blackbox.yaml)
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: blackbox-internal
+  namespace: apollo-observability
+  labels: {app.kubernetes.io/part-of: apollo-airlines}
+spec:
+  interval: 15s
+  module: http_2xx
+  prober:
+    url: blackbox.apollo-observability.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://frontend.apollo-airlines-ui.svc:3000/healthz
+```
+
+### Direct `/probe` debugging and PromQL checks
+
+```bash
+# Port-forward Blackbox Exporter and run an on-demand probe with &debug=true
+kubectl port-forward -n apollo-observability svc/blackbox 19115:9115 >/dev/null 2>&1 &
+sleep 2
+curl -s "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx" | grep -E '^probe_(success|http_status_code)'
+# Expected:
+#   probe_http_status_code 200
+#   probe_success 1
+
+# Append &debug=true to inspect DNS resolution, TCP connect, TLS handshake, and HTTP headers
+curl -s "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true" | head -n 25
+```
+
+In Prometheus, verify both `blackbox-internal` and `blackbox-edge` via PromQL:
+- `probe_success` — both `job="probe/apollo-observability/blackbox-internal"` and `job="probe/apollo-observability/blackbox-edge"` must equal `1`.
+- `probe_http_status_code` — confirms `200` (not a `404` or `502` from Envoy).
+- `probe_ssl_earliest_cert_expiry - time()` — seconds remaining before the edge TLS certificate expires.
 
 ## Check your understanding
 

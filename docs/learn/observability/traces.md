@@ -1,6 +1,6 @@
 ---
 title: "Traces"
-description: "Read a distributed trace waterfall across booking, identity, flight, and notification, inspect W3C traceparent and Go context.WithoutCancel, and query Tempo live."
+description: "Understand span anatomy (attributes, events, links), async queue propagation, head vs tail sampling, Tempo's object-storage-native architecture, and TraceQL."
 ---
 
 # Traces
@@ -8,10 +8,10 @@ description: "Read a distributed trace waterfall across booking, identity, fligh
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- Read a distributed **trace** as a timed parent-child tree of **spans** sharing one `trace_id`.
-- Decode the W3C **`traceparent`** header (`00-<trace_id>-<span_id>-01`) and trace how `booking/main.go` propagates it.
-- Understand why async goroutines require **`context.WithoutCancel(c.Request.Context())`** so `notification` spans survive `201 Created`.
-- Run `trace-test.sh` and query **Grafana Tempo** directly for all four service spans.
+- Read a distributed **trace** as a timed parent-child tree of **spans** sharing one `trace_id`, including span **Attributes**, **Events**, and **Links**.
+- Decode W3C **`traceparent`** propagation across HTTP headers, **async message/queue headers**, and Go **`context.WithoutCancel`**.
+- Contrast **head-based** vs. **tail-based** sampling and understand **Tempo's no-full-text-index architecture** (bloom filters + Parquet/columnar blocks).
+- Run `trace-test.sh`, search traces with **TraceQL** in **Grafana Explore**, query Tempo (`/api/search` and `/api/traces/$TRACE_ID`), and verify OTel Collector (`:13133`) and Tempo (`/ready`).
 :::
 
 When a booking takes `900 ms`, Prometheus histograms tell you *how many* requests were slow—not **which service** (`booking`, `identity`, `flight`, or `notification`) spent the time. That is the job of a **distributed trace**.
@@ -22,14 +22,39 @@ When a booking takes `900 ms`, Prometheus histograms tell you *how many* request
 
 - **Trace:** The whole tree identified by one 32-hex-character `trace_id`.
 - **Span:** One timed operation with its own `span_id`, `parent_span_id`, start time, duration, and status (`OK` or `ERROR`).
-- **W3C `traceparent` header:** Looks like `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` (`version - trace_id - parent_span_id - flags`). When `booking` calls `flight`, `addTraceparent(req)` writes that header so `flight`'s OTel middleware starts a **child span** under the exact same `trace_id`.
+- **Span Attributes vs. Events vs. Links:**
+  - **Attributes:** Indexed key-value metadata describing the operation (`service.name="booking"`, `http.method="POST"`, `http.status_code=201`).
+  - **Events:** Timestamped structured logs attached inside a span's lifetime (e.g., `"cache.miss"` or an exception stacktrace).
+  - **Links:** Causal pointers connecting spans across *separate* traces—such as a batch worker processing 50 queued bookings in one sweep where a strict single-parent tree does not fit.
 
-### Why `booking/main.go` uses `context.WithoutCancel`
+### Propagating `traceparent` across HTTP, queues, and Go goroutines
 
-Look at the async notification branch in the diagram above: `booking` returns `201 Created` *before* sending confirmation to `notification`. That triggers a classic Go bug:
-- Pass `c.Request.Context()` directly → as soon as `booking` writes `201`, Gin/Go cancels the HTTP request context, aborting the notification call!
-- Replace it with `context.Background()` → notification runs, **but** the `SpanContext` (`trace_id`) is wiped, creating an orphaned trace!
-- Pass **`context.WithoutCancel(c.Request.Context())`** → detaches request cancellation while preserving the active `trace_id` so `[notification]` lands cleanly inside the booking waterfall.
+- **Synchronous HTTP (`traceparent`):** Looks like `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` (`version - trace_id - parent_span_id - flags`). When `booking` calls `flight`, `addTraceparent(req)` writes that header so `flight`'s OTel middleware starts a **child span** under the exact same `trace_id`.
+- **Async message / queue propagation:** Across message brokers (Kafka, RabbitMQ, NATS, SQS), the producer injects `traceparent` into message headers or attributes before publishing, and the consumer extracts that context to open a child span (or span **Link** for batch fan-in) so traces survive asynchronous queuing.
+- **Async Go goroutines (`context.WithoutCancel`):** Look at the async notification branch in the diagram above: `booking` returns `201 Created` *before* sending confirmation to `notification`. That triggers a classic Go bug:
+  - Pass `c.Request.Context()` directly → as soon as `booking` writes `201`, Gin/Go cancels the HTTP request context, aborting the notification call!
+  - Replace it with `context.Background()` → notification runs, **but** the `SpanContext` (`trace_id`) is wiped, creating an orphaned trace!
+  - Pass **`context.WithoutCancel(c.Request.Context())`** → detaches request cancellation while preserving the active `trace_id` so `[notification]` lands cleanly inside the booking waterfall.
+
+## Sampling and Tempo's index-free architecture
+
+### Head-based vs. tail-based sampling
+
+At high request rates, storing 100% of traces is expensive. Two sampling models trade off cost against visibility:
+
+| Strategy | Where the decision happens | Pros | Cons |
+|---|---|---|---|
+| **Head-based sampling** | At the **root service** when the request enters (`traceparent` `-01` sampled flag) | Tiny RAM/CPU overhead; stateless across services | Blindly drops rare `500` errors or slow tail outliers if not sampled at entry |
+| **Tail-based sampling** | Inside the **OTel Collector**, after buffering all spans by `trace_id` | Keeps 100% of errors and slow traces (`> 500ms`) while dropping fast `200 OK` traces | Requires stateful Collector routing (all spans of one `trace_id` must hit the same Collector) and extra memory |
+
+*(Stage 6 keeps 100% sampling for lab traffic so every booking trace appears deterministically in Tempo.)*
+
+### How Tempo stores traces without a full-text index
+
+Unlike Elasticsearch-backed trace stores that build heavy inverted indexes over every span attribute, **Grafana Tempo** is **object-storage-native and index-free** for full text:
+1. **Ingest & assembly:** Tempo's distributor routes spans by `trace_id` to ingesters, which hold open traces until `trace_idle_period` (`10s`) expires.
+2. **Columnar blocks & bloom filters:** Tempo flushes completed traces as immutable **Parquet / columnar blocks** paired with lightweight **bloom filters and trace-ID indexes** (`1Gi` PVC, `48h` retention in Stage 6).
+3. **Why this matters:** Dropping full-text inverted indexes shrinks RAM and disk requirements dramatically while keeping `trace_id` lookups instant and TraceQL scans fast across columnar blocks.
 
 ## Step 1: Create a live 4-service trace and query Tempo
 
@@ -39,13 +64,46 @@ Run `trace-test.sh` from `Apollo11/` (it creates a booking with a generated `tra
 bash stages/stage6/scripts/trace-test.sh
 ```
 
-Then inspect that exact trace directly via Tempo's HTTP API (`trace_id` printed by `trace-test.sh`):
+Then inspect that exact trace—or search across recent traces—directly via Tempo's HTTP API (`trace_id` printed by `trace-test.sh`):
 
 ```bash
 kubectl port-forward -n apollo-observability svc/tempo 13200:3100 >/dev/null 2>&1 &
-TRACE_ID=<paste trace_id from trace-test.sh>
-curl -s localhost:13200/api/traces/$TRACE_ID \
+sleep 2
+TRACE_ID="PASTE_TRACE_ID_HERE"            # paste the trace_id printed by trace-test.sh
+
+# Search recent traces for booking via TraceQL (/api/search)
+curl -sG localhost:13200/api/search \
+  --data-urlencode 'q={ resource.service.name="booking" }' \
+  | jq -r '.traces[:5][] | "\(.traceID) \(.rootTraceName) \(.durationMs)ms"'
+
+# Inspect all service names in one specific trace (/api/traces/$TRACE_ID)
+curl -s "localhost:13200/api/traces/$TRACE_ID" \
   | jq -r '[.batches[].resource.attributes[] | select(.key=="service.name").value.stringValue] | unique'
+```
+
+## Query traces with TraceQL in Grafana Explore
+
+In **Grafana** (`http://localhost:13000` → **Explore** → select **Tempo** datasource, or open the **Trace Viewer** dashboard):
+- Switch **Query type** to **TraceQL** to filter traces by resource attributes, span status, or duration:
+  - Failing `booking` traces: `{ resource.service.name="booking" && status=error }`
+  - Slow requests above 500 ms: `{ duration > 500ms }`
+  - All `booking` traces (used in the **Trace Viewer** dashboard): `{ service.name = "booking" }`
+- *(Note: Prometheus **exemplars** are not wired in Stage 6. Instead, trace correlation pivots via `trace_id` inside structured JSON logs using Grafana's Loki `derivedFields` and Tempo `tracesToLogsV2`.)*
+
+## Verify OTel Collector and Tempo health
+
+When a trace is missing or empty, check the pipeline hop by hop:
+
+```bash
+# 1. OTel Collector health_check (:13133) and debug exporter logs
+kubectl -n apollo-observability port-forward ds/otel-collector 13133:13133 >/dev/null 2>&1 &
+sleep 2
+curl -fsS http://localhost:13133/
+kubectl logs -n apollo-observability ds/otel-collector --tail=30
+
+# 2. Tempo readiness (/ready) and distributor/ingester logs (reuses svc/tempo port-forward on 13200)
+curl -fsS http://localhost:13200/ready
+kubectl logs -n apollo-observability deploy/tempo --tail=20
 ```
 
 *(Tracing is **out-of-band**: if OTel Collector or Tempo goes down, bookings still succeed—only trace visibility degrades.)*

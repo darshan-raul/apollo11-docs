@@ -28,7 +28,9 @@ A **`StatefulSet`** gives each replica three sticky guarantees:
 | Service | `clusterIP` | DNS returns | Used by |
 |---|---|---|---|
 | **`identity-db`** (`ClusterIP`) | `10.96.x.x` (virtual IP) | Single virtual IP routed by `kube-proxy` | `identity` app (`DATABASE_URL`) |
-| **`identity-db-headless`** (`Headless`) | `None` (no virtual IP) | Actual Pod IP(s) directly (`identity-db-0.identity-db-headless`) | Peer discovery / addressing a specific ordinal (`-0`) |
+| **`identity-db-headless`** (`Headless`) | `None` (no virtual IP) | **Multi-`A` records** (one `A` record per ready Pod IP when `replicas > 1`), **`SRV` peer records**, plus per-ordinal DNS (`identity-db-0.identity-db-headless`) | Peer discovery / addressing a specific ordinal (`-0`, `-1`) |
+
+When a headless Service has multiple ready replicas (`replicas > 1`), querying `<headless-svc>.<ns>.svc.cluster.local` returns **multiple `A` records** (every ready Pod IP directly) alongside **`SRV` records** (`_<port>._<proto>.<headless-svc>.<ns>.svc.cluster.local`) so cluster nodes and database operators can discover every peer address and port without going through `kube-proxy`.
 
 Look at `stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml` and `identity-db-svc-headless.yaml`:
 
@@ -65,9 +67,19 @@ kubectl get pod identity-db-0 -n apollo-airlines-apps -o jsonpath='PodIP={.statu
 
 Notice: `identity-db` returned the virtual `10.96.x.x` `ClusterIP`, while `identity-db-0.identity-db-headless` returned `identity-db-0`'s **actual Pod IP** (`10.244.x.y`) directly!
 
-:::warning[StatefulSet replicas: 2 does NOT replicate PostgreSQL]
-Setting `replicas: 2` on `booking-db` starts `booking-db-1` with its own **blank** `pg-data-booking-db-1` PVC—it does **not** sync rows from `booking-db-0`. Multi-replica Postgres replication requires a database operator (such as [CloudNativePG](../../labs/cloudnativepg)).
+:::warning[StatefulSet `replicas: 2` creates two diverged databases]
+Setting `replicas: 2` on `booking-db` starts `booking-db-1` with its own **blank** `pg-data-booking-db-1` PVC—it does **not** sync rows from `booking-db-0`. Both Pods boot as independent writable primaries with zero replication between them.
 :::
+
+## StatefulSet invariants vs. true database replication
+
+Kubernetes `StatefulSet`s solve **pod identity and storage attachment**, not **data replication**. Running replicated PostgreSQL requires a database operator (such as [CloudNativePG](../../labs/cloudnativepg)) to manage database-level coordination:
+
+| Layer | What `StatefulSet` provides | What true DB replication requires |
+|---|---|---|
+| **Identity & storage** | Stable ordinals (`-0`, `-1`), dedicated PVCs, headless DNS, ordered start/stop | Uses those ordinals and headless DNS so peers can find one another |
+| **Data sync** | None—each PVC is completely isolated | **Primary vs. standby roles** with continuous **WAL (Write-Ahead Log) streaming** from primary to standbys |
+| **Failover & safety** | Restarts a dead Pod on its own ordinal; cannot tell which database has newer transactions | **Quorum & fencing** (consensus witness/leases) so a partitioned old primary is fenced off before a standby promotes—preventing **split-brain** dual primaries accepting conflicting writes |
 
 ## Under the hood (optional)
 

@@ -56,6 +56,18 @@ Observe three real behaviors during the drain:
 - **`booking` moves safely** (when `ALLOWED DISRUPTIONS: 1`, `booking-pdb` allows evicting one replica onto `apollo11-worker2`; draining a second node simultaneously would be rejected by the Eviction API).
 - **Pinned local PVs stall `StatefulSet`s:** If `booking-db-0`'s `local-path` PV is pinned to `apollo11-worker`, its replacement Pod stays `Pending` until `apollo11-worker` uncordons—the exact local equivalent of an EBS volume locked to `us-east-1a`.
 
+### Inspecting Cluster Autoscaler on cloud nodes (planned)
+
+When HPA adds replicas beyond current EC2 capacity and Pods sit `Pending`, Stage 9 inspects Cluster Autoscaler's status ConfigMap and scale-up block events:
+
+```bash
+# Planned / Illustrative — not yet in Apollo11 (requires Cluster Autoscaler on EKS)
+kubectl -n kube-system get configmap cluster-autoscaler-status -o yaml
+kubectl -n apollo-airlines-apps get events --field-selector reason=NotTriggerScaleUp
+```
+
+`NotTriggerScaleUp` events explain why a `Pending` Pod did not trigger a new node (for example node-group max size reached, PodDisruptionBudget/topology constraints, or missing node group match).
+
 <KnowledgeCheck
   title="Check your understanding"
   questions={[

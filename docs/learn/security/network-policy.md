@@ -24,9 +24,65 @@ Never write ad-hoc allow rules first. Stage 8 follows three disciplined steps:
 1. **Default-deny per namespace (`Ingress` and `Egress`):** Select `{}` (`podSelector: {}`) with both `Ingress` and `Egress` listed and empty rules—nothing enters or leaves a Pod unless explicitly permitted.
 2. **Allow CoreDNS egress (`UDP/TCP 53`) everywhere:** Without an egress rule targeting `kube-system` CoreDNS on port `53`, every service name lookup (`flight`, `booking-db`, `redis`) silently times out—even if you allowed port `8081` to `flight`.
 3. **Add narrow per-service allowlists:**
-   - Only `Envoy Gateway` → `frontend:8080` and API backends.
+   - Only `Envoy Gateway` → `frontend:3000` and API backends (`identity:8080`, `flight:8081`, `booking:8082`, `search:8083`, `notification:8084`).
    - Only `booking` → `booking-db:5432` (`frontend` and `notification` are blocked from touching any database).
    - Only Prometheus → `/metrics` ports on scraped workloads.
+
+### Inspecting CNI enforcement, illustrative policies, and TCP reachability
+
+First check which CNI runs on your Stage 7 cluster today:
+
+```bash
+kubectl --context kind-apollo11 get pods -n kube-system
+# Stage 7 kind runs kindnet-* (no NetworkPolicy enforcement); Stage 8 plans calico-node-* instead
+```
+
+Planned Stage 8 baseline policies (default-deny ingress + egress, followed by CoreDNS port `53` egress):
+
+```yaml
+# Planned / Illustrative — not yet in Apollo11
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: apollo-airlines-apps
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: apollo-airlines-apps
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+```
+
+To verify TCP isolation empirically from a container (or via `kubectl debug` when production images strip shells): today under `kindnet` both succeed; under Stage 8 Calico, `frontend → booking-db:5432` times out while `booking → flight:8081` succeeds:
+
+```bash
+# Test TCP reachability to booking-db:5432 (nc from BusyBox/Alpine or a debug container)
+kubectl --context kind-apollo11 exec -n apollo-airlines-ui deploy/frontend -- \
+  nc -zv -w 3 booking-db.apollo-airlines-apps.svc.cluster.local 5432
+kubectl --context kind-apollo11 exec -n apollo-airlines-apps deploy/booking -- \
+  wget -qO- http://flight:8081/healthz/ready
+# Or from a curl debug/ephemeral Pod: curl -fsS http://flight:8081/healthz/ready
+```
 
 Watch the classic YAML trap inside `ingress:` / `egress:` rules:
 - Two fields inside **one** array item (`- podSelector: ...` **AND** `namespaceSelector: ...` under the same `-`) means **AND** (must match both).

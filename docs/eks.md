@@ -89,6 +89,14 @@ sed -n '1,64p' stages/eks/terraform/storage/storageclass.tf
 sed -n '1,90p' stages/eks/terraform/cluster/pod-identity.tf
 sed -n '1,37p' stages/eks/terraform/gateway/envoyproxy.yaml.tftpl
 sed -n '1,157p' stages/eks/scripts/down.sh
+
+# Read-only Terraform validation on the prototype modules (no cloud resources created)
+terraform -chdir=stages/eks/terraform fmt -check -recursive
+terraform -chdir=stages/eks/terraform init -backend=false
+terraform -chdir=stages/eks/terraform validate
+# When inspecting an existing workspace with state:
+# terraform -chdir=stages/eks/terraform state list
+# terraform -chdir=stages/eks/terraform output
 ```
 
 | Resource | Scope | Stateful? | Billable? |

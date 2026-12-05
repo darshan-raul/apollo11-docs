@@ -79,6 +79,39 @@ drwxr-xr-x 1 darshan darshan  ... ..
 - Both `grep`s should match. If one doesn't, the repo has changed, so re-read the READMEs before trusting any script.
 - **The steps most likely to leave billable leftovers:** step 4 (NLB, Elastic IP), steps 5–6 (extra EC2 nodes and EBS volumes after scale-up), step 8 (Velero snapshots and S3 objects), plus NAT gateways and ECR images from steps 1 and 3.
 
+## Reference inspection commands (planned / prototype)
+
+:::note[Planned / Illustrative — not yet in Apollo11]
+Stage 9 cloud commands below (`cert-manager`, Cluster Autoscaler, Velero) illustrate the planned target workflow. Read-only AWS residue queries come from `stages/eks/README.md`.
+:::
+
+```bash
+# Step 4 — cert-manager TLS CRD chain (illustrative)
+kubectl get clusterissuer,certificate,certificaterequest,order,challenge -A
+kubectl describe certificate apollo-edge-tls -n apollo-airlines-apps
+
+# Step 5 — Cluster Autoscaler status and scale-up block reasons (illustrative)
+kubectl -n kube-system get configmap cluster-autoscaler-status -o yaml
+kubectl -n apollo-airlines-apps get events --field-selector reason=NotTriggerScaleUp
+
+# Step 8 — Velero backup and rehearsed restore (illustrative)
+velero backup-location get
+velero backup create apollo11-pre-upgrade --include-namespaces apollo-airlines-apps,apollo-airlines-ui --wait
+velero backup get
+velero backup describe apollo11-pre-upgrade --details
+velero restore create --from-backup apollo11-pre-upgrade --wait
+
+# Step 9 — Read-only AWS billing-residue audit (from stages/eks/README.md)
+aws ec2 describe-nat-gateways --region us-east-1 --filter Name=state,Values=available \
+  --query 'NatGateways[].NatGatewayId' --output text
+aws elbv2 describe-load-balancers --region us-east-1 \
+  --query 'LoadBalancers[?contains(LoadBalancerName, `apollo11-dev`)].LoadBalancerArn' --output text
+aws ec2 describe-volumes --region us-east-1 --filters Name=status,Values=available \
+  --query 'Volumes[].VolumeId' --output text
+aws ec2 describe-addresses --region us-east-1 \
+  --query 'Addresses[?AssociationId==null].AllocationId' --output text
+```
+
 ## You should now be able to explain
 
 - Explain why `stages/stage9/` has only `README.md` and why `stages/eks/` is not a supported learner stage.

@@ -83,7 +83,7 @@ Look at `stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml`:
 
 A freshly formatted Linux filesystem often has a `lost+found` folder at its root. If Postgres pointed `PGDATA` directly at `/var/lib/postgresql/data`, `initdb` can refuse to initialize a non-empty root directory. Setting `PGDATA=/var/lib/postgresql/data/pgdata` puts Postgres inside a clean subfolder on the volume.
 
-*(Notice also: Stage 3 moves your **databases** onto PVCs while `booking` and `frontend` stay stateless Deployments—they only keep a tiny `/tmp` scratch mount if needed.)*
+*(Stage 3 moves the **databases** onto PVCs, while application workloads like `booking` and `frontend` remain stateless Deployments with no persistent volume mounts.)*
 
 ## Under the hood (optional)
 

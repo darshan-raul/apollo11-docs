@@ -51,6 +51,14 @@ kubectl get pods -n apollo-airlines-apps -l app=booking \
 
 **Avoid the same-Pod deadlock:** An `initContainer` must exit `0` *before* `kubelet` starts any main `containers[]` in that same Pod. Putting `pg_isready -h 127.0.0.1` inside `booking-db`'s own `initContainer` deadlocks (`Init:0/1` forever) because Postgres can't start until the init container finishes. It works on `booking` because `booking-db-0` lives in a **separate Pod**.
 
+## Debugging `Init:0/1`, `Init:CrashLoopBackOff`, failing `seed-*` Jobs, and partial `PGDATA`
+
+| Failure | Inspection commands | What to look for / recovery |
+|---|---|---|
+| Pod stuck in `Init:0/1` or `Init:CrashLoopBackOff` | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.initContainerStatuses}'`<br />`kubectl logs <pod> -n apollo-airlines-apps -c <init-name> --previous` | Distinguishes a loop waiting on `booking-db` (`Init:0/1`) from a syntax/auth error inside the init container (`--previous` prints the last failing exit). |
+| `seed-*` Job failed (`0/1`, `BackoffLimitExceeded`) | `kubectl get pods -n apollo-airlines-apps -l job-name=seed-flight-db`<br />`kubectl logs -n apollo-airlines-apps job/seed-flight-db` | Check whether the DB Service is unreachable or SQL hit `-v ON_ERROR_STOP=1`. Fix the schema/DB, then delete and re-apply the Job (`kubectl delete job seed-flight-db -n apollo-airlines-apps && kubectl apply -f stages/stage3/k8s/jobs/seed-flight-db.yaml`). |
+| Postgres fails after an interrupted first-boot `initdb` | `kubectl logs -n apollo-airlines-apps <db>-0` | If `PGDATA` (`/var/lib/postgresql/data/pgdata`) was partially written before a crash, Postgres skips `/docker-entrypoint-initdb.d/` on restart and fails to boot. On a **new/empty** database (no live data to keep), scale the StatefulSet to `0`, wipe or delete the PVC (`kubectl delete pvc pg-data-<db>-0 -n apollo-airlines-apps`), scale back to `1`, and re-run the `seed-*` Job. |
+
 ## Check your understanding
 
 <KnowledgeCheck

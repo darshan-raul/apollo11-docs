@@ -75,15 +75,28 @@ spec:
 1. **PDB protects ONLY voluntary evictions (`pods/eviction`):** It does **not** stop a hardware crash, an `OOMKilled`, or a raw `kubectl delete pod`!
 2. **Never set `minAvailable == replicas` (or `minAvailable: 1` on a 1-replica Pod):** `disruptionsAllowed` stays `0` permanently, freezing `kubectl drain` and cluster upgrades forever with `429`. (That is why Stage 4 puts PDBs on 2-replica `booking` and `frontend`, not 1-replica `booking-db-0`.)
 
-## Inspect live PDB status
+## Inspect live PDB status and run a safe `kubectl drain`
 
 ```bash
 kubectl get pdb -A
+
+# Safely drain the worker node not running booking-db-0, then return it to scheduling:
+DB_NODE=$(kubectl get pod booking-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
+NODE=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx "$DB_NODE" | head -n1)
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data
+kubectl uncordon "$NODE"
 ```
 
-Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED DISRUPTIONS: 1`.
+Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED DISRUPTIONS: 1` before and after draining (`--ignore-daemonsets` skips node agents like `kindnet`/`kube-proxy`, and `--delete-emptydir-data` permits evicting Pods with ephemeral `emptyDir` scratch volumes).
 
-*(You will trigger a live HTTP `429` eviction block and tackle all 5 blind faults in `scripts/fault-drill.sh` in Steps 8–9 of the [Stage 4 walkthrough](../../stage-4).)*
+## Diagnosing a hung `kubectl drain`
+
+1. **Check which PDB has `ALLOWED DISRUPTIONS: 0`:** `kubectl get pdb -A`
+2. **Inspect the blocking PDB's selector and status:** `kubectl describe pdb <name> -n <ns>` (check `Current healthy` vs `Desired healthy` and `Expected pods`).
+3. **Find why replacements are unready or unschedulable:** `kubectl get pods -n <ns> -l <selector> -o wide` and `kubectl describe pod <unready-pod> -n <ns>` (common causes: `Insufficient cpu/memory` on remaining nodes, `topologySpreadConstraints`, or a failing `readinessProbe`).
+4. **Fix the underlying readiness/capacity block** rather than blindly deleting the PDB—deleting the PDB removes the safety guard and lets `drain` take the service offline.
+
+*(You will trigger a live HTTP `429` eviction block and tackle all 5 blind faults in `scripts/fault-drill.sh` in Steps 7–8 of the [Stage 4 walkthrough](../../stage-4).)*
 
 ## Check your understanding
 

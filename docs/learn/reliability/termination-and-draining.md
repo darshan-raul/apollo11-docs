@@ -54,10 +54,18 @@ kubectl logs -n $NS "$P" -f --timestamps &
 LOG_PID=$!
 kubectl delete pod -n $NS "$P" --wait=false
 sleep 12
-kill $LOG_PID
+kill "$LOG_PID" 2>/dev/null || true
 ```
 
 Look for `"Received SIGTERM, shutting down gracefully"` ~5 seconds after `delete`, followed by clean exit `0`.
+
+## Debugging Pods stuck in `Terminating`
+
+| What you see | How to check | Meaning & safe action |
+|---|---|---|
+| `preStop` / grace countdown still running | `kubectl describe pod <pod> -n apollo-airlines-apps` → Events (`Killing`) | Normal during the first `30s` (`60s` for DBs); wait for `preStop` (`5s`) + drain to finish. |
+| Exits only at exact `terminationGracePeriodSeconds` (`Exit 137`) | `kubectl logs <pod> -n apollo-airlines-apps --previous` | Process ignored `SIGTERM` (missing handler or shell-form `PID 1`); fix Dockerfile `CMD [...]` / signal handler. |
+| Still `Terminating` well past grace period | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.metadata.finalizers}{"\n"}'` | A finalizer or node/kubelet loss is holding deletion. **Never** run `--force --grace-period=0` on a **StatefulSet** Pod (`booking-db-0`) unless the old node is confirmed dead—force-deleting can leave a second Pod mounting the same RWO volume simultaneously and corrupting `PGDATA`. |
 
 ## Check your understanding
 

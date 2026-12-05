@@ -43,6 +43,16 @@ kubectl describe node apollo11-worker | sed -n '/Allocated resources/,/Events/p'
 kubectl describe limitrange,resourcequota -n apollo-airlines-apps
 ```
 
+*(Note: `kubectl top nodes` and `kubectl top pods` fail in Stage 4 with `error: Metrics API not available` because `metrics-server` is not installed until [Stage 7](../../stage-7).)*
+
+**Inspecting runtime OOMKills, cgroup CPU throttling, and `ResourceQuota` rejections:**
+
+| Check | Command | What to look for |
+|---|---|---|
+| **OOMKill (`Exit 137`)** | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` | Returns `OOMKilled` (`exitCode: 137`). For `restartPolicy: Never` Pods that do not restart, read `.state.terminated.reason` instead of `.lastState.terminated.reason`. |
+| **CPU throttling** | `kubectl exec -n apollo-airlines-apps <pod> -- cat /sys/fs/cgroup/cpu.stat` | Non-zero `nr_throttled` and `throttled_usec` confirm kernel CFS quota pauses without killing the container. |
+| **`ResourceQuota` rejection** | `kubectl run quota-test -n apollo-airlines-apps --image=busybox:1.36 --restart=Never --overrides='{"spec":{"containers":[{"name":"quota-test","image":"busybox:1.36","resources":{"requests":{"cpu":"100m","memory":"2Gi"},"limits":{"cpu":"100m","memory":"2Gi"}}}]}}' -- sleep 10` | Admission immediately rejects with `Error from server (Forbidden): pods "quota-test" is forbidden: exceeded quota: apollo-airlines-quota, requested: limits.memory=2Gi...`. |
+
 **Namespace guardrails at admission time:**
 - **`LimitRange` (`apollo-airlines-limits`):** Injects default `requests`/`limits` (`50m`/`64Mi` → `100m`/`128Mi`) onto containers that omit them (such as seed `Job`s) and rejects out-of-range containers (`min`/`max`).
 - **`ResourceQuota` (`apollo-airlines-quota`):** Caps total Pods (`30`), CPU (`4`), and memory (`4Gi`) across the whole namespace (`apollo-ui-quota` caps `pods: "10", cpu: "1", memory: 1Gi`).

@@ -73,7 +73,7 @@ Stage 5 does not change Apollo Airlines' application behavior. Instead, it wraps
           sublabel: "overlays/base + env patches",
           tone: "workload",
           connectsTo: ["argo"],
-          detail: "Helm-generated base + strategic patches for pure-YAML comparison without Go template syntax."
+          detail: "Helm-generated base + replicas/images transformers + JSON 6902 patch for pure-YAML comparison without Go template syntax."
         }
       ]
     },
@@ -132,10 +132,10 @@ Follow the [Stage 5 walkthrough](../stage-5) from `Apollo11/stages/stage5`.
   title="Stage 5: Author Chart/Patch, Compare & Deploy via Helm"
   badge="AUTHOR + 174 CHECKS"
   directory="Apollo11"
-  command="bash learner-work/stage5/check.sh && bash stages/stage5/scripts/compare-lab.sh && bash stages/stage5/scripts/apply.sh --env dev --mode helm"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage5/check.sh && bash stages/stage5/scripts/compare-lab.sh && bash stages/stage5/scripts/apply.sh --env dev --mode helm && bash stages/stage5/scripts/verify.sh --mode helm --env dev"
   environment="kind-apollo11 (Helm v4 / Kustomize / Argo CD)"
   duration="35–45 min"
-  verify="check.sh passes, Helm vs Kustomize diff matches, and verify.sh --mode helm passes."
+  verify="check.sh passes, Helm vs Kustomize diff matches, and verify.sh --mode helm --env dev passes."
   walkthroughTo="/docs/stage-5"
   walkthroughLabel="Open Stage 5 walkthrough →"
 />

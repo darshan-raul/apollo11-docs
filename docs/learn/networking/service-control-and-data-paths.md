@@ -9,6 +9,7 @@ description: "Under the hood of Stage 2: separate Service/EndpointSlice reconcil
 
 :::info[What you will learn]
 - Separate the **control path** (`Service` + `EndpointSlice` + `kube-proxy` watch) from the **data path** (Linux `iptables` DNAT + `conntrack`).
+- Understand `conntrack` 5-tuple tracking, reverse NAT, stale UDP blackholes, and `nf_conntrack_max` exhaustion—plus how eBPF bypasses `iptables`/`kube-proxy`.
 - Why a `Service` has no proxy Pod and why you cannot `ping` a virtual `ClusterIP`.
 - Inspect live `KUBE-SERVICES` / `KUBE-SVC-*` / `KUBE-SEP-*` `iptables` rules on `apollo11-worker`.
 :::
@@ -83,6 +84,18 @@ The biggest debugging trap in Kubernetes networking is looking for a "Service pr
   ]}
 />
 
+## How `conntrack` tracks flows (and how it breaks)
+
+`iptables` `DNAT` runs only on the **first packet** of a new flow (`NEW` state). From there, Linux **`conntrack`** keeps the flow consistent—and introduces two subtle failure modes:
+
+| Mechanism / Failure mode | What happens in the kernel | Operational impact |
+|---|---|---|
+| **5-tuple tracking + reverse NAT** | `conntrack` stores the 5-tuple (`protocol, srcIP, srcPort, dstIP, dstPort`) plus the chosen Pod IP (`10.244.2.14`). Every subsequent packet bypasses `KUBE-SERVICES`, and reply packets automatically get reverse NAT (`src` rewritten back to `ClusterIP` `10.96.42.17:8081`). | Clients see responses from the `ClusterIP` they dialed, never the ephemeral Pod IP. |
+| **Stale UDP `conntrack` entries** | Because UDP is connectionless (no `FIN`/`RST`), `conntrack` keeps UDP flow entries alive until an idle timeout expires. | If backend Pods rotate while a client reuses the same UDP source port (for example, DNS or stats), `conntrack` keeps routing packets to the **deleted Pod IP**—blackholing traffic until the entry times out or `kube-proxy` purges it. |
+| **`nf_conntrack_max` exhaustion** | The kernel allocates a fixed-size connection-tracking table (`nf_conntrack_max`). | Under heavy short-lived connection churn, the table fills up and the kernel **silently drops new packets** (`nf_conntrack: table full, dropping packet`), even when node CPU and memory look idle. |
+
+**How eBPF socket-level load balancing avoids both:** CNI data planes such as Cilium replace `kube-proxy` by attaching eBPF programs at the **cgroup socket layer** that hook `connect()` and `sendmsg()` syscalls directly, rewriting the destination to a ready Pod IP once at socket connect time so packets bypass `iptables` chains and per-packet `conntrack` NAT lookups altogether.
+
 ## Inspect live `EndpointSlice`s and `iptables` NAT rules
 
 See the control path and data path side by side on `kind-apollo11`:
@@ -90,10 +103,14 @@ See the control path and data path side by side on `kind-apollo11`:
 ```bash
 kubectl get svc flight -n apollo-airlines-apps
 kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=flight
+kubectl get cm kube-proxy -n kube-system -o yaml | grep -E 'mode:|clusterCIDR:'
+kubectl logs -n kube-system -l k8s-app=kube-proxy --tail=30
+docker exec apollo11-worker iptables -t nat -L KUBE-SERVICES -n -v | head -n 20
 docker exec apollo11-worker iptables-save -t nat | grep "apollo-airlines-apps/flight"
+docker exec apollo11-worker sh -c 'conntrack -L 2>/dev/null | head -n 10 || head -n 10 /proc/net/nf_conntrack'
 ```
 
-You will see `KUBE-SVC-*` chains splitting traffic evenly (`--probability 0.50000000000`) across `KUBE-SEP-*` chains whose `DNAT` target matches the exact Pod IPs shown in `EndpointSlice`.
+You will see `kube-proxy` configured in `iptables` mode, `KUBE-SERVICES` dispatching ClusterIP packets into `KUBE-SVC-*` chains, `KUBE-SVC-*` splitting traffic evenly (`--probability 0.50000000000`) across `KUBE-SEP-*` chains whose `DNAT` target matches the exact Pod IPs shown in `EndpointSlice`, and active NAT flow entries in `conntrack`.
 
 **Why `ping` fails on a `ClusterIP`:** `kube-proxy` only writes NAT rules for declared TCP/UDP `ports:` (`8081`), not ICMP `ping`. Always test Services with `curl` or `wget` on the declared port.
 

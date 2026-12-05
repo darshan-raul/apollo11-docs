@@ -60,7 +60,19 @@ Look at `stages/stage4/k8s/apps/booking/booking-dep.yaml`:
 
 ```bash
 kubectl describe pod -n apollo-airlines-apps -l app=booking | grep -E 'Startup:|Liveness:|Readiness:'
+kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=booking
 ```
+
+Check a live container probe endpoint directly from inside the Pod—noting that Go services (`booking`, `flight`, `search`, `notification`) and `frontend` include `wget`, whereas Python `identity` (`python:3.12-slim`) has `python3` instead:
+
+```bash
+# Go / NGINX containers:
+kubectl exec -n apollo-airlines-apps deploy/booking -- wget -qO- http://127.0.0.1:8082/healthz/ready
+# Python identity container (no wget installed):
+kubectl exec -n apollo-airlines-apps deploy/identity -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz/ready').read().decode())"
+```
+
+When readiness fails, `EndpointSlice` drops the Pod IP from `ready: true` endpoints while `RESTARTS` stays `0`.
 
 *(You will run the full `kubectl scale sts/booking-db --replicas=0` drill—watching `booking` flip to `0/1 Running, RESTARTS 0` and return HTTP `503` without restart-looping—in Step 3 of the [Stage 4 walkthrough](../../stage-4).)*
 

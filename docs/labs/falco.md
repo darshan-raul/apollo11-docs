@@ -13,7 +13,8 @@ Optional Stage 10 security mission after Stage 8 security concepts. The standalo
 ## How `modern_ebpf` observes container syscalls
 
 - **Kernel/node path:** Falco deploys via Helm chart `9.2.1` as a `DaemonSet` on `apollo11-falco`. Because containerized `kind` nodes share the Linux host kernel, Falco's `modern_ebpf` driver attaches eBPF probes to host-kernel syscall tracepoints (`open`, `openat`, `openat2`) and streams syscall metadata into per-CPU eBPF ring buffers—even for writes executed inside the `apollo-marker` (`busybox:1.37.0`) container in `default`.
-- **Userspace engine:** The Falco container drains the ring buffer asynchronously, evaluates `customRules.apollo.yaml`, and prints JSON alerts to stdout (`json_output: true`, `stdout_output.enabled: true`). The kernel `write()` already completed before Falco evaluates the rule.
+- **Why kernel syscalls catch what app logs miss:** Application logs only record what app code chooses to emit. If an exploit spawns an unexpected shell (`sh` via `execve`), reads `/etc/shadow`, or drops a binary into `/tmp` (`openat`), the application never logs it—and a compromised process can suppress or forge its own stdout. Host-kernel syscall tracepoints observe every process's actual kernel calls independently of the container binary.
+- **Userspace engine and ring-buffer drops:** The Falco container drains each per-CPU ring buffer asynchronously, evaluates `customRules.apollo.yaml`, and prints JSON alerts to stdout (`json_output: true`, `stdout_output.enabled: true`). The kernel `write()` already completed before Falco evaluates the rule. Under heavy syscall bursts, the kernel producer can fill a fixed-size per-CPU ring buffer faster than userspace Falco drains it; because Falco observes without blocking or throttling application syscalls, it **drops excess events and increments drop counters** (`:8765/metrics`) instead of stalling containers. That is why checking `:8765/metrics` and driver health matters before concluding "no alert" meant "no event."
 
 | Control | What it does | What it does NOT do |
 |---|---|---|
@@ -74,7 +75,24 @@ falco-xxxxx   1/1     Running   0          25s   10.244.0.5   apollo11-falco-con
 # Confirm rule file /etc/falco/rules.d/apollo.yaml loaded and modern_ebpf probe started cleanly.
 ```
 
-Read the startup log and confirm rule loading and driver startup before interpreting an absence of alerts. If `modern_ebpf` cannot start on your kernel, retain the error and stop the experiment—do **not** silently switch drivers or report a detection pass (`teardown.sh` still works).
+Read the startup log and confirm rule loading and driver startup before interpreting an absence of alerts. Validate the custom rule file and inspect driver/drop telemetry directly inside the cluster:
+
+```bash
+# Validate /etc/falco/rules.d/apollo.yaml inside the running Falco container
+kubectl -n falco exec daemonset/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml
+
+# Check startup driver health, loaded rules, and any dropped-event warnings in logs
+kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco | grep -Ei 'modern_ebpf|apollo\.yaml|drop|error'
+
+# Inspect Falco's HTTP metrics endpoint on :8765/metrics for ring-buffer/kernel drop counters
+# (Requires metrics.enabled=true & falco.kernel_event_counters_enabled=true if not enabled by default)
+kubectl -n falco port-forward ds/falco 8765:8765 >/dev/null 2>&1 &
+PF_PID=$!
+curl -s http://127.0.0.1:8765/metrics | grep -E 'falco_.*drop|falco_events_total|scap_'
+kill $PF_PID 2>/dev/null || true
+```
+
+If `modern_ebpf` cannot start on your kernel, retain the error and stop the experiment—do **not** silently switch drivers or report a detection pass (`teardown.sh` still works).
 
 ## Break, inspect, recover
 

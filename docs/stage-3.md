@@ -87,7 +87,7 @@ bash stages/stage3/scripts/apply.sh           # add --skip-build to reuse loaded
 4. Run the three `seed-*-db` Jobs, wait for `Complete`, and apply `pg-backup-cronjob.yaml`.
 5. MetalLB and its IP pool.
 6. Envoy Gateway (server-side apply).
-7. GatewayClass, EnvoyProxy, the TLS Secret if missing, Gateway, ReferenceGrant, eight HTTPRoutes. Then wait for `Programmed`.
+7. GatewayClass, EnvoyProxy, the TLS Secret if missing, Gateway, ReferenceGrant, **six** HTTPRoutes (`02-httproute-identity.yaml` through `07-httproute-frontend.yaml`). Then wait for `Programmed`.
 
 - **Why tear down Stage 2:** its `identity-db` Deployment and the new `identity-db` StatefulSet would both carry `app: identity-db`. The `identity-db` Service would send traffic to both an empty-dir database and the persistent one.
 - **Why the order:** on a successful first initialization, the Postgres entrypoint creates the schema before starting its normal network server. The script waits for workloads before launching seed Jobs. The `pg_isready` probe checks connection status, not tables: partial initialization or an incompatible existing schema can still make a seed fail. Inspect Job logs rather than treating Ready as schema validation.
@@ -202,6 +202,14 @@ kubectl get pods -n apollo-airlines-apps -l app=booking \
   -o jsonpath='{range .items[*]}{.metadata.name}{" init="}{.status.initContainerStatuses[0].name}{" ready="}{.status.initContainerStatuses[0].ready}{" exit="}{.status.initContainerStatuses[0].state.terminated.exitCode}{"\n"}{end}'
 ```
 
+When a Pod stalls in `Init:0/1` or `Init:CrashLoopBackOff`, or a seed Job fails, inspect the init container status, its previous logs, or the Job logs directly:
+
+```bash
+kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.initContainerStatuses}'
+kubectl logs <pod> -n apollo-airlines-apps -c wait-for-booking-db --previous
+kubectl logs -n apollo-airlines-apps job/seed-flight-db
+```
+
 - **Why split schema from data:** the structure belongs to every copy of the database, so it travels with the Pod's first start. The data load is an operation you choose to run, so it stays a Job.
 - **Compared with Stage 2:** one `init-*-db` Job did both, once, with `restartPolicy: Never`. If its database came back empty, nothing recreated even the tables.
 
@@ -295,6 +303,85 @@ kubectl logs job/pg-backup-manual -n apollo-airlines-apps     # identity-*.sql.g
 kubectl delete job pg-backup-manual -n apollo-airlines-apps
 ```
 
+### PostgreSQL operations & backup/restore rehearsal
+
+Each Stage 3 Postgres StatefulSet (`identity-db-0`, `flight-db-0`, `booking-db-0`) runs `postgres:15-alpine` with `POSTGRES_USER=postgres` and `POSTGRES_PASSWORD=postgres` from `Secret/apollo-airlines-secrets`. Local Unix-socket `kubectl exec` sessions trust `postgres` automatically; TCP connections across the Service (`-h identity-db`) require `PGPASSWORD`.
+
+- **Interactive `psql` inspection & active sessions (`identity-db-0`):**
+
+```bash
+kubectl exec -it -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity
+# Inside psql:
+# \l                                                     -- list databases (identity, postgres, ...)
+# \dt                                                    -- list tables (users)
+# \d users                                               -- columns, types, constraints on users
+# SELECT pid, usename, datname, state FROM pg_stat_activity;
+# \q
+```
+
+- **TCP authentication check + `pg_dump` → restore rehearsal (`identity_restore_test`):**
+
+```bash
+# 1) Dump over TCP using PGPASSWORD from Secret/apollo-airlines-secrets
+kubectl exec -n apollo-airlines-apps identity-db-0 -- sh -c \
+  'PGPASSWORD=postgres pg_dump -h identity-db -U postgres -d identity > /tmp/identity.sql'
+
+# 2) Restore into an isolated scratch database, verify rows, and clean up
+kubectl exec -n apollo-airlines-apps identity-db-0 -- sh -c '
+  set -e
+  export PGPASSWORD=postgres
+  psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE identity_restore_test;"
+  psql -h identity-db -U postgres -d identity_restore_test -v ON_ERROR_STOP=1 -f /tmp/identity.sql >/dev/null
+  psql -h identity-db -U postgres -d identity_restore_test -tAc "SELECT count(*) FROM users;"
+  psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE identity_restore_test;"
+  rm -f /tmp/identity.sql
+'
+# Expected row count output: 2
+```
+
+- **Inspect and restore a `.sql.gz` dump from `pvc/pg-backups` (`/backups`):**
+
+Because `pvc/pg-backups` is `ReadWriteOnce`, run a short-lived Pod mounting `pg-backups` after `pg-backup-manual` finishes (so no backup Job holds the claim) to inspect `/backups` and rehearse a gzipped restore into `identity_restore_test`:
+
+```bash
+kubectl apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pg-restore-rehearsal
+  namespace: apollo-airlines-apps
+spec:
+  restartPolicy: Never
+  containers:
+    - name: psql
+      image: postgres:15-alpine
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          ls -lh /backups
+          DUMP=$(ls -1t /backups/identity-*.sql.gz | head -n 1)
+          psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE identity_restore_test;"
+          gunzip -c "$DUMP" | psql -h identity-db -U postgres -d identity_restore_test -v ON_ERROR_STOP=1 >/dev/null
+          echo "Restored users count: $(psql -h identity-db -U postgres -d identity_restore_test -tAc 'SELECT count(*) FROM users;')"
+          psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE identity_restore_test;"
+      volumeMounts:
+        - {name: backup-storage, mountPath: /backups, readOnly: true}
+  volumes:
+    - name: backup-storage
+      persistentVolumeClaim: {claimName: pg-backups}
+YAML
+kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/pg-restore-rehearsal -n apollo-airlines-apps --timeout=90s
+kubectl logs -n apollo-airlines-apps pg-restore-rehearsal   # lists /backups/*.sql.gz + "Restored users count: 2"
+kubectl delete pod -n apollo-airlines-apps pg-restore-rehearsal
+```
+
 ### Step 6: See the two DNS names
 
 ```bash
@@ -362,6 +449,8 @@ bash stages/stage3/scripts/verify.sh --context kind-apollo11
 | DB Pod `Pending`, "volume node affinity conflict" | The PV's node is cordoned, drained or gone | `kubectl describe pod <db>-0 -n apollo-airlines-apps` → Events; `kubectl get nodes` |
 | PVC stuck `Terminating` | A Pod still mounts it (`pvc-protection`) | `kubectl get pods -n apollo-airlines-apps -l app=<db>` |
 | Login fails, `users` table empty | Fresh volume got schema but seed Job didn't rerun | `kubectl get jobs -n apollo-airlines-apps`; `kubectl logs -n apollo-airlines-apps job/seed-identity-db` |
+| Pod stuck in `Init:0/1` or `Init:CrashLoopBackOff` | Dependency (`booking-db`) unready or init command failing | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.initContainerStatuses}'`; `kubectl logs <pod> -n apollo-airlines-apps -c wait-for-booking-db --previous` |
+| `seed-*` Job `Failed` or `BackoffLimitExceeded` | Target DB unreachable or SQL error (`ON_ERROR_STOP=1`) | `kubectl get pods -n apollo-airlines-apps -l job-name=seed-flight-db`; `kubectl logs -n apollo-airlines-apps job/seed-flight-db` |
 | A new column or table in the init ConfigMap never appears | Init scripts only run on an empty data directory | `kubectl logs -n apollo-airlines-apps <db>-0`; existing DBs need a migration |
 | Service `identity-db` has two endpoints | Stage 2's Deployment is still running next to the StatefulSet | `kubectl get deploy,sts -n apollo-airlines-apps` |
 | StatefulSet stuck `0/1` | Postgres not starting; check logs before probes | `kubectl logs -n apollo-airlines-apps <db>-0`; `kubectl describe pod -n apollo-airlines-apps <db>-0` |

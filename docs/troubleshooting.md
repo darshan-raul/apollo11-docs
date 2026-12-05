@@ -16,7 +16,7 @@ sidebar_label: "Troubleshooting Bible"
 |---|---|---|
 | `Pending`, `NODE <none>` | Scheduler | `kubectl describe pod` → Events (`FailedScheduling`) |
 | `ErrImagePull` / `ImagePullBackOff` | Kubelet / registry | `kubectl describe pod` → Events |
-| `Running` but `0/1`, `RESTARTS 0` | Readiness (config or dependency) | `describe` → Readiness; `exec … wget /readyz` (or `/healthz/ready` in Stage 4+) |
+| `Running` but `0/1`, `RESTARTS 0` | Readiness (config or dependency) | `describe` → Readiness; `exec … wget /readyz` (or `python3 urllib.request` on `identity`; `/healthz/ready` in Stage 4+) |
 | `CrashLoopBackOff` | Your app | `kubectl logs --previous` |
 | Service resolves, calls hang | Selector / endpoints | `kubectl get endpoints <svc>` (`<none>` = no match) |
 | `NXDOMAIN` across namespaces | DNS name form | `nslookup <svc>.<namespace>` |
@@ -26,6 +26,11 @@ sidebar_label: "Troubleshooting Bible"
 | DB "empty" after replacement | Storage boundary | `get pvc`; `logs` for `initdb` vs `Skipping initialization` |
 | Helm says `deployed`, app broken | Release ≠ health | `kubectl rollout status`; use `--atomic` |
 | Argo reverts my change | GitOps self-heal | Edit Git, not the cluster |
+| Argo CD `ComparisonError` / stuck `Terminating` | Repo-server render or finalizer | `argocd app get <app>`; check `argocd-repo-server` logs / `resources-finalizer.argocd.argoproj.io` |
+| Prometheus target missing or `down` | Selector, namespace, or `/metrics` | Check `/targets`; verify `apollo-observability` ns + `part-of: apollo-airlines` |
+| Loki query returns 0 lines | Wrong stream label (`app` vs `service`) | Use `{namespace="apollo-airlines-apps", service="booking"}`; check `ds/alloy` logs |
+| LoadBalancer stays `<pending>` | MetalLB pool exhausted or webhook | `kubectl get ipaddresspool -n metallb-system`; `logs -l component=controller` |
+| `k6` exits `99` or Redis `"cache":"unreachable"` | Threshold breach or Redis down | Check `k6` `p(95)`/`checks`; `redis-cli PING` & `INFO stats` |
 
 ## 🪜 The Golden Rule: The 5-Rung Evidence Ladder
 
@@ -447,7 +452,7 @@ kubectl describe hpa <hpa-name> -n <namespace>
 ### Symptom: Pod `Running`, `READY 0/1`, no restarts
 
 - Readiness is failing: the kubelet removed the Pod from endpoints but left it running.
-- Check: `kubectl describe pod <pod> | grep -i readiness`; `kubectl exec <pod> -- wget -qO- http://127.0.0.1:<port>/readyz` (Stages 1–3) or `/healthz/ready` (Stages 4+).
+- Check: `kubectl describe pod <pod> -n <ns> | grep -i readiness`; `kubectl exec -n <ns> <pod> -- wget -qO- http://127.0.0.1:<port>/readyz` (Stages 1–3) or `/healthz/ready` (Stages 4+). On `identity` (`python:3.12-slim`, no `wget`), run `kubectl exec -n <ns> deploy/identity -- python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/healthz/ready').read().decode())"`.
 - Typical causes: a dependency down (DB, flight), or wrong config (e.g. `FLIGHT_SERVICE_URL` typo after a ConfigMap edit).
 - `kubectl rollout undo` does **not** fix a bad ConfigMap; fix the ConfigMap and restart the rollout.
 
@@ -472,6 +477,49 @@ kubectl describe hpa <hpa-name> -n <namespace>
 ### Symptom: Docker Compose container gone and not coming back
 
 - `restart: always` restarts a container that **exited**, not one that was **removed** or intentionally stopped. Run `docker compose up -d <service>`.
+
+---
+
+## 📦 5. Delivery, GitOps & Edge LoadBalancer Failures
+
+### MetalLB `LoadBalancer` Stuck in `EXTERNAL-IP <pending>`
+- Check MetalLB pods & pool: `kubectl get pods -n metallb-system` and `kubectl get ipaddresspool,l2advertisement -n metallb-system`.
+- Check controller/speaker logs: `kubectl logs -n metallb-system -l component=controller --tail=30`.
+- Common causes: `apollo-pool` (`172.18.0.50-172.18.0.100`) exhausted, subnet mismatch with `docker network inspect kind`, or webhook race during install (reapply pool YAML). On Docker Desktop macOS/Windows, MetalLB L2 IPs are not routed from the host OS; use `kubectl port-forward`.
+
+### Argo CD `OutOfSync`, `ComparisonError`, or Stuck `Terminating`
+- **Access & inspect:** `kubectl port-forward svc/argocd-server -n argocd 8080:443 &`, then `argocd app get <app>` and `argocd app diff <app>`.
+- **`ComparisonError` / `InvalidSpecError`:** Repo-server cannot render the Helm chart or Kustomize overlay (`kubectl logs -n argocd deploy/argocd-repo-server --tail=50`). Trigger a hard refresh with `argocd app get <app> --hard-refresh --grpc-web`.
+- **Ownership collision adopting Helm release:** `Invalid ownership metadata` occurs when Helm objects already exist without `--replace` or prior teardown. Uninstall the Helm release before bootstrapping Argo CD.
+- **Stuck `Terminating` on `Application` or `argocd` namespace:** If the controller was deleted before the `Application` finished pruning, `metadata.finalizers` (`resources-finalizer.argocd.argoproj.io`) blocks deletion forever. Remove the finalizer on the stuck `Application` with `kubectl patch application <app> -n argocd --type merge -p '{"metadata":{"finalizers":null}}'` before deleting the `argocd` namespace.
+
+---
+
+## 🔭 6. Observability Failures (Stage 6)
+
+| Tool | Symptom | Root Cause | First Command / Fix |
+|---|---|---|---|
+| **Prometheus** | Target missing from `/targets` | `ServiceMonitor` wrong namespace, missing `app.kubernetes.io/part-of: apollo-airlines` label, or port uses numeric `8082` instead of named `http` | `kubectl get servicemonitor -n apollo-observability --show-labels`; verify `Prometheus/apollo` selectors & `config-reloader` logs |
+| **Prometheus** | Target `DOWN` in `/targets` | App Pod failing readiness or wrong `path` (`/metrics`) | Check `lastError` via `curl -s localhost:19090/api/v1/targets \| jq '.data.activeTargets[] \| select(.health!="up")'` |
+| **Prometheus** | `PrometheusRule` never evaluates | Missing `namespace: apollo-observability` or `part-of: apollo-airlines`, or PromQL syntax error | `promtool check rules /tmp/rules.yaml`; check `kubectl logs -n apollo-observability deploy/prometheus-operator` |
+| **Alertmanager** | Alert firing in Prometheus, absent in `alert-receiver` | `group_wait`/`for` window still counting down, active silence, or wrong `alerting.alertmanagers` ref | `curl -s localhost:19090/api/v1/alertmanagers`; `curl -s localhost:19093/api/v2/alerts` and `curl -s localhost:19093/api/v2/silences` |
+| **Grafana** | Panels show `No data` or datasource error | Empty time window, wrong datasource UID, or Prometheus/Loki/Tempo Pod not Ready | Click **Connections → Data sources → Save & test**; `kubectl logs -n apollo-observability deploy/grafana` |
+| **Loki / Alloy** | LogQL `{app="booking"}` returns 0 lines | Alloy maps pod label `app` to Loki label **`service`**, not `app` (and JSON field is `message`, not `msg`) | Query `{namespace="apollo-airlines-apps", service="booking"}`; inspect `kubectl logs -n apollo-observability ds/alloy` |
+| **Tempo / OTel** | Traces missing for a request | Missing `traceparent` propagation, `OTEL_EXPORTER_OTLP_ENDPOINT` pointing to wrong host/port (`4317`), or `10s` flush window | `kubectl logs -n apollo-observability ds/otel-collector`; check `:13133` health & `deploy/tempo` `/ready` |
+| **Blackbox** | `probe_success == 0` | `HTTPRoute` deleted, `frontend` Pod down, or `https_apollo` missing `ca.crt` in `blackbox-trust` | `curl "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true"` |
+
+---
+
+## 📈 7. Scaling, Redis, Load Tests & Optional Labs
+
+| Tool | Symptom | Root Cause | First Command / Fix |
+|---|---|---|---|
+| **VPA** | `kubectl get vpa` has empty recommendations | VPA disabled in `dev` (`apply.sh --env dev --with-vpa` needed) or `vpa-recommender` still warming up | `kubectl get deploy,pods -n kube-system \| grep vpa`; `kubectl logs -n kube-system deploy/vpa-recommender` |
+| **Redis** | `/healthz/ready` shows `"cache":"unreachable"` | `redis-0` Pod down or `REDIS_URL` misconfigured; `search` fails open to PostgreSQL | `kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli PING`; check `INFO stats` |
+| **Redis** | Cache hit ratio stays `0%` (`MISS`) | `SEARCH_DATE` outside seeded 31-day window, `TTL` expired (`300s`), or memory eviction (`128Mi`) | `redis-cli SCAN 0 MATCH 'search:*'`; `redis-cli INFO memory` (`evicted_keys`) |
+| **`k6`** | Process exits with code `99` | One or more `thresholds` (e.g., `p(95)` latency or `http_req_failed`) breached | Inspect stdout `http_req_duration` & `dropped_iterations`; check Pod CPU throttling and DB/Redis health |
+| **CNPG** | Standby out of sync or failover slow | `Cluster` Pod pending/evicted or replication slot lag | `kubectl describe cluster booking-lab -n apollo-data-lab`; check `pg_stat_replication` |
+| **Falco** | Expected security alert never fires | Rule syntax error, wrong `modern_ebpf` kernel hook, or noisy rule suppressed | `kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml`; check `:8765/metrics` |
 
 ---
 

@@ -87,6 +87,12 @@ kubectl get pods -n apollo-airlines-apps \
 
 Confirm `booking` (`1000000`) sits spread across `apollo11-worker` and `apollo11-worker2`, while `notification` sits at `-100000`.
 
+To verify whether `kube-scheduler` actually preempted lower-priority Pods to make room for a critical Pod under capacity pressure, inspect `Preempted` events across the cluster:
+
+```bash
+kubectl get events -A --field-selector reason=Preempted
+```
+
 ## Check your understanding
 
 <KnowledgeCheck

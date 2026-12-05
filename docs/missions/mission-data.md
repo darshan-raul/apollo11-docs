@@ -132,7 +132,7 @@ Follow the [Stage 3 walkthrough](../stage-3) from `Apollo11/stages/stage3`. The 
   title="Stage 3: Author StatefulSet + Verify Persistence"
   badge="AUTHOR + 85 CHECKS"
   directory="Apollo11"
-  command="bash learner-work/stage3/check.sh && bash stages/stage3/scripts/apply.sh && bash stages/stage3/scripts/verify.sh"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage3/check.sh && bash stages/stage3/scripts/apply.sh && bash stages/stage3/scripts/verify.sh"
   environment="kind-apollo11 (4 StatefulSets + pg-backup CronJob)"
   duration="35–40 min"
   verify="Your authored manifests pass check.sh, PVCs are Bound, bookings survive Pod deletion, and verify.sh passes."

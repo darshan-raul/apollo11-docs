@@ -14,7 +14,7 @@ See also the shared upstream reference [`docs/local-https.md`](https://github.co
 | Host | Gateway access | Passenger browser |
 |---|---|---|
 | Native Linux with Docker Engine | MetalLB L2 IP (`172.18.0.50-100`, typically `172.18.0.50`), directly routable from host | `/etc/hosts` mapping and local certificate trust, below |
-| macOS/Windows with Docker Desktop | `kubectl port-forward` to the Envoy Gateway Service (`8443:443` for `curl --resolve`, or `sudo -E ... 443:443 80:80` for browser) or [`cloud-provider-kind`](https://github.com/kubernetes-sigs/cloud-provider-kind) (`Apollo11/README.md`) | Direct Stage 2–7 Gateway browser access on Docker Desktop is not a verified course path; prefer the `curl` HTTPS workflow below |
+| macOS/Windows with Docker Desktop | `kubectl port-forward` to the Envoy Gateway Service (`18443:443` for `curl --resolve`, or `sudo -E ... 443:443 80:80` for browser) or [`cloud-provider-kind`](https://github.com/kubernetes-sigs/cloud-provider-kind) (`Apollo11/README.md`) | Direct Stage 2–7 Gateway browser access on Docker Desktop is not a verified course path; prefer the `curl` HTTPS workflow below |
 
 - **Stage 1 vs. Stage 2+ access:** Launchpad (`localhost:3000`) uses Docker Compose host ports, and **all 10 Stage 1 Services are `type: ClusterIP`** accessed via `kubectl port-forward` (zero host ports). Mapped `NodePort`s (`30080–30084`) begin in Stage 2 Substage 2 (`02-nodeport`), Traefik Ingress (`30080`/`30443`) in Substage 3, MetalLB `LoadBalancer` in Substage 4, and Envoy Gateway HTTPS in Substage 5.
 - **Frontend `VITE_*` build-time URLs:** The `frontend` NGINX bundle bakes `VITE_IDENTITY_URL`, `VITE_FLIGHT_URL`, `VITE_BOOKING_URL`, and `VITE_SEARCH_URL` at `docker build` time (`http://` in Stage 2 Substages 1–4; `https://` in Stage 2 Substage 5 through Stage 7). Opening a port-forward to `frontend` alone does not fix later-stage browser calls—its JavaScript calls the four API hostnames on HTTPS port `443`—and switching between HTTP and HTTPS stages always requires rebuilding `frontend`.
@@ -100,7 +100,7 @@ For Stage 2 Substage 3 (Traefik), apply `apollo-tls-secret` into `apollo-airline
 
 ## HTTPS through a local port-forward
 
-This route needs `kubectl`, `curl`, `jq`, and a free local port `18443` (or `8443:443 8080:80` per `Apollo11/README.md`). It keeps certificate trust scoped to `curl` and needs no `/etc/hosts` edits. In one terminal, from the `Apollo11` root:
+This route needs `kubectl`, `curl`, `jq`, and a free local port `18443` (`18443:443`). It keeps certificate trust scoped to `curl` and needs no `/etc/hosts` edits. In one terminal, from the `Apollo11` root:
 
 ```bash
 kubectl config use-context kind-apollo11
@@ -119,6 +119,7 @@ CA_FILE=$(mktemp)
 TLS_SECRET=apollo-tls-secret    # Stages 2–4; use apollo-edge-tls for Stages 5–7
 kubectl -n apollo-airlines-apps get secret "$TLS_SECRET" \
   -o jsonpath='{.data.tls\.crt}' | base64 -d > "$CA_FILE"
+openssl x509 -in "$CA_FILE" -noout -subject -issuer -dates -ext subjectAltName
 
 route() {
   local host="$1" path="$2"
@@ -172,6 +173,13 @@ true
 ```
 
 Require populated search results, a booking ID, `Booking cancelled`, and a final `true`. Stop at a failed command and inspect its response before proceeding. If interrupted after creation, run the `DELETE` and final `GET` with the saved booking ID before cleanup.
+
+To run the Stage 7 `k6` capacity test over the `18443:443` port-forward on Docker Desktop (because `apollo-edge-tls` carries `*.apollo.local` DNS SANs without `127.0.0.1`, add `--insecure-skip-tls-verify` when connecting to `https://127.0.0.1:18443`, or map `search.apollo.local` to `127.0.0.1` in `/etc/hosts` and target `https://search.apollo.local:18443` with `SSL_CERT_FILE="$CA_FILE"`):
+
+```bash
+BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local \
+  k6 run --insecure-skip-tls-verify stages/stage7/k6/capacity.js
+```
 
 *(On Docker Desktop when testing the browser SPA on standard port `443`, `Apollo11/README.md` documents either mapping the `*.apollo.local` hostnames to `127.0.0.1` with `sudo -E kubectl port-forward -n envoy-gateway-system "svc/${ENVOY_SERVICE}" 443:443 80:80`, or running `cloud-provider-kind`, with the caveat that host browser trust remains unverified.)*
 

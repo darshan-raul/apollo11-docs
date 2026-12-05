@@ -125,7 +125,7 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
   title="Launchpad: Boot & Verify Apollo Airlines with Compose"
   badge="74 CHECKS"
   directory="Apollo11/stages/launchpad"
-  command="docker compose up -d --build && bash scripts/verify.sh"
+  command="cp -n .env.example .env && docker compose up -d --build && bash scripts/verify.sh"
   environment="Docker Engine + Compose v2"
   duration="20–30 min"
   verify="All 10 containers healthy, 74/74 checks pass, and bookings survive booking-db restart."

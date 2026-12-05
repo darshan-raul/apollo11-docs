@@ -8,13 +8,42 @@ description: "Build a 3-file Kustomize overlay from scratch, read Apollo's dev/p
 *Stage 5 · Payload Integration*
 
 :::info[What you will build and learn]
-- Build a **3-file Kustomize overlay from scratch** (`/tmp/hello-kustomize`) to see template-free patching in action.
+- Understand **Kustomize's build pipeline order** (`resources` → `generators` → `transformers` → `patches` → `validators`) and **Strategic Merge Patch vs. JSON 6902 Patch** *before* writing overlays.
+- Build a **3-file Kustomize overlay from scratch** (`/tmp/hello-kustomize`) and inspect generators/patches (`/tmp/kustomize-lab`).
 - Read Apollo's real Kustomize layout (`overlays/base/` + `overlays/{dev,staging,prod}/`) and know why `includeSelectors: false` is mandatory on labels.
-- Run `stages/stage5/scripts/compare-lab.sh` offline to verify parity with the Helm chart.
-- Decide clearly when to pick Helm vs. Kustomize—and why only one installer may own a cluster at a time.
+- Run `stages/stage5/scripts/compare-lab.sh` offline to verify parity with the Helm chart, and choose cleanly between Helm and Kustomize.
 :::
 
-Helm parameterizes YAML with Go templates (`{{ .Values... }}`). **Kustomize** (built straight into `kubectl` via `kubectl apply -k` and `kubectl kustomize`) takes the opposite route: write **100% valid Kubernetes YAML** once as a `base`, then apply small declarative overlays (`dev`, `staging`, `prod`) that adjust replicas, image tags, labels, and extra resources—no template engine required.
+## How Kustomize thinks (vs. Helm)
+
+Helm parameterizes YAML with Go templates (`{{ .Values... }}`) and tracks release Secrets inside the cluster. **Kustomize** (built into `kubectl` via `kubectl apply -k` and `kubectl kustomize`) makes the opposite tradeoff: write **100% valid Kubernetes YAML** once as a `base`, then layer declarative overlays (`dev`, `staging`, `prod`) that transform or patch fields without a template engine. Because Kustomize is a **stateless YAML renderer**, it avoids template syntax entirely—at the cost of having no loops (`range`), no client-side schema gate like `values.schema.json`, and no cluster release history (`helm rollback`).
+
+### Kustomize build pipeline order
+
+Every `kustomization.yaml` executes in a fixed five-stage pipeline:
+
+```text
+1. resources     (load base YAML and other kustomizations)
+      ↓
+2. generators    (create ConfigMaps/Secrets with 10-char content hashes)
+      ↓
+3. transformers  (apply labels, namePrefix/Suffix, images, replicas, namespace)
+      ↓
+4. patches       (apply Strategic Merge and JSON 6902 patches)
+      ↓
+5. validators    (optional resource validation plugins)
+```
+
+Because **`transformers` run after `generators`**, common `labels:` (`includeSelectors: false`), `namespace:`, and name prefixes apply automatically to generated `ConfigMap`s and `Secret`s too—while Kustomize rewrites every matching `configMapRef` / `secretRef` inside workloads to include the generated content hash. Running `patches` after `transformers` lets patches target generated or renamed resources reliably.
+
+### Strategic Merge Patch vs. JSON 6902 Patch
+
+Kustomize supports two distinct patching mechanisms under `patches:`:
+
+| Mechanism | How it works | When you must use which |
+|---|---|---|
+| **Strategic Merge Patch (SMP)** | Partial Kubernetes YAML merged against the base object using built-in Kubernetes **OpenAPI schema merge keys** (for example, `name:` inside `containers[]` and `env[]`). | **Default choice** for built-in types (`Deployment`, `Service`, `ConfigMap`) when adding fields, updating one named container/env var without repeating the whole list, or removing an entry with `$patch: delete`. |
+| **JSON 6902 Patch (RFC 6902)** | Explicit list of operations (`add`, `remove`, `replace`) targeting an exact **JSON Pointer** path (e.g., `/spec/template/spec/containers/0/imagePullPolicy`). | **Mandatory** for: (1) **positional array edits** (`/containers/0/...`), (2) **primitive lists** without a merge key (such as `args:` or `finalizers:`), and (3) **CRDs without OpenAPI strategic merge metadata**, where SMP falls back to replacing whole lists or failing. |
 
 ## Step 1: Build and render a 3-file Kustomize overlay from scratch
 
@@ -76,7 +105,7 @@ Notice what changed without writing a single `{{ }}`: `replicas` became `3`, `im
 
 ## Step 2: Read Apollo's real Kustomize overlays (`stages/stage5/overlays/`)
 
-Apollo generates `stages/stage5/overlays/base/generated.yaml` (63 plain Kubernetes resources rendered from the Helm chart and kept in sync by `test/generated.py --check` in CI). Each environment overlay layers only what differs. Look at `stages/stage5/overlays/dev/kustomization.yaml` (trimmed):
+Apollo generates `stages/stage5/overlays/base/generated.yaml` (63 plain Kubernetes resources rendered from the Helm chart and kept in sync by `test/generated.py --check` in CI). Notice that `stages/stage5/overlays/base/kustomization.yaml` sets the common `app.kubernetes.io/managed-by: kustomize` label (alongside `app.kubernetes.io/name` and `app.kubernetes.io/part-of` with `includeSelectors: false`), while each environment overlay layers only what differs. Look at `stages/stage5/overlays/dev/kustomization.yaml` (trimmed):
 
 ```yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
@@ -86,7 +115,6 @@ resources:
 labels:
   - pairs:
       environment: dev
-      app.kubernetes.io/managed-by: kustomize
     includeSelectors: false
 replicas:
   - name: booking
@@ -97,15 +125,131 @@ images:
     newTag: latest
 ```
 
-In `stages/stage5/overlays/prod/`, Kustomize sets `replicas` to `3`, swaps `images` to `ghcr.io/darshan-raul/apollo11/stage5/<service>:v1.0.0`, and appends `prod/pdb.yaml` (`PodDisruptionBudget` manifests) under `resources:`.
+In `stages/stage5/overlays/prod/kustomization.yaml`, Kustomize sets `replicas` to `3`, swaps `images` using both `newName:` and `newTag:` to point at GHCR, appends `prod/pdb.yaml` (`PodDisruptionBudget` manifests) under `resources:`, and applies a regex-targeted JSON 6902 patch for `imagePullPolicy: Always`:
 
-### Strategic-merge vs. JSON 6902 patches
+```yaml
+# stages/stage5/overlays/prod/kustomization.yaml (trimmed)
+images:
+  - name: apollo11/booking
+    newName: ghcr.io/darshan-raul/apollo11/stage5/booking
+    newTag: v1.0.0
 
-Kustomize's built-in `replicas:` and `images:` transformers handle 80% of cases. When you need arbitrary edits:
-- **Strategic-merge patch (`patches:` with a partial YAML file):** Looks just like the target resource, matching containers/keys by name (great for tweaking `env` or `resources` on one Deployment).
-- **JSON 6902 patch (`op: replace`, `path: /spec/replicas`, `value: 5`):** Explicit path operations when you want exact array/field mutations (such as removing a container argument or modifying a specific list index).
+patches:
+  - patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+    target:
+      kind: Deployment
+      name: (identity|flight|booking|search|notification|frontend)
+```
 
-## Step 3: Compare Helm vs. Kustomize offline (`compare-lab.sh`)
+### Generators, patches, and `images:` in action (runnable lab)
+
+Run this self-contained example in `/tmp/kustomize-lab` to see **`configMapGenerator`**, **`secretGenerator`**, **strategic-merge patches**, **JSON 6902 patches**, and **`images:` (`newName:` + `newTag:`)** side by side:
+
+```bash
+mkdir -p /tmp/kustomize-lab/base /tmp/kustomize-lab/overlays/prod
+
+cat <<'EOF' > /tmp/kustomize-lab/base/deploy.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking
+  namespace: apollo-airlines-apps
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: booking}
+  template:
+    metadata:
+      labels: {app: booking}
+    spec:
+      containers:
+        - name: booking
+          image: apollo11/booking:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: {name: booking-config}
+            - secretRef: {name: booking-secret}
+EOF
+
+cat <<'EOF' > /tmp/kustomize-lab/base/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deploy.yaml
+EOF
+
+# 1. Strategic Merge Patch (matches learner-work/stage5/ overlays/prod/booking-patch.yaml)
+cat <<'EOF' > /tmp/kustomize-lab/overlays/prod/booking-patch.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking
+  namespace: apollo-airlines-apps
+spec:
+  template:
+    metadata:
+      annotations:
+        apollo.airlines/release-channel: lts
+EOF
+
+cat <<'EOF' > /tmp/kustomize-lab/overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+
+# Generates ConfigMap + Secret with a deterministic 10-char content-hash suffix
+configMapGenerator:
+  - name: booking-config
+    namespace: apollo-airlines-apps
+    literals:
+      - LOG_LEVEL=info
+      - FEATURE_SEAT_HOLD=true
+secretGenerator:
+  - name: booking-secret
+    namespace: apollo-airlines-apps
+    literals:
+      - JWT_SIGNING_KEY=demo-key-change-me
+# Uncomment to keep static names (disables automatic Pod rollouts on config edits):
+# generatorOptions:
+#   disableNameSuffixHash: true
+
+images:
+  - name: apollo11/booking
+    newName: ghcr.io/darshan-raul/apollo11/stage5/booking
+    newTag: v1.0.0
+
+patches:
+  # Strategic Merge Patch: partial Kubernetes YAML merged by resource/field name
+  - path: booking-patch.yaml
+  # JSON 6902 Patch: exact operation + JSON Pointer path (matches stages/stage5/overlays/prod)
+  - patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+    target:
+      kind: Deployment
+      name: booking
+EOF
+
+kubectl kustomize /tmp/kustomize-lab/overlays/prod
+rm -rf /tmp/kustomize-lab
+```
+
+Expected output highlights:
+- `ConfigMap/booking-config-<hash>` and `Secret/booking-secret-<hash>` are emitted with a content hash appended to `metadata.name`, **and** Kustomize automatically rewrites `configMapRef.name` / `secretRef.name` inside `Deployment/booking` to match. Whenever a literal changes, the new hash changes the Pod template and forces a clean `RollingUpdate` (unlike editing an unhashed ConfigMap in place). Setting `generatorOptions: {disableNameSuffixHash: true}` stops the suffix when an external tool expects a fixed name, at the cost of losing automatic rollouts.
+- `booking-patch.yaml` (Strategic Merge) adds `apollo.airlines/release-channel: lts` without repeating the container list, while the JSON 6902 patch mutates `/spec/template/spec/containers/0/imagePullPolicy` to `Always`.
+- `images:` rewrites `apollo11/booking:latest` to `ghcr.io/darshan-raul/apollo11/stage5/booking:v1.0.0`.
+
+:::warning[Two Kustomize footguns to avoid in Apollo]
+1. **Do not use deprecated `commonLabels:`**—unlike `labels:` with `includeSelectors: false`, `commonLabels:` injects labels straight into `Deployment.spec.selector.matchLabels` and `StatefulSet.spec.selector.matchLabels`. `kube-apiserver` rejects selector mutations on existing workloads (`spec.selector: field is immutable`). Always use `labels:` with `includeSelectors: false` instead.
+2. **Do not set top-level `namespace:` on multi-namespace bases**—Apollo's `overlays/base/generated.yaml` spans two workload namespaces (`apollo-airlines-apps` and `apollo-airlines-ui`) *plus* cluster-scoped objects (`GatewayClass`, `PriorityClass`). Setting top-level `namespace:` in `kustomization.yaml` silently rewrites every resource—including `frontend` and cluster-scoped kinds—into one namespace and breaks cross-namespace routing.
+:::
+
+## Step 3: Compare Helm vs. Kustomize offline (`compare-lab.sh`) and preview live diffs
 
 Run Apollo's comparison check without touching a cluster, and inspect the `dev` vs. `prod` diff:
 
@@ -118,6 +262,14 @@ bash stages/stage5/scripts/compare-lab.sh
 ```
 
 `compare-lab.sh` renders both `helm template` and `kubectl kustomize` for `dev` and `prod` and scales `search` to `3` in both tools to prove they produce equivalent cluster manifests.
+
+When working against a live cluster (after `apply.sh --mode kustomize --env dev` has installed the Envoy Gateway/MetalLB CRDs and `apollo-edge-tls` Secret), preview server-side changes before applying or tear down an overlay directly with `-k`:
+
+```bash
+kubectl diff -k stages/stage5/overlays/dev      # exit 0 = no diff, exit 1 = live cluster differs
+kubectl apply -k stages/stage5/overlays/dev     # apply rendered overlay (requires CRDs + TLS secret)
+kubectl delete -k stages/stage5/overlays/dev    # delete overlay resources (used by teardown.sh)
+```
 
 ## Helm vs. Kustomize: how to choose
 

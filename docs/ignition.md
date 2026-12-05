@@ -195,6 +195,16 @@ kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
 
 ### Step 5: Follow the Pod through the components
 
+Before inspecting the container on the node with `crictl`, trace the full **runtime execution chain** from your laptop down to the Linux kernel:
+
+```text
+kubectl ─▶ kube-apiserver ─▶ kubelet ─(CRI gRPC)─▶ containerd ─▶ containerd-shim ─▶ runc ─▶ Linux namespaces + cgroups
+```
+
+1. **Control plane (`kubectl → kube-apiserver → kubelet`):** `kubectl apply` stores the Pod in `etcd`; `kube-scheduler` binds `spec.nodeName`; that node's `kubelet` watches the assignment and translates the Pod spec into Container Runtime Interface (CRI) gRPC calls (`RunPodSandbox`, `CreateContainer`, `StartContainer`).
+2. **Runtime & OCI handoff (`containerd → containerd-shim → runc`):** `containerd` pulls the image, calls **`runc`** (the OCI runtime) to configure the container's **Linux namespaces + cgroups** and start `PID 1`, and then `runc` exits. **`containerd-shim`** stays running as the lightweight parent holding open stdio streams and exit status—**decoupling container lifetime from `containerd`** so `containerd` can restart or upgrade without killing live Pods.
+3. **Why `crictl` works when the control plane is down:** `crictl` speaks the same **CRI gRPC** protocol straight to `unix:///run/containerd/containerd.sock`, bypassing `kube-apiserver` and `kubelet` completely.
+
 ```bash
 kubectl get pod apollo-shell -o wide
 kubectl describe pod apollo-shell | sed -n '/^Events:/,$p'
@@ -219,6 +229,23 @@ The `Events` table, read with the component that wrote each line:
 - **`crictl ps`:** the same container, seen from the node's runtime. It is the container, not the Pod.
 - **Two IPs:** the node IP is the Docker container's address on the `kind` network. The Pod IP comes from `podSubnet 10.244.0.0/16`, given out by the CNI (`kindnet`).
 - **Why this matters:** only the scheduler writes `spec.nodeName`. Only the kubelet starts containers. When a Pod is stuck, knowing which of the two stopped tells you where to look.
+
+### Node-level runtime debugging with `crictl`
+
+`crictl` is the CRI CLI installed **inside each `kind` node container** (not on your laptop). It reads `/etc/crictl.yaml` and talks directly to `unix:///run/containerd/containerd.sock`, so it still works when `kube-apiserver` or `kubelet` is down.
+
+```bash
+NODE=$(kubectl get pod apollo-shell -o jsonpath='{.spec.nodeName}')
+docker exec "$NODE" cat /etc/crictl.yaml                     # points at containerd.sock
+docker exec "$NODE" crictl pods                              # Pod sandboxes on this node
+docker exec "$NODE" crictl ps -a                             # all containers, including exited ones
+docker exec "$NODE" crictl images | head -n 10               # verify images loaded via kind load
+CID=$(docker exec "$NODE" crictl ps -q --name shell)
+docker exec "$NODE" crictl logs "$CID"                       # raw container logs without apiserver
+docker exec "$NODE" crictl inspect "$CID" | grep -E 'exitCode|reason|oomKilled' -i | head -n 5
+```
+
+- **When to use it:** verifying `kind load docker-image` placed an image inside a worker (`crictl images`), or reading `crictl logs` / `crictl inspect` exit codes and OOM status when the control plane is unreachable.
 
 ### Step 6: Read the evidence in order
 
@@ -333,6 +360,8 @@ kubectl get pod apollo-shell      # NotFound
 | You see | Likely cause | First command |
 |---|---|---|
 | `kind create cluster` fails on ports | Launchpad still running, or the other kind variant exists | `docker ps`; `kind get clusters` |
+| `too many open files` or `fsnotify` errors on 3-node Linux cluster | Host `inotify` watches/instances exhausted by 3 nodes | `sysctl fs.inotify.max_user_watches fs.inotify.max_user_instances`; raise with `sudo sysctl -w fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512` |
+| Partial or failed cluster leaves stale node containers | Interrupted `kind create cluster` | `kind delete cluster --name apollo11`, or remove leftovers with `docker rm -f apollo11-control-plane apollo11-worker apollo11-worker2` |
 | Context is not `kind-apollo11` | Another cluster is selected | `kubectl config use-context kind-apollo11` |
 | Node `NotReady` | Cluster still starting | `kubectl get nodes -w`; `kubectl -n kube-system get pods` |
 | Pod `Pending`, `NODE` `<none>` | No node fits (selector, taint, capacity) | `kubectl describe pod <pod>` → Events from `default-scheduler` |

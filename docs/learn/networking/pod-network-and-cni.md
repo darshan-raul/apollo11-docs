@@ -82,18 +82,40 @@ Kubernetes requires three rules from whatever **CNI (Container Network Interface
 
 **Why `kindnet` and `kube-proxy` use a `DaemonSet`:** Unlike a `Deployment` (which might put two Pods on one worker and zero on another), a `DaemonSet` guarantees **exactly one Pod per node**—needed whenever an agent programs that specific node's routing table or `iptables` rules.
 
+## How the CNI plugin lifecycle wires a Pod
+
+Before any `ip route` or `ip link` entry exists on a node, `kubelet` and the container runtime drive a strict CNI setup and teardown lifecycle:
+
+1. **Pod creation (`RunPodSandbox` → `CNI_COMMAND=ADD`):** `kubelet` calls the Container Runtime Interface (CRI) `RunPodSandbox` RPC on `containerd`. `containerd` creates an isolated network namespace for the Pod, reads the network config in `/etc/cni/net.d/*.conf` (or `.conflist`), and invokes the CNI binaries in `/opt/cni/bin/*` with `CNI_COMMAND=ADD`.
+2. **Namespace, `veth` pair, and `host-local` IPAM:** The CNI plugin (`ptp` in `kind`) creates a virtual Ethernet (`veth`) pair—placing one end inside the Pod's network namespace as `eth0` and attaching the other end to the node's root network namespace—and calls `host-local` IPAM to allocate a free IP from that node's `podCIDR` slice (e.g., `10.244.1.5`).
+3. **Pod teardown (`StopPodSandbox` → `CNI_COMMAND=DEL`):** When the Pod terminates, `kubelet` calls CRI `StopPodSandbox`, which invokes the CNI plugin with `CNI_COMMAND=DEL` to delete the `veth` pair and return the Pod's IP to `host-local` IPAM so future Pods can reuse it.
+
 ## Inspect Pod CIDRs and node routes live
 
 ```bash
 kubectl get nodes -o custom-columns='NODE:.metadata.name,PODCIDR:.spec.podCIDR'
+kubectl get ds,pods -n kube-system -l app=kindnet -o wide
+kubectl logs -n kube-system -l app=kindnet --tail=30
 kubectl get pods -n apollo-airlines-apps -o wide
+docker exec apollo11-worker ls /etc/cni/net.d/
 docker exec apollo11-worker ip route | grep 10.244
+docker exec apollo11-worker ip link | grep -E 'veth|eth0'
 ```
 
-You will see each node holds its own `/24` slice (`10.244.1.0/24`, `10.244.2.0/24`), Pod IPs match their assigned node's slice, and `ip route` points the peer worker's `/24` straight over the `kind` bridge (`172.18.0.x`).
+You will see each node holds its own `/24` slice (`10.244.1.0/24`, `10.244.2.0/24`), Pod IPs match their assigned node's slice, `ip route` points the peer worker's `/24` straight over the `kind` bridge (`172.18.0.x`), and `ip link` lists one host-side `veth*` interface per running Pod on that node.
+
+If a Pod sticks in `ContainerCreating` with `FailedCreatePodSandBox` events, check CNI health before debugging the app:
+
+```bash
+kubectl describe pod <pod> -n <namespace> | grep -A5 Events
+kubectl logs -n kube-system -l app=kindnet --tail=50
+docker exec apollo11-worker ls -la /etc/cni/net.d/
+```
+
+Missing `/etc/cni/net.d/` config, a crashing `kindnet` Pod on that node, or an exhausted node `podCIDR` block sandbox creation.
 
 :::warning[kindnet does NOT enforce NetworkPolicy]
-`kube-apiserver` will happily accept a `NetworkPolicy` YAML on `kind`, yet **`kindnet` ignores `NetworkPolicy` completely** and leaves all traffic open. (That is why `stages/stage2/scripts/apply.sh` does not apply `k8s/networkpolicies/`—real `NetworkPolicy` enforcement arrives with Calico in Stage 8.)
+`kube-apiserver` will happily accept a `NetworkPolicy` YAML on `kind`, yet **`kindnet` ignores `NetworkPolicy` completely** and leaves all traffic open. (Stage 2 has no `k8s/networkpolicies/` folder; real `NetworkPolicy` enforcement arrives with Calico in Stage 8.)
 :::
 
 ## Under the hood (optional)
@@ -101,7 +123,7 @@ You will see each node holds its own `/24` slice (`10.244.1.0/24`, `10.244.2.0/2
 <details>
 <summary>Under the hood (optional): veth pairs, hostNetwork, and CNI alternatives</summary>
 
-1. **How CNI wires a Pod:** When `containerd` creates a Pod sandbox, it calls CNI (`ptp` + `host-local` IPAM) to allocate an IP from the node's `podCIDR` and create a `veth` pair—one end inside the Pod as `eth0`, the other in the node's root network namespace.
+1. **CNI binary chaining in `kind`:** `/etc/cni/net.d/10-kindnet.conflist` chains the `ptp` (point-to-point `veth`) and `portmap` plugins, using `host-local` IPAM state stored on the node under `/var/lib/cni/networks/` to track allocated Pod IPs across `ADD` and `DEL`.
 2. **`hostNetwork: true`:** System Pods like `kindnet` and `kube-proxy` set `hostNetwork: true` to opt out of Pod isolation and share the node's root network interfaces and ports.
 3. **Cloud / multi-subnet CNIs:** `kindnet` uses simple static L3 routes because `kind` nodes share one L2 bridge. Multi-subnet clusters use VXLAN/Geneve overlays (Flannel, Calico, Cilium) or native VPC ENIs (AWS VPC CNI in Stage 9).
 

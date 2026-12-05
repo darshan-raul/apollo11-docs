@@ -127,7 +127,8 @@ ENV VITE_BOOKING_URL=$VITE_BOOKING_URL
 ENV VITE_SEARCH_URL=$VITE_SEARCH_URL
 
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY package.json ./
+COPY package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build

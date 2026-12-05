@@ -122,7 +122,7 @@ In the cloud, a `LoadBalancer` Service provisions a billable cloud Network Load 
 <LabCard
   title="Stage 9 (Planned): Inspect EKS Prototype Boundary"
   badge="PLANNED · PROTOTYPE"
-  directory="Apollo11/stages/eks"
+  directory="Apollo11"
   command="cat stages/stage9/README.md && ls -la stages/eks/"
   environment="Architecture review (no live AWS apply until Stage 9 rebuild)"
   duration="15–20 min"

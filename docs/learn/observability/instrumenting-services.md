@@ -20,11 +20,23 @@ Stage 6 instruments all five Apollo backends (`booking`, `flight`, `search`, `no
 |---|---|---|---|
 | **Metrics** | **Pulled** by Prometheus | `GET /metrics` (`:8080`–`:8084`) | Prometheus scrapes every `30s` |
 | **Traces** | **Pushed** asynchronously by OTel SDK | OTLP gRPC (`otel-collector.apollo-observability.svc.cluster.local:4317`) | OTel Collector → Tempo |
-| **Logs** | **Written** to `stdout` | Single-line JSON (`request_id`, `trace_id`, `span_id`, `level`, `msg`) | `kubelet` log API → Alloy DaemonSet → Loki |
+| **Logs** | **Written** to `stdout` | Single-line JSON (`timestamp`, `level`, `service`, `request_id`, `trace_id`, `span_id`, `message`) | `kubelet` log API → Alloy DaemonSet → Loki |
+
+## Pull vs. Push: why Prometheus scrapes `/metrics` (and when Pushgateway fits)
+
+Prometheus uses **centralized pull scraping** rather than asking services to push metrics:
+
+- **Decoupled service configuration:** Services only expose an HTTP `/metrics` endpoint (`:8082` in `booking`); they never need collector addresses, credentials, or retry queues for metric pushes.
+- **Automatic instance health (`up == 1` vs `up == 0`):** Because Prometheus initiates every scrape, a successful scrape synthesizes `up == 1` and a failed or timed-out scrape synthesizes `up == 0`. You get per-Pod liveness detection automatically without running separate heartbeat agents.
+- **Centralized cadence and filtering:** Ops can tune scrape intervals or drop noisy metrics in Prometheus without rebuilding or redeploying application containers.
+
+**When Pushgateway is used (and when it is an anti-pattern):**
+- **Use Pushgateway only for short-lived batch jobs or `CronJob`s:** A job that runs for 5 seconds and exits before Prometheus's 30-second scrape interval can push its final counters to a **Pushgateway** intermediary, which holds the metrics until Prometheus scrapes it.
+- **Never push long-lived services through Pushgateway:** Doing so hides instance failures (`up` only reflects Pushgateway's health, not your app's), leaves stale metrics cached indefinitely after a Pod dies unless manually deleted, and turns Pushgateway into a single bottleneck.
 
 ## Reading the instrumentation in `stages/stage6/code/booking/main.go`
 
-In Stage 5, `/metrics` returned a hardcoded placeholder JSON stub. In Stage 6, `booking/main.go` registers real Prometheus metric types and wraps every request in middleware:
+In Stage 5, `/metrics` already returned **Prometheus text format** (`text/plain; version=0.0.4`), but with hardcoded zeroed stubs (`http_requests_total{service="booking"} 0` and `http_request_duration_ms{service="booking"} 0`) instead of live request counters or histogram buckets. In Stage 6, `booking/main.go` registers real Prometheus metric types and wraps every request in middleware:
 
 ```go
 // stages/stage6/code/booking/main.go (trimmed)
@@ -65,7 +77,7 @@ kubectl exec -n apollo-airlines-apps deploy/booking -- \
 kubectl logs -n apollo-airlines-apps deploy/booking --tail=5
 ```
 
-Confirm you see Prometheus text format (`_bucket{...,le="50"}`) and single-line JSON logs containing `"service"`, `"level"`, `"request_id"`, `"trace_id"`, and `"span_id"`.
+Confirm you see Prometheus text format (`_bucket{...,le="50"}`) and single-line JSON logs containing `"timestamp"`, `"level"`, `"service"`, `"request_id"`, `"trace_id"`, `"span_id"`, and `"message"`.
 
 ## Check your understanding
 

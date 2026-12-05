@@ -167,6 +167,7 @@ bash stages/stage5/scripts/apply.sh --mode helm --env dev   # add --skip-build t
 
 helm list -A
 helm history apollo11 -n apollo-airlines-apps
+helm get manifest apollo11 -n apollo-airlines-apps | head -n 25
 kubectl get secret -n apollo-airlines-apps -l owner=helm
 kubectl get deploy booking -n apollo-airlines-apps --show-labels | tr ',' '\n' | grep managed-by
 ```
@@ -194,8 +195,8 @@ C=stages/stage5/helm/apollo11; NS=apollo-airlines-apps
 # A bad upgrade: an image tag that doesn't exist, without --wait
 helm upgrade apollo11 $C -n $NS --reuse-values --set image.tag=v999-missing
 helm status apollo11 -n $NS | grep -E 'STATUS|REVISION'      # deployed, revision 2
+kubectl rollout status deploy/booking -n $NS --timeout=10s || true  # times out while new Pod pulls
 kubectl get pods -n $NS | grep -E 'ImagePull|ErrImage'        # new Pods can't start
-kubectl rollout status deploy/booking -n $NS --timeout=10s    # times out
 
 # Roll back to the last good revision and run the chart's smoke-test hook
 helm history apollo11 -n $NS
@@ -258,7 +259,9 @@ helm list -A                                                 # empty: no release
 kubectl get deploy booking -n apollo-airlines-apps --show-labels | tr ',' '\n' | grep -E 'managed-by|environment'
 ```
 
-- **Where the base comes from:** [`overlays/base/generated.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/overlays/base/generated.yaml) is a committed 63-resource `helm template` of the chart. CI (`test/generated.py --check`) re-renders with Helm 4 and fails if the two differ, so the two paths can't quietly drift apart.
+- **Where the base comes from:** [`overlays/base/generated.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/overlays/base/generated.yaml) is a committed 63-resource `helm template` of the chart. CI (`test/generated.py --check`) re-renders with Helm `v4.3.1` and fails if the two differ; if you edit the chart, run `python3 test/generated.py` to regenerate it.
+- **Why `apply.sh --mode kustomize` wraps `kubectl apply -k`:** Running bare `kubectl apply -k stages/stage5/overlays/dev` on a clean cluster fails on missing Gateway/MetalLB CRDs and TLS secrets—`apply.sh` pre-installs the Envoy Gateway/MetalLB bundles, creates both namespaces, and generates `apollo-edge-tls` before applying the rendered overlay.
+- **Patch & path debugging:** If Kustomize complains that a file lies outside the overlay root (e.g., `not in or below` directory), pass `kubectl kustomize --load-restrictor LoadRestrictionsNone <overlay>`. If a JSON 6902 or strategic patch silently skips a resource, run `kubectl kustomize <overlay>` and verify `target.kind`/`target.name` match the emitted manifests.
 - **Offline parity check (`compare-lab.sh`):** [`compare-lab.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5/scripts/compare-lab.sh) renders `dev` and `prod` with both `helm template` and `kubectl kustomize` without a cluster, then scales `search` to `3` replicas in both tools to prove identical output.
 - **What you see:** dev and prod differ only in replicas, images and the `environment` label; prod also adds `prod/pdb.yaml`. After apply, `helm list` is empty and the Deployment carries `managed-by=kustomize` and `environment=dev`.
 - **What Kustomize gives up:** there is no release record and no `rollback` command. The history is Git: to undo, you revert the commit and apply again.
@@ -281,13 +284,16 @@ Choose the source before bootstrap. The checked-in Applications use upstream
 `HEAD` for dev/staging and `main` for prod. Those are remote revisions: checking
 out the course pin on your laptop does **not** pin what Argo fetches.
 
-For a reproducible **self-heal demonstration**, open
-`stages/stage5/argocd/applications/{dev,staging,prod}.yaml` and set
-`spec.source.targetRevision` in all three to
-`18c887e6c2dde6f86cccc521686c636d0e3c3f34`. In dev and staging, set the existing
-Helm parameter `image.repository` to `apollo11`, keep `image.tag: latest`, and
-add `image.pullPolicy: IfNotPresent` as another Helm parameter. Build/load the
-local Stage 5 images below; this route does not depend on GHCR publication.
+For a reproducible **self-heal demonstration** using the local `apollo11/*` images
+built below (without pulling remote GHCR images), pass
+`--revision 18c887e6c2dde6f86cccc521686c636d0e3c3f34 --image-repository apollo11 --sync`
+to `bootstrap.sh`. Those flags rewrite `spec.source.targetRevision` and the Helm
+`image.repository` parameter across `dev`, `staging`, and `prod` at apply time
+(`values.yaml` already defaults `image.pullPolicy` to `IfNotPresent` for `dev` and
+`staging`). If you prefer editing YAML by hand instead, update
+`stages/stage5/argocd/applications/{dev,staging,prod}.yaml` with that pinned
+commit, set `image.repository` to `apollo11`, keep `image.tag: latest`, and
+(optionally) add `image.pullPolicy: IfNotPresent`.
 
 For **delivery from your own Git changes**, use a fork instead. Point
 `targetRevision` at the branch you intend to push in that fork and add
@@ -297,12 +303,31 @@ edits are not visible to Argo. The [promotion procedure](./learn/delivery/promot
 explains explicit image-reference changes and publication requirements.
 
 ```bash
+bash stages/stage5/argocd/scripts/validate.sh              # offline boundary + render check
 bash stages/stage5/scripts/teardown.sh --mode kustomize --env dev
 bash stages/stage5/scripts/build-images.sh                  # local images for self-heal route
 bash stages/stage5/argocd/install.sh --offline                # vendored Argo CD v3.5.1
-bash stages/stage5/argocd/scripts/bootstrap.sh --sync
+
+# Bootstrap Applications pinned to this commit + local apollo11/* images (avoids remote GHCR pulls)
+bash stages/stage5/argocd/scripts/bootstrap.sh \
+  --revision 18c887e6c2dde6f86cccc521686c636d0e3c3f34 \
+  --image-repository apollo11 --sync
+# Or for a fork / GHCR defaults:
+# bash stages/stage5/argocd/scripts/bootstrap.sh --repo-url https://github.com/<you>/Apollo11.git --revision main --sync
+
 kubectl get application -n argocd \
   -o custom-columns=NAME:.metadata.name,AUTO:.spec.syncPolicy.automated,SYNC:.status.sync.status,HEALTH:.status.health.status
+
+# Access Argo CD UI + CLI over port-forward
+kubectl port-forward svc/argocd-server -n argocd 8080:443 &
+ARGOCD_PASS=$(kubectl -n argocd get secret argocd-initial-admin-secret \
+  -o jsonpath='{.data.password}' | base64 -d)
+sleep 2
+argocd login localhost:8080 --username admin --password "$ARGOCD_PASS" --insecure --grpc-web
+
+argocd app list --grpc-web
+argocd app diff apollo11-prod --grpc-web
+argocd app sync apollo11-prod --grpc-web
 ```
 
 One `Application` per environment. The checked-in defaults below come from
@@ -333,7 +358,9 @@ Now change the cluster by hand and watch:
 
 ```bash
 kubectl scale deploy/booking -n apollo-airlines-dev-apps --replicas=5
-kubectl get application apollo11-dev -n argocd -w            # OutOfSync, then Synced again
+# Or watch live in a separate terminal: kubectl get application apollo11-dev -n argocd -w
+kubectl wait --for=jsonpath='{.spec.replicas}'=1 deploy/booking -n apollo-airlines-dev-apps --timeout=180s
+kubectl get application apollo11-dev -n argocd -o jsonpath='{.status.sync.status}{"\n"}'   # Synced
 kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.replicas}{"\n"}'   # 1
 ```
 
@@ -353,7 +380,7 @@ CI ([`.github/workflows/main.yml`](https://github.com/darshan-raul/Apollo11/blob
 bash test/ci.sh
 ```
 
-CI pins **Helm `v4.3.1`**, **`kubectl` `v1.37.1`**, and **Go `1.27.3`**. Helm `v4.3.1` is required locally when regenerating `overlays/base/generated.yaml`, because `test/generated.py --check` byte-compares the rendered YAML and Helm 3 emits different whitespace. See [CI and image delivery](./learn/delivery/ci-and-image-delivery) for the full pipeline breakdown.
+CI pins **Helm `v4.3.1`**, **`kubectl` `v1.37.1`**, and **Go `1.27.3`**. Helm `v4.3.1` is required locally when regenerating `overlays/base/generated.yaml` with `python3 test/generated.py`, because `test/generated.py --check` byte-compares the rendered YAML and Helm 3 emits different whitespace. See [CI and image delivery](./learn/delivery/ci-and-image-delivery) for the full pipeline breakdown.
 
 Stages 5–7 run on Go 1.27.3 builders (modules declare Go 1.26.0), Alpine
 3.24.2 runtimes, nginx 1.30.6, Node 22.23.4 and Python 3.12.15 base versions,
@@ -372,8 +399,11 @@ Secrets and mutable dev/staging tags remain open hardening work.
 | Helm says `deployed`, Pods in `ImagePullBackOff` | Bad image tag; Helm didn't wait | `helm history apollo11 -n apollo-airlines-apps`, then `helm rollback` to the last good revision |
 | `another operation (install/upgrade/rollback) is in progress` | An earlier Helm command was interrupted | `helm history`, then roll back to the last `deployed` revision |
 | `invalid ownership metadata` or objects that change back | Two installers (Helm, Kustomize, Argo) own the same objects | `kubectl get deploy booking -n <ns> --show-labels`; tear one down |
-| `accumulating resources … no such file or directory` | Wrong path in a `kustomization.yaml` | `kubectl kustomize <overlay>` |
-| Argo app `OutOfSync` and never fixes itself | Prod (manual sync) or `selfHeal` off | `kubectl get application -n argocd`; sync in the UI or CLI |
+| `accumulating resources … no such file or directory` | Wrong path or external file in `kustomization.yaml` | `kubectl kustomize --load-restrictor LoadRestrictionsNone <overlay>` (or fix relative path) |
+| `overlays/base/generated.yaml is stale` | Chart edited without regenerating base YAML | `python3 test/generated.py` (requires Helm `v4.3.1`) |
+| Argo app `OutOfSync` and never fixes itself | Prod (manual sync) or `selfHeal` off | `argocd app diff apollo11-prod --grpc-web` then `argocd app sync apollo11-prod --grpc-web` |
+| Argo app shows `ComparisonError` / `InvalidSpecError` | Bad `repoURL`/`targetRevision`, `AppProject` denial, or Helm render error | `argocd app get <app> --hard-refresh --grpc-web`; `kubectl logs -n argocd -l app.kubernetes.io/name=argocd-repo-server --tail=50` |
+| Argo `Application` stuck in `Terminating` | `resources-finalizer.argocd.argoproj.io` waiting on missing controller/AppProject | `kubectl patch app <app> -n argocd --type merge -p '{"metadata":{"finalizers":[]}}'` (or `argocd/scripts/teardown.sh --full`) |
 | Argo app `Synced` but `Degraded` | Git applied correctly; the app itself is failing | `kubectl get pods -n apollo-airlines-dev-apps`; check events |
 | `ImagePullBackOff` only under Argo | GHCR image unavailable, or image repository/tag differs from preloaded names | Inspect the Pod image and events; use the explicit local-image settings in Step 6, then rerun bootstrap |
 
@@ -412,13 +442,14 @@ Verify the active delivery mode before tearing down (Helm/dev passed `174/174`, 
 
 ```bash
 bash stages/stage5/scripts/verify.sh --mode helm --env dev              # or --mode kustomize
-bash stages/stage5/scripts/teardown.sh --mode helm --purge                # Helm
-bash stages/stage5/scripts/teardown.sh --mode kustomize --env dev --purge # Kustomize
-bash stages/stage5/argocd/scripts/teardown.sh --full                      # Argo CD (apps, project, namespaces, argocd)
+bash stages/stage5/argocd/scripts/verify.sh                             # Argo CD mode
+bash stages/stage5/scripts/teardown.sh --mode helm --purge                # Helm (or direct: helm uninstall apollo11 -n apollo-airlines-apps --wait)
+bash stages/stage5/scripts/teardown.sh --mode kustomize --env dev --purge # Kustomize (or direct: kubectl delete -k stages/stage5/overlays/dev)
+bash stages/stage5/argocd/scripts/teardown.sh --purge                     # Argo CD (apps, project, namespaces, argocd, CRDs, PriorityClasses)
 kubectl get ns | grep -E 'apollo|argocd' || echo "clean"
 ```
 
-- `--purge` also deletes both namespaces (and their PVCs), Envoy Gateway and MetalLB. The kind cluster stays for Stage 6.
+- `--purge` also deletes both namespaces (and their PVCs), Envoy Gateway and MetalLB, plus cluster-scoped CRDs and unlabelled `PriorityClass` objects. Use `--purge` (not `--full`) before moving on—`--full` leaves the `apollo-airlines-app-*` `PriorityClass`es behind, which collides with Stage 6's Helm install. The kind cluster stays for Stage 6.
 
 ## You should now be able to explain
 

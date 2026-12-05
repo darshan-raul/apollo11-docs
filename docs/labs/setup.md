@@ -52,6 +52,18 @@ Install Git and Docker with Compose v2 first:
 [Docker Engine](https://docs.docker.com/engine/install/) on Linux, or
 [Docker Desktop](https://docs.docker.com/desktop/) on macOS/Windows with WSL2.
 Start the Docker daemon and verify `docker ps` succeeds.
+
+:::tip[Linux: Docker daemon or socket permission denied]
+If `docker ps` fails with `Cannot connect to the Docker daemon` or `permission denied while trying to connect to the Docker daemon socket`, enable the daemon and add your user to the `docker` group:
+
+```bash
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+newgrp docker            # or log out and back in for all shells
+docker ps                # confirm an empty table or running containers, no error
+```
+:::
+
 From the directory where you keep projects, run:
 
 ```bash

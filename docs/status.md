@@ -14,8 +14,8 @@ title: "Mission Status — Where Apollo Stands"
 |---|---|---|
 | Launchpad, Ignition, Stage 1 | Launchpad 74/74, Ignition 14/14, Stage 1 167/167, with break/recover labs and clean residue (2026-10-24) | Follow the walkthroughs |
 | Stage 2 | Substages 1 and 2: 46/46 and 48/48 (2026-10-24); substages 3–5: 49, 46 and 61 checks (2026-10-19) | Follow [Stage 2](./stage-2) |
-| Stage 3 | 69/69 (2026-10-19). The verifier now has 70 checks (Redis AOF survival added) | Follow [Stage 3](./stage-3) |
-| Stage 4 | 149/149 with the identity graceful-shutdown fix (2026-10-24); the taint check was added afterwards | Follow [Stage 4](./stage-4) |
+| Stage 3 | 69/69 (2026-10-19). The verifier now has 85 checks on multi-worker `kind-apollo11` (83 on single-node `kind-apollo11-dev`) | Follow [Stage 3](./stage-3) |
+| Stage 4 | 149/149 with the identity graceful-shutdown fix (2026-10-24); the verifier now has 165 checks after adding placement/taint, quota, cgroup, zero-drop rollout, and TLS checks | Follow [Stage 4](./stage-4) |
 | Stage 5 dev | Helm 174/174; Kustomize 163/163 on the non-root images, clean purges (2026-10-24). The release lab (failed upgrade → rollback → `helm test`) passed 8/8 | Follow [Stage 5](./stage-5) |
 | Stage 5 Argo CD | 74/74 against GitHub `main` and the published GHCR images, with real self-heal (2026-10-24) | Follow [Stage 5, Step 6](./stage-5#step-6-argo-cd-git-applies-the-change) |
 | Stage 6 dev | Helm 212/212; Kustomize 201/201; trace/Loki correlation and observability lab (2026-10-24). Ordered signal path, substages 1–6 with each break and recovery: 34/35, the one failure a first-trace exporter warm-up race | Follow [Stage 6](./stage-6); rerun `trace-test.sh` once if the first trace misses a service |

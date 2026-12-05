@@ -8,6 +8,7 @@ description: "Deploy Stage 2 Substage 5 (Envoy Gateway), split platform Gateways
 *Stage 2 · Guidance*
 
 :::info[What you will build and learn]
+- Understand how Envoy Gateway separates the **control plane (`xDS`: LDS, RDS, CDS, EDS)** from the **Envoy Proxy data plane** before running Substage 5.
 - Deploy Substage 5 (**Envoy Gateway** + MetalLB)—the canonical edge architecture carried forward into Stages 3–7.
 - Separate **`GatewayClass`** (cluster admin), **`Gateway`** (platform team), **`HTTPRoute`** (app team), and **`ReferenceGrant`** (cross-namespace permission).
 - Inspect per-object status conditions (`Accepted`, `Programmed`, `ResolvedRefs`) and test cross-namespace routing and `301` HTTPS redirects.
@@ -22,30 +23,7 @@ description: "Deploy Stage 2 Substage 5 (Envoy Gateway), split platform Gateways
 | **`HTTPRoute`** | App team | Hostnames (`booking.apollo.local`), filters (like `301` HTTPS redirect), and backend `Service`s |
 | **`ReferenceGrant`** | Target namespace owner | Permission for an `HTTPRoute` in another namespace to point at a `Service` here |
 
-## Step 1: Deploy Substage 5 and test routes + status
-
-Apply Substage 5 from `Apollo11/` (omit `--skip-build` so `frontend` rebuilds with `https://*.apollo.local` URLs):
-
-```bash
-bash stages/stage2/scripts/apply.sh --substage 5
-kubectl get gatewayclass,gateway -A
-kubectl get httproute -A
-GW=$(kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.status.addresses[0].value}')
-echo "Gateway IP=$GW"
-```
-
-Verify the `Gateway` is `Accepted=True` and `Programmed=True`, and test core routes, the cross-namespace route (`cross-ns.apollo.local`), and the `301` redirect (`redirect.apollo.local`) on Linux (or via `docker exec apollo11-control-plane curl ...` on Docker Desktop):
-
-```bash
-kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
-for h in identity flight booking search; do
-  printf '%-9s ' $h; curl -s -o /dev/null -w '%{http_code}\n' -H "Host: $h.apollo.local" http://$GW/healthz
-done
-curl -s -o /dev/null -w 'cross-ns %{http_code}\n' -H "Host: cross-ns.apollo.local" http://$GW/
-curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -iE '^(HTTP/|location:)'
-```
-
-## How Gateway API separates reconciliation, traffic, and status
+## How Envoy Gateway separates reconciliation, `xDS` push, and traffic
 
 <FlowStepper
   title="Gateway API: Reconciliation, xDS Push & Request Flow"
@@ -67,7 +45,7 @@ curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -i
   edges={[
     {id: "e1", from: "gw", to: "ctl", label: "Gateway specs"},
     {id: "e2", from: "routes", to: "ctl", label: "Routes + Grants"},
-    {id: "e3", from: "ctl", to: "proxy", label: "xDS (LDS/RDS/EDS)"},
+    {id: "e3", from: "ctl", to: "proxy", label: "xDS (LDS/RDS/CDS/EDS)"},
     {id: "e4", from: "ctl", to: "status", label: "Accepted / Programmed", dashed: true},
     {id: "e5", from: "client", to: "proxy", label: "MetalLB :443"},
     {id: "e6", from: "proxy", to: "pod", label: "Pod IP direct"}
@@ -83,7 +61,7 @@ curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -i
     {
       badge: "Step 2 · Push",
       title: "Envoy Gateway streams config dynamically to Envoy",
-      description: "The controller compiles CRDs + EndpointSlices and pushes routes to Envoy Pods live without Pod restarts.",
+      description: "The controller compiles CRDs + EndpointSlices and pushes LDS/RDS/CDS/EDS updates over xDS to Envoy Pods live without Pod restarts.",
       activeNodes: ["ctl", "proxy"],
       activeEdges: ["e3"]
     },
@@ -110,6 +88,67 @@ curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -i
     }
   ]}
 />
+
+Rather than rewriting flat config files and reloading worker processes on every change (as reload-based proxies like NGINX or HAProxy traditionally do), Envoy Gateway's control plane compiles Kubernetes resources into four **`xDS` APIs** streamed over gRPC straight into Envoy's memory—applying route and Pod IP updates without dropping active connections:
+
+| `xDS` API | Derived from | What it configures inside Envoy Proxy |
+|---|---|---|
+| **`LDS`** (Listener Discovery Service) | `Gateway.spec.listeners` | Which ports (`80`, `443`) to bind and which TLS mode (`Terminate` vs. `Passthrough`—see [Ingress and TLS](./ingress-and-tls#how-sni-tls-termination-and-tls-passthrough-work)) to apply |
+| **`RDS`** (Route Discovery Service) | `HTTPRoute` rules & filters | Hostname, path, header matches, redirects (`301`), and traffic splits |
+| **`CDS`** (Cluster Discovery Service) | `backendRefs` (`Service` targets) | Upstream logical service pools, load-balancing policy, and timeouts |
+| **`EDS`** (Endpoint Discovery Service) | `EndpointSlice` ready Pod IPs | Live healthy backend Pod `IP:port` endpoints for each cluster |
+
+## Step 1: Deploy Substage 5 and test routes + status
+
+Apply Substage 5 from `Apollo11/` (omit `--skip-build` so `frontend` rebuilds with `https://*.apollo.local` URLs):
+
+```bash
+bash stages/stage2/scripts/apply.sh --substage 5
+kubectl get crd | grep -E 'gateway|envoyproxy'
+kubectl get pods -n envoy-gateway-system
+kubectl get gatewayclass,gateway -A
+kubectl get httproute -A
+kubectl get referencegrant -A
+kubectl describe httproute flight -n apollo-airlines-apps
+kubectl logs -n envoy-gateway-system -l control-plane=envoy-gateway --tail=30
+kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway --tail=30
+GW=$(kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.status.addresses[0].value}')
+echo "Gateway IP=$GW"
+```
+
+From `stages/stage2/k8s/substages/05-envoy-gateway/00a-gatewayclass.yaml` and `00b-envoyproxy.yaml`, `GatewayClass/eg` binds the Envoy Gateway controller while `EnvoyProxy/envoyproxy-lb-config` instructs it to expose the Envoy data-plane Service as `type: LoadBalancer` (fulfilled by MetalLB):
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoyproxy-lb-config
+  namespace: apollo-airlines-apps
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: LoadBalancer
+```
+
+Verify the `Gateway` is `Accepted=True` and `Programmed=True`, and test core routes, the cross-namespace route (`cross-ns.apollo.local`), and the `301` redirect (`redirect.apollo.local`) on Linux (or via `docker exec apollo11-control-plane curl ...` on Docker Desktop):
+
+```bash
+kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
+for h in identity flight booking search; do
+  printf '%-9s ' $h; curl -s -o /dev/null -w '%{http_code}\n' -H "Host: $h.apollo.local" http://$GW/healthz
+done
+curl -s -o /dev/null -w 'cross-ns %{http_code}\n' -H "Host: cross-ns.apollo.local" http://$GW/
+curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -iE '^(HTTP/|location:)'
+```
 
 ## Two separate cross-namespace permissions (`allowedRoutes` vs. `ReferenceGrant`)
 
@@ -138,6 +177,31 @@ Keep the two failure states straight:
 - **`ResolvedRefs=False` (`RefNotPermitted`):** The `HTTPRoute` attached, **but** it points to a Service in another namespace without a `ReferenceGrant` (or points to a non-existent Service/port, returning HTTP `500` from Envoy).
 
 *(To practice breaking and diagnosing `wrong-selector`, `bad-route-port`, `missing-tls-secret`, and `missing-refgrant` blind, run `scripts/fault-drill.sh` in the [Stage 2 walkthrough](../../stage-2).)*
+
+### Common `HTTPRoute` authoring patterns
+
+Beyond single-hostname matching, `HTTPRoute` expresses path matching, header routing, and weighted traffic splits without controller-specific annotations:
+
+```yaml
+# 1. PathPrefix + Exact path routing
+rules:
+  - matches:
+      - path: {type: Exact, value: /healthz}
+      - path: {type: PathPrefix, value: /api/flights}
+    backendRefs: [{name: flight, port: 8081}]
+---
+# 2. Header matching (canary / debug routing)
+rules:
+  - matches:
+      - headers: [{type: Exact, name: X-Canary, value: "true"}]
+    backendRefs: [{name: flight-v2, port: 8081}]
+---
+# 3. Weighted traffic split (90% / 10%)
+rules:
+  - backendRefs:
+      - {name: flight, port: 8081, weight: 90}
+      - {name: flight-v2, port: 8081, weight: 10}
+```
 
 ## Under the hood (optional)
 

@@ -29,6 +29,16 @@ Helm charts and container images move easily (`Artifact` and `API` portability),
 - On `kind`, all 3 "nodes" die together on laptop reboot, and nothing bills per hour.
 - In AWS, Availability Zones fail independently, cloud load balancers take minutes to provision, and forgetting a single `LoadBalancer` Service or PVC leaves ongoing hourly charges.
 
+### Inspecting automated TLS (`cert-manager`) on a cloud cluster
+
+In Stage 9's target architecture, `cert-manager` automates ACME certificate issuance instead of `generate-certs.sh`. Each issuance walks a CRD chain (`ClusterIssuer` → `Certificate` → `CertificateRequest` → `Order` → `Challenge`):
+
+```bash
+# Planned / Illustrative — not yet in Apollo11 (requires cert-manager installed)
+kubectl get clusterissuer,certificate,certificaterequest,order,challenge -A
+kubectl describe certificate apollo-edge-tls -n apollo-airlines-apps
+```
+
 <KnowledgeCheck
   title="Check your understanding"
   questions={[

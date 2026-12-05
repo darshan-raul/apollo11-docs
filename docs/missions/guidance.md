@@ -117,7 +117,7 @@ Follow the [Stage 2 walkthrough](../stage-2) from `Apollo11/stages/stage2`.
   title="Stage 2: Walk the Networking Ladder to Envoy Gateway"
   badge="5 SUBSTAGES + DRILL"
   directory="Apollo11/stages/stage2"
-  command="bash scripts/apply.sh --substage 5 && bash scripts/verify.sh --substage 5"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash scripts/apply.sh --substage 5 && bash scripts/verify.sh"
   environment="kind-apollo11 (apps + ui + envoy-gateway-system)"
   duration="35–45 min"
   verify="MetalLB assigns IP, Gateway is Programmed, and HTTPS *.apollo.local routes pass."

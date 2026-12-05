@@ -126,7 +126,7 @@ Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
   title="Stage 1: Author Manifests & Deploy Apollo Airlines"
   badge="AUTHOR + LIVE"
   directory="Apollo11"
-  command="bash learner-work/stage1/check.sh && bash stages/stage1/scripts/apply.sh && bash stages/stage1/scripts/verify.sh"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage1/check.sh && bash stages/stage1/scripts/apply.sh && bash stages/stage1/scripts/verify.sh"
   environment="kind-apollo11 (namespace: apollo-airlines)"
   duration="30–40 min"
   verify="Your authored manifests pass check.sh, all 10 workloads Ready, and 197/197 verify checks pass."
@@ -136,7 +136,7 @@ Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 
 In this module you will:
 - **Author-Before-Bootstrap:** Practice writing `booking-cm.yaml`, `booking-dep.yaml`, and `booking-svc.yaml` (`type: ClusterIP`) from starter templates in `Apollo11/learner-work/stage1/` and validate them with `bash learner-work/stage1/check.sh`.
-- **Build & deploy** all 35 manifests (42 resources) with `stages/stage1/scripts/apply.sh`.
+- **Build & deploy** all 30 resource manifests (35 YAML files including `kustomization.yaml`; 42 resources) with `stages/stage1/scripts/apply.sh`.
 - **Inspect, break & recover** live endpoints, ConfigMap reloads, tokenless ServiceAccounts, bounded Jobs, rollouts, and `emptyDir` data loss, then confirm with `scripts/verify.sh` (197 checks).
 
 ### Flight deck: your daily cluster tools

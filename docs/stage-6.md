@@ -27,7 +27,7 @@ sidebar_label: "Stage 6: Mission Ops (Observability)"
 - Today the only tools are:
   - **`kubectl get pods`**: tells you a Pod is Running and Ready. It says nothing about how many bookings fail.
   - **`kubectl logs`**: one Pod at a time, and only while that Pod exists. A replaced Pod takes its history with it.
-  - **`/metrics`**: in Stage 5 it returns placeholder JSON (`"http_requests_total": 0`). There is nothing to count.
+  - **`/metrics`**: in Stage 5 it returns Prometheus text format with hardcoded zeroed stubs (`http_requests_total{service="booking"} 0` and `http_request_duration_ms{service="booking"} 0`). Nothing updates per request.
 - A booking crosses four services: booking → identity → flight → notification. When it is slow, there is no way to see which hop took the time.
 
 Stage 6 adds the three signals that answer these questions:
@@ -40,7 +40,7 @@ Stage 6 adds the three signals that answer these questions:
 
 | Concern | Stage 5 | Stage 6 | Why it's better |
 |---|---|---|---|
-| What the code emits | `/metrics` placeholder JSON; `trace_id` holds `X-Request-ID` | Real Prometheus counters and histograms; OpenTelemetry spans; **both `request_id` (`X-Request-ID`) and `trace_id` / `span_id`** in JSON log lines | The apps now produce metrics, spans, and separated correlation IDs |
+| What the code emits | `/metrics` hardcoded zeroed Prometheus text stubs; `trace_id` holds `X-Request-ID` | Real Prometheus counters and histograms; OpenTelemetry spans; **both `request_id` (`X-Request-ID`) and `trace_id` / `span_id`** in JSON log lines | The apps now produce metrics, spans, and separated correlation IDs |
 | Collecting metrics | Nothing | **Prometheus**, run by the **Prometheus Operator**, finds apps through **ServiceMonitors** | Scrapes every backend every 30 s and keeps 30 days of history |
 | Looking at metrics | `curl` one Pod | **Grafana** with five provisioned dashboards | Shared views across all services, over time |
 | "Is booking OK?" | A judgement call | **Booking SLO** as recording rules plus a burn-rate alert | Health becomes a number: error ratio and remaining error budget |
@@ -108,7 +108,7 @@ httpRequestsTotal.WithLabelValues(service, c.Request.Method, path, status).Inc()
 - **What happens:** every request adds 1 to a counter and drops its duration into a histogram bucket. `/metrics` shows the current totals in Prometheus text format.
 - **Why labels are route patterns:** each distinct label value creates a separate time series. A booking ID as a label would create one series per booking. IDs belong in logs and traces, not metrics.
 - **Why the Service changed too:** Stage 6 gives each app Service an `app: <name>` label and names its port `http`. The ServiceMonitor in Step 2 selects on exactly those two things.
-- **Compared with Stage 5:** `/metrics` returned `{"http_requests_total": 0, ...}` as JSON. Nothing could scrape it. The deployment layer didn't change, the code did.
+- **Compared with Stage 5:** `/metrics` already returned Prometheus text format (`text/plain; version=0.0.4`), but with hardcoded zeroed stubs (`http_requests_total{service="booking"} 0`) instead of live per-request counters and histogram buckets. The deployment layer didn't change, the code did.
 - **How each signal gets out:** metrics are pulled, traces pushed, logs written to stdout. See [How signals leave a service](./learn/observability/instrumenting-services).
 - **Still missing:** right now you can still only `kubectl logs` one Pod and `curl` one `/metrics`. Each step below adds one signal.
 
@@ -120,6 +120,7 @@ bash stages/stage6/scripts/signals-lab.sh apply 1 helm
 kubectl explain servicemonitor.spec
 kubectl explain prometheusrule.spec
 kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
+sleep 2
 curl -s localhost:19090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"' | sort
 ```
 
@@ -129,6 +130,8 @@ curl -s localhost:19090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labe
 # servicemonitors/booking-sm.yaml
 kind: ServiceMonitor
 metadata:
+  name: booking
+  namespace: apollo-observability              # MUST be apollo-observability (see namespaceSelectors below)
   labels: {app.kubernetes.io/part-of: apollo-airlines}   # Prometheus selects monitors by this label
 spec:
   selector: {matchLabels: {app: booking}}   # which Service(s)
@@ -139,9 +142,22 @@ spec:
       interval: 30s
 ---
 # prometheus/deployment.yaml
-kind: Prometheus                            # a custom resource; the Operator turns it into a StatefulSet
+kind: Prometheus                            # a custom resource; the Operator turns it into StatefulSet/prometheus-apollo
+metadata:
+  name: apollo
+  namespace: apollo-observability
 spec:
+  serviceMonitorNamespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: apollo-observability}
   serviceMonitorSelector:
+    matchLabels: {app.kubernetes.io/part-of: apollo-airlines}
+  ruleNamespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: apollo-observability}
+  ruleSelector:
+    matchLabels: {app.kubernetes.io/part-of: apollo-airlines}
+  probeNamespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: apollo-observability}
+  probeSelector:
     matchLabels: {app.kubernetes.io/part-of: apollo-airlines}
   retention: "30d"
   storage: {volumeClaimTemplate: ...}       # 1Gi PVC: metrics survive a Prometheus restart (Stage 3's PVCs again)
@@ -159,6 +175,12 @@ curl -sG localhost:19090/api/v1/query \
 ```
 
 - An idle service may be missing from that result. No traffic is not the same as broken. The [discovery chapter](./learn/observability/discovery-and-collection) covers the full selector chain.
+- **Prometheus Web UI walkthrough (`http://localhost:19090`):**
+  - **Graph / Table:** Run PromQL expressions (such as `sum by (service) (rate(http_requests_total[2m]))`) and switch between instant **Table** values and **Graph** time series.
+  - **Status → Targets:** Verify all scrape pools (`serviceMonitor/apollo-observability/*`, `probe/apollo-observability/*`) show state **UP** and inspect `Last Scrape` / `Error`.
+  - **Status → Service Discovery:** Inspect pre-relabel `__meta_kubernetes_*` labels and see which targets were **Dropped** vs. kept.
+  - **Rules** & **Alerts:** Inspect recording rule evaluation durations under **Rules**, and track alerts transitioning **Inactive → Pending → Firing** under **Alerts**.
+  - **Status → Configuration** & **Status → TSDB Status:** Read the live `prometheus.yml` generated by `prometheus-operator` and check head series / label-value cardinality under **TSDB Status**.
 - **Compared with Stage 5:** the first time Apollo has history. "What was booking's request rate ten minutes ago?" now has an answer.
 
 ### Step 3: Dashboards: a view, not a store
@@ -166,6 +188,7 @@ curl -sG localhost:19090/api/v1/query \
 ```bash
 bash stages/stage6/scripts/signals-lab.sh apply 2 helm
 kubectl port-forward -n apollo-observability svc/grafana 13000:3000 >/dev/null 2>&1 &
+sleep 2
 curl -s localhost:13000/api/health
 ```
 
@@ -179,6 +202,10 @@ Open `http://localhost:13000` (`admin` / `apollo-admin`, from `observability.gra
 | Service Runtime | Process CPU and resident memory per target |
 | Trace Viewer | Recent booking traces from Tempo |
 
+- **Grafana operator workflow:**
+  - **Dashboards & provisioning:** Browse **Dashboards → Apollo11** to open all five provisioned dashboards. Inspect the backing manifests with `kubectl get cm -n apollo-observability grafana-datasources grafana-dashboard-provider -o yaml` (`dashboards.yaml` mounts `/var/lib/grafana/dashboards`; provisioned dashboards set `editable: true` with no template variables—three of the five (`Booking Service`, `Service Errors`, `Trace Viewer`) explicitly include `"templating":{"list":[]}`, while `Apollo Overview` and `Service Runtime` omit `templating`).
+  - **Explore (metrics, logs, traces):** Open **Explore** (compass icon) and switch the top datasource selector between **Prometheus**, **Loki**, and **Tempo**. From a **Loki** log row (`{namespace="apollo-airlines-apps", service="booking"} | json`), expand the line and click **View trace**; from a **Tempo** span, click **Logs for this span**.
+  - **Datasource health & logs:** Under **Connections → Data sources**, click **Save & test** on Prometheus, Loki, or Tempo to verify Grafana can reach each backend, or check `kubectl logs -n apollo-observability deploy/grafana --tail=30`.
 - **What happens:** Grafana sends PromQL to Prometheus and draws the answer. Dashboards and datasources are ConfigMaps in the chart, so every install gets the same views.
 - **Why it matters that Grafana stores nothing:** if Grafana is down, no data is lost. Prometheus keeps scraping. The reverse also holds: a healthy dashboard can show an empty panel when no samples exist.
 - **Watch out:** the Loki and Tempo datasources are already configured, but Loki and Tempo are not installed until Steps 5 and 6. A configured datasource proves nothing about whether that signal works.
@@ -239,10 +266,13 @@ curl -s localhost:19090/api/v1/alerts | jq -r '.data.alerts[] | "\(.labels.alert
 bash stages/stage6/scripts/signals-lab.sh apply 4 helm
 kubectl get ds alloy -n apollo-observability          # one Alloy Pod per node
 kubectl port-forward -n apollo-observability svc/loki 13100:3100 >/dev/null 2>&1 &
+sleep 2
 curl -sG localhost:13100/loki/api/v1/query_range \
   --data-urlencode 'query={namespace="apollo-airlines-apps", service="booking"}' \
   --data-urlencode 'limit=5' | jq -r '.data.result[].values[][1]'
 ```
+
+*(When omitting `start`/`end`, `/loki/api/v1/query_range` defaults to `[now-1h, now]`; if you pass `start` or `end` explicitly, Loki accepts RFC3339 or **nanosecond** Unix epochs like `$(date -u +%s)000000000`, unlike Prometheus seconds.)*
 
 Alloy is the per-node collector. Its config in [`loki/alloy.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/templates/observability/loki/alloy.yaml):
 
@@ -298,17 +328,23 @@ The Pods send spans to the Collector (`OTEL_EXPORTER_OTLP_ENDPOINT=otel-collecto
 
 ```yaml
 receivers:  {otlp: {protocols: {grpc: {endpoint: 0.0.0.0:4317}, http: {endpoint: 0.0.0.0:4318}}}}
-processors: {memory_limiter: {...}, batch: {timeout: 2s}}
-exporters:  {otlp/tempo: {endpoint: tempo.apollo-observability.svc.cluster.local:4317}}
+processors: {memory_limiter: {check_interval: 1s, limit_percentage: 75, spike_limit_percentage: 20}, batch: {timeout: 2s}}
+exporters:
+  otlp/tempo: {endpoint: tempo.apollo-observability.svc.cluster.local:4317, tls: {insecure: true}}
+  debug: {verbosity: basic}
+extensions: {health_check: {endpoint: 0.0.0.0:13133}}
 service:
+  extensions: [health_check]
   pipelines:
-    traces: {receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlp/tempo]}
+    traces:  {receivers: [otlp], processors: [memory_limiter, batch], exporters: [otlp/tempo]}
+    metrics: {receivers: [otlp], processors: [memory_limiter, batch], exporters: [debug]}
 ```
 
 ```bash
 kubectl port-forward -n apollo-observability svc/tempo 13200:3100 >/dev/null 2>&1 &
-TRACE_ID=<paste the trace_id from trace-test.sh>
-curl -s localhost:13200/api/traces/$TRACE_ID \
+sleep 2
+TRACE_ID="PASTE_TRACE_ID_HERE"            # paste the trace_id from trace-test.sh
+curl -s "localhost:13200/api/traces/$TRACE_ID" \
   | jq -r '[.batches[].resource.attributes[] | select(.key=="service.name").value.stringValue] | unique'
 ```
 
@@ -324,10 +360,13 @@ Substage 6 installs nothing new. It joins what you already have.
 
 ```bash
 bash stages/stage6/scripts/signals-lab.sh apply 6 helm
+# Uses the Prometheus (19090), Loki (13100), and Tempo (13200) port-forwards and TRACE_ID from Steps 2, 5, and 6
 # 1. Metric: when, and how much?
-Q 'sum by (status) (rate(http_requests_total{service="booking"}[5m]))'
+curl -sG localhost:19090/api/v1/query \
+  --data-urlencode 'query=sum by (status) (rate(http_requests_total{service="booking"}[5m]))' \
+  | jq -c '.data.result'
 # 2. Trace: where? (Step 6 command, same TRACE_ID)
-curl -s localhost:13200/api/traces/$TRACE_ID | jq '.batches | length'
+curl -s "localhost:13200/api/traces/$TRACE_ID" | jq '.batches | length'
 # 3. Log: what did the service say?
 curl -sG localhost:13100/loki/api/v1/query_range \
   --data-urlencode "query={namespace=\"apollo-airlines-apps\"} |= \"$TRACE_ID\"" \
@@ -353,10 +392,12 @@ now adds Alertmanager, an in-cluster webhook receiver and Blackbox Exporter.
 An internal Probe checks the frontend Service. A separate HTTPS edge Probe
 checks the Gateway IP with the frontend hostname for TLS SNI and routing.
 
-If you followed the incremental substages (Steps 2–7) above, install the complete Stage 6 observability snapshot containing Alertmanager, the webhook receiver, and Blackbox Exporter:
+If you followed the incremental substages (`signals-lab.sh` Steps 2–7), Substages 1 and 3 **already** installed Blackbox Exporter, Alertmanager, and `alert-receiver` via `kubectl apply`. You can run `edge-probe.sh` and `observability-lab.sh` directly against that cluster. If you want to switch from `signals-lab.sh` to full Helm-managed mode (`apply.sh`), run `teardown.sh --purge` first so `kubectl apply`'d resources do not collide with Helm (`invalid ownership metadata`):
 
 ```bash
-bash stages/stage6/scripts/apply.sh
+# Only needed if switching from signals-lab.sh to full Helm-managed mode:
+bash stages/stage6/scripts/teardown.sh --purge
+bash stages/stage6/scripts/apply.sh --env dev --mode helm
 ```
 
 Then verify the alert and probe deployments from the Apollo11 root:
@@ -381,19 +422,37 @@ restores the route if interrupted. A temporary synthetic alert then proves
 actual firing and resolved webhook delivery. This separates delivery evidence
 from the booking SLO's longer evaluation windows; run `slo-lab.sh` separately.
 
-To inspect notifications and silences, open separate terminals:
+To inspect notifications, silences, and Blackbox probes directly, open separate terminals:
 
 ```bash
 kubectl --context "$KUBE_CONTEXT" -n apollo-observability port-forward svc/alertmanager 19093:9093
 kubectl --context "$KUBE_CONTEXT" -n apollo-observability port-forward svc/alert-receiver 18090:8080
+kubectl --context "$KUBE_CONTEXT" -n apollo-observability port-forward svc/blackbox 19115:9115
 ```
 
-Open `http://localhost:19093` and read `curl -fsS http://localhost:18090/`.
-During a firing SLO alert, add a short silence matching its alert name and
-inspect its suppressed state. Expire the silence and observe resumed delivery
-if the alert still fires. After recovery, require a resolved payload as well
-as a successful create/cancel booking. Alertmanager silence state is ephemeral;
-the receiver keeps only its last 100 payloads in memory.
+1. **Probe Blackbox directly (with `&debug=true`):**
+   ```bash
+   curl -s "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true" | head -n 30
+   ```
+2. **Inspect active alerts and webhook JSON payloads:**
+   ```bash
+   curl -s localhost:19093/api/v2/alerts | jq .
+   curl -fsS http://localhost:18090/ | jq .
+   ```
+3. **Create and expire a silence (UI at `http://localhost:19093` or via API):**
+   - In the Alertmanager UI, open **Alerts**, click **Silence** on a firing alert (for example `alertname="ApolloBookingErrorBudgetBurn"`), set a short duration, and click **Create**; click **Expire** to resume delivery if the alert is still firing.
+   - Or via HTTP API:
+     ```bash
+     START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+     END=$(date -u -d '+5 minutes' +%Y-%m-%dT%H:%M:%SZ)
+     SILENCE_ID=$(curl -sX POST localhost:19093/api/v2/silences \
+       -H 'Content-Type: application/json' \
+       -d "{\"matchers\":[{\"name\":\"alertname\",\"value\":\"ApolloBookingErrorBudgetBurn\",\"isRegex\":false}],\"startsAt\":\"$START\",\"endsAt\":\"$END\",\"createdBy\":\"operator\",\"comment\":\"lab test\"}" | jq -r '.silenceID')
+     # Expire early when done:
+     curl -sX DELETE "localhost:19093/api/v2/silence/$SILENCE_ID"
+     ```
+
+After recovery, require a `resolved` payload at `http://localhost:18090/` as well as a successful create/cancel booking. Alertmanager silence state is ephemeral (`emptyDir`); the receiver keeps only its last 100 payloads in memory.
 
 Stage 7 carries these components and scripts forward; substitute `stage7` in
 the paths when that snapshot is installed. Teardown removes Probes and the
@@ -404,7 +463,7 @@ from notification routing, and what a silence suppresses.
 
 ## Offline practice and blind troubleshooting
 
-### Practice before bootstrapping (`learner-work/stage6/`)
+### Practice before bootstrapping (`learner-work/stage6/` and `promtool`)
 
 Before deploying the full observability stack, practice authoring `flight`'s `ServiceMonitor`, `PrometheusRule` (recording + alert rules), and a `promtool test rules` unit test offline in [`learner-work/stage6/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage6/README.md):
 
@@ -414,6 +473,19 @@ cp learner-work/stage6/starter/*.yaml learner-work/stage6/work/
 # Complete servicemonitor.yaml, prometheusrule.yaml, and rules_test.yaml
 bash learner-work/stage6/check.sh
 bash learner-work/stage6/check.sh --solution   # verify against the reference solution
+```
+
+You can also run `promtool check rules` and `promtool test rules` directly against the Stage 6 booking SLO rules (`test/stage6_slo_rules_test.yaml`) after extracting `spec.groups` from the `PrometheusRule` CRD:
+
+```bash
+# Render or fetch PrometheusRule apollo-services and extract .spec for promtool
+helm template apollo11 stages/stage6/helm/apollo11 -s templates/observability/prometheus/rules.yaml \
+  | python3 -c 'import sys, yaml; d = yaml.safe_load(sys.stdin); print(yaml.safe_dump({"groups": d["spec"]["groups"]}, sort_keys=False))' \
+  > /tmp/rules.yaml
+
+promtool check rules /tmp/rules.yaml
+cp test/stage6_slo_rules_test.yaml /tmp/stage6_slo_rules_test.yaml
+promtool test rules /tmp/stage6_slo_rules_test.yaml
 ```
 
 ### Blind troubleshooting (`fault-drill.sh`)
@@ -489,7 +561,7 @@ kubectl get ns | grep apollo                                 # nothing
 
 ## You should now be able to explain
 
-- Why Stage 5's `/metrics` could not be scraped, and what the code added.
+- Why Stage 5's zeroed `/metrics` stubs were not collected or updated per request, and what Stage 6's instrumentation and ServiceMonitors added.
 - Why a ServiceMonitor existing does not mean Prometheus is collecting.
 - Why a booking ID must never be a metric label.
 - What `apollo:booking_error_ratio:5m` measures, why 4xx are excluded, and why "no data" is not "100%".

@@ -8,6 +8,7 @@ description: "Deploy Stage 2 Substage 4 (MetalLB), understand why LoadBalancer s
 *Stage 2 · Guidance*
 
 :::info[What you will build and learn]
+- Understand how MetalLB fulfills `type: LoadBalancer` in bare-metal/local clusters, and compare **L2 mode** (single-leader ARP/NDP) against **BGP mode** (ECMP multi-node routing).
 - Upgrade Traefik's Service to **`type: LoadBalancer`** in Substage 4 using **MetalLB**.
 - Understand why `type: LoadBalancer` stays `<pending>` forever on a plain `kind` cluster until a controller answers it.
 - Reach `identity.apollo.local` on standard port `80` and `443` via MetalLB's allocated IP (`172.18.0.50`).
@@ -17,27 +18,11 @@ In Substage 3, Traefik routed by `Host` header—but you still had to dial high 
 
 In AWS or GCP, the cloud provider spins up a cloud load balancer. In `kind`, there is no cloud—so `EXTERNAL-IP` stays `<pending>` unless you run a local controller like **MetalLB**.
 
-## Step 1: Deploy Substage 4 and hit standard ports `80` and `443`
+## How MetalLB works: L2 leader election vs. BGP ECMP
 
-Apply Substage 4 from the `Apollo11` repo root:
-
-```bash
-bash stages/stage2/scripts/apply.sh --substage 4 --skip-build
-kubectl get svc traefik -n kube-system
-LB_IP=$(kubectl get svc traefik -n kube-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-echo "Traefik EXTERNAL-IP=$LB_IP"
-```
-
-On Linux (where the `kind` Docker network `172.18.0.0/16` is directly routable), test port `80` and `443` directly:
-
-```bash
-curl -s -H "Host: identity.apollo.local" http://$LB_IP/healthz
-curl -k -s --resolve identity.apollo.local:443:$LB_IP https://identity.apollo.local/healthz
-```
-
-*(On macOS/Windows Docker Desktop, your host cannot route directly to `172.18.0.50`, so run the same command from a cluster node: `docker exec apollo11-control-plane curl -s -H "Host: identity.apollo.local" http://$LB_IP/healthz`, or see [Local Gateway and browser access](../../labs/local-access).)*
-
-## How MetalLB fulfills `type: LoadBalancer` on `kind`
+MetalLB splits IP allocation from network advertisement across two components in `metallb-system`:
+- **`controller` (`Deployment`):** Watches `type: LoadBalancer` Services, allocates an unused IP from an `IPAddressPool`, and writes it to `status.loadBalancer.ingress`.
+- **`speaker` (`DaemonSet`):** Runs on every node and advertises assigned Service IPs onto the network in either **L2 mode** (used in `kind`) or **BGP mode**.
 
 <ArchitectureCanvas
   title="MetalLB Control Plane & L2 ARP Data Path (kind Docker Bridge)"
@@ -116,6 +101,53 @@ curl -k -s --resolve identity.apollo.local:443:$LB_IP https://identity.apollo.lo
   ]}
 />
 
+| Mode | How `speaker` advertises the VIP | Traffic distribution | Failover behavior |
+|---|---|---|---|
+| **L2 mode** (`L2Advertisement`, used on `kind`) | `speaker` Pods form a **`memberlist` gossip ring** and elect **one single leader `speaker`** per Service IP to answer ARP (IPv4) / **NDP** (Neighbor Discovery Protocol, IPv6) with its own node MAC address. | **Single-node ingress bottleneck:** all external traffic for that VIP enters through that one leader node's NIC before `kube-proxy` spreads it across backend Pods. | **Failover delay:** if the leader node dies, traffic stalls until `memberlist` gossip detects the loss, elects a new leader, sends gratuitous ARP, and client/switch ARP caches expire or refresh. |
+| **BGP mode** (`BGPAdvertisement`) | Every `speaker` (or selected nodes) opens a BGP session with upstream top-of-rack/edge routers and advertises the Service VIP (`/32`) simultaneously. | **ECMP multi-node load balancing:** upstream routers hash flows across all advertising nodes concurrently, removing the single-node bottleneck. | **Fast router convergence:** BGP hold-timers or BFD withdraw dead paths without waiting on L2 ARP cache expiry. |
+
+## Step 1: Deploy Substage 4 and hit standard ports `80` and `443`
+
+Apply Substage 4 from the `Apollo11` repo root:
+
+```bash
+bash stages/stage2/scripts/apply.sh --substage 4 --skip-build
+kubectl get pods -n metallb-system
+kubectl get ipaddresspool,l2advertisement -n metallb-system
+kubectl get validatingwebhookconfiguration | grep metallb
+kubectl get svc traefik -n kube-system
+LB_IP=$(kubectl get svc traefik -n kube-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+echo "Traefik EXTERNAL-IP=$LB_IP"
+```
+
+Inspect MetalLB controller/speaker logs and Service allocation events:
+
+```bash
+kubectl logs -n metallb-system -l component=controller --tail=30
+kubectl logs -n metallb-system -l component=speaker --tail=30
+kubectl describe svc traefik -n kube-system | tail -n 12
+```
+
+```text
+Events:
+  Type    Reason       Age   From                Message
+  ----    ------       ----  ----                -------
+  Normal  IPAllocated  1m    metallb-controller  Assigned IP ["172.18.0.50"]
+```
+
+When an IP cannot be assigned (for example, after deleting `apollo-pool` or requesting an out-of-range `loadBalancerIP`), `kubectl describe svc` reports `AllocationFailed` and `EXTERNAL-IP` stays `<pending>`.
+
+On Linux (where the `kind` Docker network `172.18.0.0/16` is directly routable), test port `80` and `443` directly:
+
+```bash
+curl -s -H "Host: identity.apollo.local" http://$LB_IP/healthz
+curl -k -s --resolve identity.apollo.local:443:$LB_IP https://identity.apollo.local/healthz
+```
+
+*(On macOS/Windows Docker Desktop, your host cannot route directly to `172.18.0.50`, so run the same command from a cluster node: `docker exec apollo11-control-plane curl -s -H "Host: identity.apollo.local" http://$LB_IP/healthz`, or see [Local Gateway and browser access](../../labs/local-access).)*
+
+## Configure `IPAddressPool` and `L2Advertisement`
+
 Look at `stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml`:
 
 ```yaml
@@ -139,6 +171,24 @@ spec:
 ```
 
 *(Note: this assumes `kind`'s Docker network is `172.18.0.0/16`. If `docker network inspect kind` differs on your machine, update `01-ip-pool.yaml`.)*
+
+### `IPAddressPool` and `L2Advertisement` options (and break/recover check)
+
+| Field | Resource | Purpose |
+|---|---|---|
+| `spec.addresses` (CIDR or range) | `IPAddressPool` | Accepts ranges (`172.18.0.50-172.18.0.100`) or CIDR notation (`172.18.0.64/27`) |
+| `spec.autoAssign: false` | `IPAddressPool` | Reserves a pool so only Services specifying `spec.loadBalancerIP` can claim it |
+| `spec.nodeSelectors` | `L2Advertisement` | Restricts which nodes can answer L2 ARP for that pool |
+
+Verify what happens when no pool exists, then restore `apollo-pool`:
+
+```bash
+kubectl delete ipaddresspool apollo-pool -n metallb-system
+kubectl delete svc traefik -n kube-system && kubectl apply -f stages/stage2/k8s/substages/04-metallb/traefik-loadbalancer-svc.yaml
+kubectl get svc traefik -n kube-system                                 # EXTERNAL-IP stays <pending>
+kubectl apply -f stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml
+kubectl get svc traefik -n kube-system                                 # EXTERNAL-IP returns (172.18.0.50)
+```
 
 ## What MetalLB L2 does NOT do
 

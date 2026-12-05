@@ -114,9 +114,11 @@ kubectl explain pod.spec.securityContext
 kubectl explain pod.spec.containers.securityContext
 kubectl auth can-i get secrets -n apollo-airlines-apps \
   --as=system:serviceaccount:apollo-airlines-apps:booking
+kubectl auth can-i --list -n apollo-airlines-apps \
+  --as=system:serviceaccount:apollo-airlines-apps:booking
 BOOKING_POD=$(kubectl get pod -n apollo-airlines-apps -l app=booking -o jsonpath='{.items[0].metadata.name}')
 kubectl debug -it "$BOOKING_POD" -n apollo-airlines-apps \
-  --image=busybox:1.37.0 --target=booking -- sh
+  --image=busybox:1.37.0 --target=booking --profile=restricted -- sh
 ```
 
 ## What the stage must prove before it counts

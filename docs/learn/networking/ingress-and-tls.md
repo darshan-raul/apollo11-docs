@@ -8,49 +8,19 @@ description: "Deploy Stage 2 Substage 3 (Traefik v3 Ingress + TLS), route by Hos
 *Stage 2 · Guidance*
 
 :::info[What you will build and learn]
+- Understand how **SNI (Server Name Indication)** inside TLS `ClientHello` lets one `IP:443` serve multiple hostnames—and compare **TLS Termination** vs. **TLS Passthrough**.
 - Deploy Substage 3 (`Traefik v3` + `Ingress`) to replace five separate `NodePort`s with **one front door** routing by `Host` header.
 - Separate an **`Ingress`** (routing rules), **`IngressClass`**, and an **Ingress controller** (the actual proxy Pod).
 - Test HTTP routing and HTTPS TLS termination live, and read `404` vs. `503` accurately.
 :::
 
-With `NodePort`, every service needed its own port (`30080`–`30084`) and spoke plain unencrypted HTTP. An **Ingress controller** solves both: one reverse proxy Pod (`Traefik`) listens on shared ports, reads each request's `Host` header (`flight.apollo.local`), decrypts TLS centrally, and forwards plain HTTP to ready backend Pods.
+With `NodePort`, every service needed its own port (`30080`–`30084`) and spoke plain unencrypted HTTP. An **Ingress controller** solves both: one reverse proxy Pod listens on shared ports, reads each request's `Host` header (`flight.apollo.local`), decrypts TLS centrally, and forwards plain HTTP to ready backend Pods. Stage 2 uses **Traefik v3.1** as its Ingress controller (not `ingress-nginx`).
 
-## Step 1: Deploy Substage 3 and test host-based routing + TLS
-
-Apply Substage 3 from the `Apollo11` repo root:
-
-```bash
-bash stages/stage2/scripts/apply.sh --substage 3 --skip-build
-kubectl get pods -n kube-system -l app=traefik
-kubectl get ingress -A
-```
-
-Now hit the **same port (`30080`)** with different `Host` headers, plus check HTTPS on `30443`:
-
-```bash
-for h in identity flight booking search nonexistent; do
-  printf '%-12s ' $h; curl -s -o /dev/null -w '%{http_code}\n' -H "Host: $h.apollo.local" http://localhost:30080/healthz
-done
-curl -kv --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep -E 'subject:|issuer:|HTTP/'
-```
-
-```text
-identity     200
-flight       200
-booking      200
-search       200
-nonexistent  404
-```
-
-Look at what `404` vs. `503` tells you when debugging:
-- **`404`:** Traefik itself replied—no `Ingress` rule matched `Host: nonexistent.apollo.local`.
-- **`503`:** A rule matched, **and** the target `Service` has zero Ready Pods in its `EndpointSlice`.
-
-## How `Ingress`, `IngressClass`, and Traefik work together
+## How SNI, TLS Termination, and TLS Passthrough work
 
 <FlowStepper
   title="Ingress Control + Data Path via Traefik v3.1"
-  subtitle="Traefik watches Ingress objects in Kubernetes, terminates TLS at :30443, and forwards plain HTTP directly to ready Pod IPs."
+  subtitle="Traefik watches Ingress objects in Kubernetes, reads SNI during TLS ClientHello at :30443, and forwards plain HTTP directly to ready Pod IPs."
   viewBox="0 0 760 220"
   nodes={[
     {id: "client", label: "Client Browser", sublabel: "SNI + Host: flight.apollo.local", x: 100, y: 115, width: 160, height: 64, tone: "edge"},
@@ -72,9 +42,9 @@ Look at what `404` vs. `503` tells you when debugging:
       activeEdges: ["e-watch"],
     },
     {
-      title: "2. Client connects over HTTPS and terminates TLS at Traefik",
-      badge: "TLS termination",
-      description: "Traefik uses Secret/apollo-tls-secret in the Ingress's namespace to decrypt HTTPS, while backend Pods stay plain HTTP.",
+      title: "2. Client connects over HTTPS and sends SNI in ClientHello",
+      badge: "SNI + TLS termination",
+      description: "Traefik reads the plaintext SNI hostname from ClientHello to select Secret/apollo-tls-secret, decrypts HTTPS, and leaves backend Pods on plain HTTP.",
       activeNodes: ["client", "traefik"],
       activeEdges: ["e-https"],
     },
@@ -87,6 +57,51 @@ Look at what `404` vs. `503` tells you when debugging:
     },
   ]}
 />
+
+**Why SNI exists:** The TLS handshake completes **before** any HTTP request—including the `Host:` header—is ever sent, because HTTP headers are encrypted inside the TLS tunnel. To let one shared `IP:443` listener present the right certificate (`identity.apollo.local` vs. `flight.apollo.local`), the client sends the target hostname in plaintext inside the TLS **`ClientHello` SNI (Server Name Indication)** extension before decryption begins.
+
+| TLS pattern | How the edge proxy handles `ClientHello` & traffic | Used in |
+|---|---|---|
+| **TLS Termination** (`Gateway` `tls.mode: Terminate` / `Ingress.spec.tls`) | Reads SNI to pick the edge certificate (`apollo-tls-secret`), decrypts TLS at the proxy, inspects HTTP `Host`/paths, and forwards plain HTTP to backend Pods. | Apollo Stages 2–7 (Traefik Ingress & Envoy Gateway) |
+| **TLS Passthrough** (`Gateway` `tls.mode: Passthrough` + `TLSRoute`) | Reads only the plaintext SNI in `ClientHello` to select a backend, then forwards the **encrypted TLS stream untouched** so the backend Pod itself holds the private key and terminates TLS. | End-to-end mTLS or strict compliance backends that forbid edge decryption |
+
+## Step 1: Deploy Substage 3 and test host-based routing + TLS
+
+Apply Substage 3 from the `Apollo11` repo root:
+
+```bash
+bash stages/stage2/scripts/apply.sh --substage 3 --skip-build
+kubectl get pods -n kube-system -l app=traefik
+kubectl get ingressclass
+kubectl get ingress -A
+kubectl describe ingress flight -n apollo-airlines-apps
+kubectl logs -n kube-system -l app=traefik --tail=30
+```
+
+Now hit the **same port (`30080`)** with different `Host` headers, extract the self-signed certificate from `apollo-tls-secret` to inspect its SANs and expiry, and verify HTTPS with `--cacert` on `30443`:
+
+```bash
+for h in identity flight booking search nonexistent; do
+  printf '%-12s ' $h; curl -s -o /dev/null -w '%{http_code}\n' -H "Host: $h.apollo.local" http://localhost:30080/healthz
+done
+kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-ca.crt
+openssl x509 -in /tmp/apollo-ca.crt -noout -text | grep -A1 -E 'Subject:|Validity|Subject Alternative Name'
+curl --cacert /tmp/apollo-ca.crt --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz
+```
+
+```text
+identity     200
+flight       200
+booking      200
+search       200
+nonexistent  404
+```
+
+Look at what `404` vs. `503` tells you when debugging:
+- **`404`:** Traefik itself replied—no `Ingress` rule matched `Host: nonexistent.apollo.local`.
+- **`503`:** A rule matched, **and** the target `Service` has zero Ready Pods in its `EndpointSlice`.
+
+## Inspect the `Ingress` manifest
 
 Here is `Ingress/flight` from `stages/stage2/k8s/substages/03-traefik-ingress-tls/03-ingress-apps.yaml`:
 
@@ -127,7 +142,13 @@ spec:
 <summary>Under the hood (optional): Traefik's 5-file setup and the TRAEFIK DEFAULT CERT gotcha</summary>
 
 1. **Installing an Ingress controller (`03-traefik-ingress-tls/`):** Kubernetes includes the `Ingress` resource type, not the proxy itself. Substage 3 installs a `ServiceAccount` + `ClusterRole` (to watch `services`, `endpointslices`, `secrets`, and `ingresses` across namespaces), a `DaemonSet` pinned to `apollo11-control-plane` (where `kind` port mappings land), and a `NodePort` Service (`30080` → `8000`, `30443` → `8443`).
-2. **Why `TRAEFIK DEFAULT CERT` appears if `apollo-tls-secret` is missing:** If Traefik cannot find the TLS Secret, it falls back to a self-signed `TRAEFIK DEFAULT CERT` instead of closing the socket. Because Traefik pools certs across namespaces, you only trigger that fallback if `apollo-tls-secret` is removed from **both** `apollo-airlines-apps` and `apollo-airlines-ui`.
+2. **Why `TRAEFIK DEFAULT CERT` appears if `apollo-tls-secret` is missing:** If Traefik cannot find the TLS Secret, it falls back to a self-signed `TRAEFIK DEFAULT CERT` instead of closing the socket. Because Traefik pools certs across namespaces, you only trigger that fallback if `apollo-tls-secret` is removed from **both** `apollo-airlines-apps` and `apollo-airlines-ui`:
+
+```bash
+for ns in apollo-airlines-apps apollo-airlines-ui; do kubectl delete secret apollo-tls-secret -n "$ns"; done
+curl -kv --resolve identity.apollo.local:30443:127.0.0.1 https://identity.apollo.local:30443/healthz 2>&1 | grep -E 'subject:|issuer:'
+bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --context kind-apollo11
+```
 
 </details>
 

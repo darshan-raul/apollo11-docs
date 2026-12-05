@@ -158,7 +158,7 @@ In Stages 4–7, Envoy Gateway's `apollo-gateway` terminates TLS on port `443` u
 5. **Async notification (`booking` → `notification:8084` → `redis:6379`):**
    - `booking` spawns a goroutine (`context.WithoutCancel`) calling `POST http://notification:8084/api/notify` (`"type": "BOOKING_CONFIRMED"`), which executes `LPUSH notifications:queue` in Redis (`stages/stage7/code/notification/main.go`), and immediately returns `201 Created` to the passenger.
 6. **Observability & scaling (Stages 6 & 7):**
-   - `booking` increments `http_requests_total` (with Prometheus label `service="booking"`), records `http_request_duration_ms`, updates `db_connections_active`, emits structured JSON logs containing `"service":"booking-service"`, `trace_id`, `span_id`, and `request_id` (collected by Alloy → Loki), and exports OTLP gRPC spans to `otel-collector:4317` (Tempo).
+   - `booking` increments `http_requests_total` (with Prometheus label `service="booking"`), records `http_request_duration_ms`, updates `db_connections_active`, emits structured JSON logs containing `"service":"booking-service"`, `trace_id`, `span_id`, and `request_id` (collected by Alloy → Loki), and exports OTLP gRPC spans to `otel-collector.apollo-observability.svc.cluster.local:4317` (Tempo).
    - Under load, `search` serves cached responses from Redis while HPA (`search-hpa`) adjusts `search` replicas (using its `300s` scale-down stabilization window to evaluate recent recommendations rather than a fixed sleep; `booking` itself has no HPA).
 
 ### Evidence matrix across all eight layers
@@ -272,8 +272,10 @@ NAME            ADDRESSTYPE   PORTS   ENDPOINTS               AGE
 booking-9k2m4   IPv4          8082    10.244.1.14,10.244.2.19 25m
 ```
 
+The following `curl` snippet is **illustrative** for a routable Linux MetalLB host (it assumes `/tmp/apollo-ca.crt`, `TOKEN`, and `FLIGHT_ID` were already obtained during setup; macOS, Windows, and WSL2 Docker Desktop users should substitute `kubectl port-forward` on `18443:443` and follow the extraction commands in [Local Gateway and browser access](../../labs/local-access)):
+
 ```bash
-# 2. Execute a real HTTPS booking against Envoy Gateway with local TLS verification
+# 2. Illustrative HTTPS booking against Envoy Gateway (requires CA cert, TOKEN, and FLIGHT_ID from setup)
 gateway_ip=$(kubectl get svc -n envoy-gateway-system \
   -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
   -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')

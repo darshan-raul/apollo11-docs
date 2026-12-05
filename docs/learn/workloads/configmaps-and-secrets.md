@@ -21,7 +21,7 @@ In Launchpad, `.env` held passwords while `docker-compose.yml` held service URLs
 | Object | Name in Stage 1 | Holds | Security reality |
 |---|---|---|---|
 | **`ConfigMap`** | `apollo-airlines-config` | Ports, `FLIGHT_SERVICE_URL`, `IDENTITY_SERVICE_URL`, `REDIS_URL` | Plaintext config readable by anyone with `get configmaps` |
-| **`Secret`** | `apollo-airlines-secrets` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `JWT_SECRET` | **Base64-encoded, not encrypted** in `etcd` by default—anyone who can read the Secret can decode it |
+| **`Secret`** | `apollo-airlines-secrets` | `POSTGRES_PASSWORD`, `JWT_SECRET` (`POSTGRES_USER` is hardcoded to `"postgres"` in DB Deployments and init Jobs) | **Base64-encoded, not encrypted** in `etcd` by default—anyone who can read the Secret can decode it |
 
 Inspect both in your live `apollo-airlines` namespace:
 

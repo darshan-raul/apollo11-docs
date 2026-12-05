@@ -11,11 +11,11 @@ description: "Authentication, authorization, and least-privilege RBAC over kube-
 `Apollo11/stages/stage8/` is a placeholder for a planned security rebuild on top of Stage 7. This chapter explains the design target cleanly—what you can verify against Stage 7 today versus what waits for Stage 8.
 :::
 
-Every cluster mutation—reading `apollo-airlines-secrets`, patching a Deployment, or deleting a StatefulSet—passes through `kube-apiserver` via three ordered gates:
+Every cluster mutation—reading `apollo-airlines-secrets`, patching a Deployment, or deleting a StatefulSet—passes through `kube-apiserver` via ordered gates before `etcd` persistence:
 
 1. **Authentication:** Who are you? (Human certificate/OIDC token vs. Pod `ServiceAccount` projected token.)
 2. **Authorization (RBAC):** Are you allowed to perform that verb on that resource in that namespace?
-3. **Admission:** Does the object itself pass cluster safety rules? (Covered in the next chapter.)
+3. **Admission (`Mutating → Validating`):** Does the final object pass cluster policy before `etcd` writes it? Mutating plugins and webhooks (such as `LimitRange` defaults or sidecar injectors) always execute **first**, followed by schema validation and validating plugins/webhooks (Pod Security Admission, `ResourceQuota`, Kyverno validate rules)—ensuring policy checks inspect the **final mutated** spec rather than allowing a later mutation to slip unsafe settings past validation. (Covered in detail in [Admission and runtime](./admission-and-runtime).)
 
 ## What exists in Stage 7 today vs. Stage 8's target
 
@@ -27,7 +27,7 @@ What is still missing until Stage 8:
 
 ## Check what your ServiceAccounts can do right now
 
-Even without Stage 8 manifests, you can test RBAC rules deterministically on your Stage 7 cluster using `kubectl auth can-i`:
+Even without Stage 8 manifests, you can test RBAC rules deterministically on your Stage 7 cluster using `kubectl auth can-i` and list any existing Roles or Bindings:
 
 ```bash
 kubectl --context kind-apollo11 auth can-i get secrets -n apollo-airlines-apps \
@@ -37,6 +37,14 @@ kubectl --context kind-apollo11 auth can-i get secrets -n apollo-airlines-apps \
 kubectl --context kind-apollo11 auth can-i get pods -n apollo-airlines-apps \
   --as=system:serviceaccount:apollo-airlines-apps:booking
 # Expected: no
+
+# Inspect the full effective permission matrix for booking's ServiceAccount
+kubectl --context kind-apollo11 auth can-i --list -n apollo-airlines-apps \
+  --as=system:serviceaccount:apollo-airlines-apps:booking
+
+# Inspect namespace Roles/RoleBindings and cluster-wide ClusterRoles/ClusterRoleBindings
+kubectl --context kind-apollo11 get role,rolebinding -n apollo-airlines-apps
+kubectl --context kind-apollo11 get clusterrole,clusterrolebinding | grep -E 'NAME|apollo|envoy|metallb'
 ```
 
 ## Mental model: Least-privilege RBAC

@@ -15,6 +15,58 @@ description: "Deploy Stage 2 Substage 2 (NodePort), trace localhost:30081 into k
 
 In Substage 1, every Service was `ClusterIP` (`10.96.x.x`), which your laptop cannot route to. **`type: NodePort`** keeps the `ClusterIP` intact and also opens one port (`30000`–`32767`) on **every node** in the cluster.
 
+## How `NodePort` maps ports and forwards across `kind`
+
+Every `NodePort` Service connects three distinct ports along the packet path:
+
+| Field | Who uses it | Value for `flight` |
+|---|---|---|
+| **`port`** | Internal Pods calling `flight:8081` via `ClusterIP` | `8081` |
+| **`targetPort`** | What the `flight` container process listens on | `8081` |
+| **`nodePort`** | External clients hitting any cluster node (`30000`–`32767`) | `30081` |
+
+When an external packet hits a node on `:30082`, `kube-proxy`'s `KUBE-NODEPORTS` `iptables` rules jump into the same `KUBE-SVC-*` chains used by `ClusterIP` (and apply `SNAT`/`MASQUERADE` via `conntrack` under the default `externalTrafficPolicy: Cluster` so replies return through the receiving node).
+
+<FlowStepper
+  title="NodePort Two-Hop Path on kind: Laptop -> Control Plane -> Worker Pod"
+  subtitle="kind forwards localhost:30082 only into apollo11-control-plane, where kube-proxy routes it across to a ready worker Pod."
+  viewBox="0 0 760 210"
+  nodes={[
+    {id: "laptop", label: "Laptop curl / browser", sublabel: "localhost:30082", x: 105, y: 105, width: 165, height: 64, tone: "edge"},
+    {id: "cp", label: "apollo11-control-plane", sublabel: ":30082 NodePort", x: 380, y: 105, width: 190, height: 68, tone: "control"},
+    {id: "worker", label: "apollo11-worker / worker2", sublabel: "booking Pod (10.244.1.9:8082)", x: 650, y: 105, width: 175, height: 64, tone: "workload"},
+  ]}
+  edges={[
+    {id: "e-hop1", from: "laptop", to: "cp", label: "Hop 1: extraPortMappings", tone: "edge"},
+    {id: "e-hop2", from: "cp", to: "worker", label: "Hop 2: kube-proxy forward", tone: "control"},
+  ]}
+  steps={[
+    {
+      title: "1. Request leaves laptop to localhost:30082",
+      badge: "Host listener",
+      description: "Docker binds localhost:30082 on your laptop because stages/ignition/kind-config.yaml listed extraPortMappings for 30080–30084 and 30443.",
+      activeNodes: ["laptop"],
+      activeEdges: [],
+    },
+    {
+      title: "2. Hop 1 lands on apollo11-control-plane:30082",
+      badge: "NodePort",
+      description: "Even though zero booking Pods run on control-plane, kube-proxy listens on :30082 on every node and picks a ready booking Pod on a worker.",
+      activeNodes: ["laptop", "cp"],
+      activeEdges: ["e-hop1"],
+    },
+    {
+      title: "3. Hop 2 delivers to a ready booking Pod on worker/worker2",
+      badge: "Delivered",
+      description: "kube-proxy forwards across the kind bridge to 10.244.1.9:8082 and conntrack SNAT handles the return path cleanly.",
+      activeNodes: ["cp", "worker"],
+      activeEdges: ["e-hop2"],
+    },
+  ]}
+/>
+
+**Why `kind` needs `extraPortMappings`:** Creating a `NodePort` Service opens the port on the `kind` Docker node containers—**not** on your laptop—unless `stages/ignition/kind-config.yaml` mapped that port when the cluster was created (`30080`–`30084` and `30443`). That is why `notification` stays `ClusterIP` only (only `booking` calls it internally).
+
 ## Step 1: Deploy Substage 2 and reach Apollo from your laptop
 
 Apply Substage 2 (using `--skip-build` since your images are already built) and hit `flight` and `booking` directly from your terminal:
@@ -51,51 +103,26 @@ spec:
       nodePort: 30081    # Port opened on every cluster node (30000–32767)
 ```
 
-- **`port`**: What internal Pods call (`flight:8081`).
-- **`targetPort`**: What the container process actually listens on.
-- **`nodePort`**: What external clients hit on a node (`30081`).
+Inspect the `Service` schema and `kube-proxy` DaemonSet Pods (which program the `NodePort` listeners on every node):
 
-## How `localhost:30081` reaches a worker Pod on `kind`
+```bash
+kubectl explain service.spec
+kubectl explain service.spec.ports
+kubectl get pods -n kube-system -l k8s-app=kube-proxy -o wide
+kubectl logs -n kube-system -l k8s-app=kube-proxy --tail=30
+```
 
-<FlowStepper
-  title="NodePort Two-Hop Path on kind: Laptop -> Control Plane -> Worker Pod"
-  subtitle="kind forwards localhost:30082 only into apollo11-control-plane, where kube-proxy routes it across to a ready worker Pod."
-  viewBox="0 0 760 210"
-  nodes={[
-    {id: "laptop", label: "Laptop curl / browser", sublabel: "localhost:30082", x: 105, y: 105, width: 165, height: 64, tone: "edge"},
-    {id: "cp", label: "apollo11-control-plane", sublabel: ":30082 NodePort", x: 380, y: 105, width: 190, height: 68, tone: "control"},
-    {id: "worker", label: "apollo11-worker / worker2", sublabel: "booking Pod (10.244.1.9:8082)", x: 650, y: 105, width: 175, height: 64, tone: "workload"},
-  ]}
-  edges={[
-    {id: "e-hop1", from: "laptop", to: "cp", label: "Hop 1: extraPortMappings", tone: "edge"},
-    {id: "e-hop2", from: "cp", to: "worker", label: "Hop 2: kube-proxy forward", tone: "control"},
-  ]}
-  steps={[
-    {
-      title: "1. Request leaves laptop to localhost:30082",
-      badge: "Host listener",
-      description: "Docker binds localhost:30082 on your laptop because stages/ignition/kind-config.yaml listed extraPortMappings for 30080–30084 and 30443.",
-      activeNodes: ["laptop"],
-      activeEdges: [],
-    },
-    {
-      title: "2. Hop 1 lands on apollo11-control-plane:30082",
-      badge: "NodePort",
-      description: "Even though zero booking Pods run on control-plane, kube-proxy listens on :30082 on every node and picks a ready booking Pod on a worker.",
-      activeNodes: ["laptop", "cp"],
-      activeEdges: ["e-hop1"],
-    },
-    {
-      title: "3. Hop 2 delivers to a ready booking Pod on worker/worker2",
-      badge: "Delivered",
-      description: "kube-proxy forwards across the kind bridge to 10.244.1.9:8082 and handles the return path cleanly.",
-      activeNodes: ["cp", "worker"],
-      activeEdges: ["e-hop2"],
-    },
-  ]}
-/>
+### Break and fix a `targetPort` mismatch
 
-**Why `kind` needs `extraPortMappings`:** Creating a `NodePort` Service opens the port on the `kind` Docker node containers—**not** on your laptop—unless `stages/ignition/kind-config.yaml` mapped that port when the cluster was created (`30080`–`30084` and `30443`). That is why `notification` stays `ClusterIP` only (only `booking` calls it internally).
+Patching `flight` to a wrong `targetPort` (`9999`) breaks `localhost:30081` immediately even though the `flight` Pods stay `Running` and `Ready`:
+
+```bash
+kubectl patch svc flight -n apollo-airlines-apps --type=json \
+  -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":9999}]'
+curl -v http://localhost:30081/healthz                 # Connection refused / empty reply
+kubectl apply -f stages/stage2/k8s/substages/02-nodeport/nodeport-services.yaml
+curl -s http://localhost:30081/healthz                 # {"status":"ok"}
+```
 
 ## Why `NodePort` hits a wall fast
 

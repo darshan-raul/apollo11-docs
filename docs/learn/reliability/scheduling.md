@@ -26,6 +26,31 @@ When a Pod has no `spec.nodeName` yet, `kube-scheduler` runs two phases:
 | **`toleration`** | *Permits* a Pod onto a tainted node (`search` tolerates `workload=search:NoSchedule`) | Does **not** force or attract the Pod onto that node! |
 | **`preferred` `nodeAffinity`** | Gives matching nodes a score boost (e.g., `search` prefers `apollo11.io/search-pool=dedicated`) | Soft preference—Pod still runs elsewhere if no node has that label |
 
+## Choosing between `nodeSelector`, `required`, and `preferred` `nodeAffinity`
+
+| Mechanism | Rule type | Operator expressiveness | When to use |
+|---|---|---|---|
+| `nodeSelector` | Hard Filter | Exact `key: value` equality only | Simple pinning (e.g. `kubernetes.io/hostname: apollo11-worker`) |
+| `requiredDuringSchedulingIgnoredDuringExecution` | Hard Filter | `In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt`, `Lt` | Mandatory hardware/zone placement; Pod stays `Pending` if no node matches |
+| `preferredDuringSchedulingIgnoredDuringExecution` | Soft Score (`weight: 1..100`) | Same match expressions + weights | Prefer dedicated pools (`search-pool=dedicated`) without stranding Pods if unavailable |
+
+```yaml
+# Hard vs. soft nodeAffinity side by side
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/os, operator: In, values: [linux]}
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        preference:
+          matchExpressions:
+            - {key: apollo11.io/search-pool, operator: In, values: [dedicated]}
+```
+
+*(Note: `IgnoredDuringExecution` means already-running Pods are never evicted if a node's labels change later.)*
+
 Look at `stages/stage4/k8s/apps/search/search-dep.yaml` combining both:
 
 ```yaml

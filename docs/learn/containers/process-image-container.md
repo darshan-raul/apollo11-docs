@@ -43,10 +43,11 @@ PID   USER     TIME  COMMAND
 
 Notice two things: it booted in under a second, and `sh` thinks it is **PID 1** on its own machine with its own hostname and root filesystem.
 
-That speed is the biggest clue about what a container really is. There is **no virtual machine and no second operating system booting**. Your container is an ordinary Linux process running directly on the host kernel, wrapped in two Linux kernel boundaries:
+That speed is the biggest clue about what a container really is. There is **no virtual machine and no second operating system booting**. Your container is an ordinary Linux process running directly on the host kernel, wrapped in two Linux kernel boundaries orchestrated by `containerd`, **`containerd-shim`**, and the OCI runtime **`runc`**:
 
-- **Namespaces** control what the process can *see*: its own process list (`PID 1`), filesystem, hostname, and network interfaces.
-- **Cgroups** control how much the process can *use*: hard caps on memory, CPU, and process count so one runaway app cannot starve the host.
+- **7 Linux namespaces** control what the process can *see* (visible under `/proc/<pid>/ns/` on Linux): `pid` (own `PID 1` process tree), `net` (network interfaces, routes, ports), `mnt` (filesystem mount points), `uts` (hostname), `ipc` (shared memory), `cgroup` (cgroup hierarchy view), and `user` (UID/GID mapping—disabled by default in standard Docker Engine, which is why running as non-root `USER` matters).
+- **Cgroups v2** control how much the process can *use* (under `/sys/fs/cgroup/`): `memory.max` enforces a hard memory ceiling that triggers an OOM `SIGKILL` (`Exit 137`), **`cpu.max`** enforces a CFS bandwidth quota per period (e.g., `100ms` slices—throttling and pausing the process to cause tail-latency spikes *without* killing `PID 1`), and `pids.max` caps process creation against fork bombs.
+- **OCI runtime (`runc`) + `containerd-shim`:** `containerd` delegates container startup to **`runc`**, which configures those namespaces and cgroups, launches `PID 1`, and exits immediately. A tiny **`containerd-shim`** process stays behind per container to hold its stdio streams and exit code—decoupling live containers so `containerd` itself can restart or upgrade without killing running apps.
 
 :::note[On macOS and Windows]
 Namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs a single lightweight Linux VM in the background, and all of your containers share that VM's kernel.
@@ -271,10 +272,7 @@ If you want to know how Docker and `containerd` implement what you just observed
    - `upperdir`: one private writable directory per container. Modifying an image file copies it up into `upperdir` (*copy-on-write*); deleting an image file writes a zero-byte *whiteout* marker.
    - `workdir`: an internal scratch directory OverlayFS uses for atomic moves.
    - `merged`: the unified `/` tree seen inside the container.
-3. **The 7 Linux namespaces** (visible under `/proc/<pid>/ns/` and via `lsns -p <host-pid>` on Linux):
-   - `pid` (process tree), `net` (network interfaces, routes, ports), `mnt` (filesystem mount points), `uts` (hostname), `ipc` (shared memory/IPC), `cgroup` (cgroup hierarchy view), and `user` (UID/GID mapping—disabled by default in standard Docker Engine, which is why running as non-root `USER` matters).
-4. **cgroups v2 resource controls** (exposed under `/sys/fs/cgroup/`):
-   - `memory.max` / `memory.current` (hard memory ceiling that triggers `OOMKilled` / `137`), `cpu.max` (CPU bandwidth quota per period), and `pids.max` (fork-bomb protection).
+3. **Inspecting kernel paths on Linux:** List a running container's 7 namespace links via `lsns -p <host-pid>` or `/proc/<host-pid>/ns/`, and check live cgroups v2 counters (`memory.current`, `cpu.stat`) under `/sys/fs/cgroup/`.
 
 </details>
 

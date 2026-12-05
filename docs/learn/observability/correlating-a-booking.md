@@ -1,6 +1,6 @@
 ---
 title: "Correlating a booking"
-description: "Triage a booking outage end-to-end across all three signals: Prometheus SLO spike -> Tempo failing/slow trace -> Loki logs via shared trace_id and request_id."
+description: "Understand Grafana's stateless query-proxy architecture, Provisioning-as-Code vs ClickOps, Exemplars vs derivedFields, and triage an outage across Metrics, Traces, and Logs."
 ---
 
 # Correlating a booking
@@ -8,6 +8,7 @@ description: "Triage a booking outage end-to-end across all three signals: Prome
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
+- Understand **Grafana's stateless query-proxy architecture** (**Data Sources** vs. **Dashboards** vs. **Explore**), **Provisioning-as-Code vs. ClickOps UI drift**, and what **Prometheus exemplars** are vs. Stage 6's `trace_id` links.
 - Run a complete 3-signal incident investigation: **Metrics** (*that* something broke & since when) → **Traces** (*which hop* failed or waited) → **Logs** (*why* in the service's own words).
 - Query Prometheus, Tempo, and Loki together on one failing/recovering booking (`slo-lab.sh` + `trace_id` + `request_id`).
 - Understand Grafana's built-in correlation links (`tracesToLogsV2` and Loki `derivedFields`), plus negative cases where a failure produces zero log lines.
@@ -23,6 +24,23 @@ Each telemetry signal sees only one slice of an outage:
 
 Together, **timestamp** links Metrics to Traces, and shared **`trace_id`** (plus **`request_id`** from `X-Request-ID`) links Traces straight to Logs.
 
+## How Grafana connects the three signals
+
+### Stateless query-proxy, views, and Provisioning-as-Code
+
+- **Stateless query-proxy:** Grafana stores **zero** metrics, logs, or traces of its own. It stores datasource definitions, dashboards, and query links, translating every panel or Explore tab into live HTTP queries against Prometheus, Loki, and Tempo on demand.
+- **Data Sources vs. Dashboards vs. Explore:**
+  - **Data Sources:** Query adapters (`prometheus`, `loki`, `tempo`) configured with cross-signal correlation metadata.
+  - **Dashboards:** Curated, recurring views for steady-state health and SLO burn tracking.
+  - **Explore:** Ad-hoc, unscripted workspace for pivoting between PromQL, TraceQL, and LogQL during an outage without editing saved dashboards.
+- **Provisioning-as-Code vs. ClickOps UI drift:** Stage 6 mounts dashboards and datasources declaratively from Git via ConfigMaps (`grafana/datasources.yaml`, `grafana/dashboards.yaml`). Making ad-hoc edits in the Grafana UI ("ClickOps") diverges from Git and gets overwritten on the next Helm upgrade or Pod restart.
+
+### What Prometheus exemplars are (and how Stage 6 pivots instead)
+
+In OpenMetrics/Prometheus, **exemplars** attach a sampled `trace_id` (plus timestamp and exact observed duration) directly onto a Histogram `_bucket` scrape observation. When enabled, Grafana plots clickable dots over a `p95`/`p99` latency spike so you can jump directly from a **Metric** graph to a slow **Trace** in Tempo.
+
+*(Stage 6 does **not** wire Prometheus exemplars. Instead, you pivot from Metrics to Traces by selecting the outage time window, and jump bidirectionally between Traces and Logs via `trace_id` using `derivedFields` and `tracesToLogsV2`.)*
+
 ## Walkthrough: 3-signal triage from metric alert to root log line
 
 ### Step 1 — Detect the burn with Metrics (or trigger `slo-lab.sh`)
@@ -30,27 +48,66 @@ Together, **timestamp** links Metrics to Traces, and shared **`trace_id`** (plus
 When `ApolloBookingErrorBudgetBurn` fires (or if you run `bash stages/stage6/scripts/slo-lab.sh`, which briefly scales `flight` to `0`, sends real bookings that fail `502`, and restores `flight`):
 
 ```bash
-# Confirm when and which status code spiked (requires port-forward to svc/prometheus 19090:9090)
+kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
+sleep 2
+
+# Confirm when and which status code spiked
 curl -sG localhost:19090/api/v1/query \
   --data-urlencode 'query=sum by (status) (rate(http_requests_total{service="booking"}[5m]))' | jq -r '.data.result[] | "\(.metric.status): \(.value[1])"'
 ```
 
 ### Step 2 — Pinpoint the failing hop with Traces (Tempo)
 
-Open **Grafana** at `https://grafana.apollo.local` (or `kubectl port-forward -n apollo-observability svc/grafana 13000:3000`, login `admin` / `apollo-admin`) → **Trace Viewer** (or **Explore → Tempo**) from that outage window, or query a known `TRACE_ID` via CLI:
+Open **Grafana** at `https://grafana.apollo.local` (or `kubectl port-forward -n apollo-observability svc/grafana 13000:3000`, login `admin` / `apollo-admin`) → **Trace Viewer** (or **Explore → Tempo**) from that outage window, or query a `TRACE_ID` via CLI:
 
 ```bash
-# Shows which services participated and span error flags (port-forward svc/tempo 13200:3100)
-curl -s localhost:13200/api/traces/$TRACE_ID | jq '.batches | length'
+kubectl port-forward -n apollo-observability svc/tempo 13200:3100 >/dev/null 2>&1 &
+sleep 2
+
+# Grab the latest booking trace ID (or set TRACE_ID="PASTE_TRACE_ID_HERE" from trace-test.sh)
+TRACE_ID=$(curl -sG localhost:13200/api/search --data-urlencode 'q={ resource.service.name="booking" }' | jq -r '.traces[0].traceID')
+echo "TRACE_ID=$TRACE_ID"
+curl -s "localhost:13200/api/traces/$TRACE_ID" | jq '.batches | length'
 ```
 
 Look for the red error span or long duration bar: did `identity` time out, did `flight` reject seats (`502`), or did `notification` fail *after* `201 Created`?
 
-### Step 3 — Pivot from `trace_id` to Logs (Loki)
+### Step 3 — Pivot between Loki logs (`View trace`) and Tempo spans (`Logs`)
 
-Inside Grafana Explore, clicking **Logs for this span** (`tracesToLogsV2`) jumps straight to Loki filtered by `trace_id`—or from the CLI (`port-forward svc/loki 13100:3100`):
+Grafana provisions two-way links between Loki and Tempo in `ConfigMap/grafana-datasources` (`grafana/datasources.yaml`):
+
+```yaml
+# grafana/datasources.yaml (trimmed)
+- name: Loki
+  uid: loki
+  jsonData:
+    derivedFields:
+      - name: TraceID
+        matcherRegex: '"trace_id"\s*:\s*"([0-9a-f]{32})"'
+        datasourceUid: tempo
+        url: '${__value.raw}'           # Escaped as $${__value.raw} in the Helm template
+        urlDisplayLabel: View trace
+- name: Tempo
+  uid: tempo
+  jsonData:
+    tracesToLogsV2:
+      datasourceUid: loki
+      spanStartTimeShift: '-2m'
+      spanEndTimeShift: '2m'
+      customQuery: true
+      query: '{service=~".+"} | json | trace_id="${__span.traceId}"'
+```
+
+Use either direction interactively in **Grafana Explore**:
+1. **Loki → Tempo (`derivedFields` / `View trace`):** Select **Loki**, run `{namespace="apollo-airlines-apps", service="booking"} | json | trace_id="<trace_id>"` (or `{service=~".+"} | json | request_id="<request_id>"`), expand a `booking` JSON log line, and click **View trace**—Grafana extracts the 32-hex `trace_id` via `matcherRegex` and opens the Tempo waterfall.
+2. **Tempo → Loki (`tracesToLogsV2` / `Logs for this span`):** From any Tempo span, click **Logs for this span** to run the `tracesToLogsV2` query across all services within `±2m` of the span.
+
+Or correlate directly from the CLI (using `TRACE_ID` from Step 2, or set `TRACE_ID="PASTE_TRACE_ID_HERE"`):
 
 ```bash
+kubectl port-forward -n apollo-observability svc/loki 13100:3100 >/dev/null 2>&1 &
+sleep 2
+
 curl -sG localhost:13100/loki/api/v1/query_range \
   --data-urlencode "query={namespace=\"apollo-airlines-apps\"} |= \"$TRACE_ID\"" \
   | jq -r '.data.result[] | "\(.stream.service): \(.values[0][1])"'

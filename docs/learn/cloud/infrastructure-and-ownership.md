@@ -26,6 +26,21 @@ Notice the dependency trap: Kubernetes controllers (**not** Terraform) create AW
 - If you run `terraform destroy` while Helm releases or `LoadBalancer` Services still exist, the AWS Load Balancer Controller holds network interfaces (`ENI`s) inside the VPC — so `terraform destroy` **blocks and fails**, leaving orphaned billable NAT Gateways, NLBs, and EBS disks behind.
 - **Rule:** Delete Kubernetes-owned Services/PVCs (via Helm uninstall / teardown script) **before** destroying Terraform-owned VPC infrastructure.
 
+### Read-only Terraform inspection (`stages/eks/terraform/`)
+
+Even without running `terraform apply` on the prototype, you can inspect formatting, module validity, and (against an initialized state) tracked resources and outputs read-only:
+
+```bash
+# Prototype inspection only — do not run apply/up.sh as a learner lifecycle
+terraform -chdir=stages/eks/terraform fmt -check -recursive
+terraform -chdir=stages/eks/terraform init -backend=false
+terraform -chdir=stages/eks/terraform validate
+
+# Read-only state/output inspection when a Terraform state exists:
+terraform -chdir=stages/eks/terraform state list
+terraform -chdir=stages/eks/terraform output
+```
+
 ## Workload & Human Identity on EKS
 
 - **Human/CI API access:** Managed through **EKS Access Entries** (mapping IAM users/roles cleanly to Kubernetes RBAC groups) instead of static `system:masters` certificates.

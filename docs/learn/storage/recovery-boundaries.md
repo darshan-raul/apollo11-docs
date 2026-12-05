@@ -22,20 +22,90 @@ Stage 3 PVCs make your database survive Pod restarts and deletions—but **persi
 | **Replication** | Zero/minimal data loss if a disk dies | **No** (single `local-path` directory on 1 node) |
 | **Tested off-cluster backup** | Recover from accidental `DELETE`, corruption, or cluster loss | **Partial** (in-cluster `pg-backup` dumps to a local PVC, **not** off-cluster yet) |
 
-## RPO and RTO in plain English
+## RPO, RTO, and logical (`pg_dump`) vs. physical (`pg_basebackup` + WAL) backups
 
-- **RPO (Recovery Point Objective — "how much data can we lose?"):** Daily `pg-backup` at `02:00` means up to **24 hours** of bookings can be lost if the disk dies at `01:59`. Redis `--appendfsync everysec` means up to **~1 second** of queued writes.
-- **RTO (Recovery Time Objective — "how fast are we back online?"):** Replacing `booking-db-0` takes seconds; restoring a multi-gigabyte SQL dump from scratch takes longer.
+- **RPO (Recovery Point Objective — "how much data can we lose?"):** Determined by how frequently committed changes leave the database disk.
+- **RTO (Recovery Time Objective — "how fast are we back online?"):** Determined by how long restoring those bytes and replaying logs takes.
+
+| Dimension | Logical backup (`pg_dump` — used in Stage 3) | Physical backup (`pg_basebackup` + continuous WAL archiving / PITR) |
+|---|---|---|
+| **What it captures** | SQL DDL + `INSERT`/`COPY` statements for one database at the instant the job starts | Raw binary cluster data files (`PGDATA` blocks) plus continuous **Write-Ahead Log (WAL)** segments shipped as transactions commit |
+| **RPO** | **Coarse schedule-interval:** daily `02:00` `CronJob` loses up to **24 hours** of bookings if disk dies at `01:59` (Redis `--appendfsync everysec` loses ~1s of queued writes) | **Near-zero / transaction-level:** Point-in-Time Recovery (PITR) replays WAL segments up to the last shipped transaction or exact second before an accidental `DROP TABLE` |
+| **RTO** | **Slow SQL replay:** must re-execute every `CREATE TABLE`, `INSERT`, and rebuild every index from scratch | **Fast block-level restore:** copies raw data blocks directly and replays only trailing WAL segments |
 
 ## Inspect Stage 3's `pg-backup` `CronJob`
 
-Look at `stages/stage3/k8s/jobs/pg-backup-cronjob.yaml` and inspect it on the cluster:
+Look at [`stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/pg-backup-cronjob.yaml) (trimmed excerpt):
 
-```bash
-kubectl get cronjob,pvc pg-backups -n apollo-airlines-apps
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pg-backup
+  namespace: apollo-airlines-apps
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: pg-backup
+          restartPolicy: OnFailure
+          containers:
+            - name: pg-backup
+              image: postgres:15-alpine
+              env:
+                - name: PGPASSWORD
+                  valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}}
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+                  for target in identity-db:identity flight-db:flight booking-db:booking; do
+                    host="${target%%:*}"; db="${target#*:}"
+                    tmpfile="/backups/${db}-${ts}.sql.tmp"; outfile="/backups/${db}-${ts}.sql.gz"
+                    pg_isready -h "$host" -p 5432 -U postgres
+                    pg_dump -h "$host" -U postgres -d "$db" -f "$tmpfile"
+                    gzip -c "$tmpfile" > "$outfile" && rm -f "$tmpfile"
+                  done
+              volumeMounts:
+                - {name: backup-storage, mountPath: /backups}
+          volumes:
+            - {name: backup-storage, persistentVolumeClaim: {claimName: pg-backups}}
 ```
 
-Every night at `0 2 * * *`, `CronJob/pg-backup` spawns a `Job` that runs `pg_dump` across `identity`, `flight`, and `booking` and saves `.sql.gz` files into the `pg-backups` `1Gi` `ReadWriteOnce` PVC.
+Inspect it on the cluster and trigger a manual backup run:
+
+```bash
+kubectl get cronjob/pg-backup pvc/pg-backups -n apollo-airlines-apps
+kubectl create job --from=cronjob/pg-backup pg-backup-manual -n apollo-airlines-apps
+kubectl wait --for=condition=Complete job/pg-backup-manual -n apollo-airlines-apps --timeout=120s
+kubectl logs job/pg-backup-manual -n apollo-airlines-apps
+kubectl delete job pg-backup-manual -n apollo-airlines-apps
+```
+
+Every night at `0 2 * * *`, `CronJob/pg-backup` spawns a `Job` that runs `pg_dump` across `identity`, `flight`, and `booking`, retains the last `5` dumps per database (and prunes dumps older than `7` days), and saves `.sql.gz` files into the `pg-backups` `1Gi` `ReadWriteOnce` PVC.
+
+## `pg_dump` formats & `.sql.gz` restore rehearsal
+
+| Format | Dump command | Restore command | When to use |
+|---|---|---|---|
+| **Plain SQL + gzip** (used by Stage 3) | `pg_dump -h identity-db -U postgres -d identity \| gzip > identity.sql.gz` | `gunzip -c identity.sql.gz \| psql -h identity-db -U postgres -d identity_restore_test -v ON_ERROR_STOP=1` | Human-readable SQL; streams directly into `psql` without `pg_restore` |
+| **Custom archive** (`-Fc`) | `pg_dump -Fc -h identity-db -U postgres -d identity -f identity.dump` | `pg_restore -h identity-db -U postgres -d identity_restore_test --clean --if-exists -j 2 identity.dump` | Compressed binary archive; supports parallel jobs (`-j`) and selective single-table restores (`-t`) |
+
+Rehearse restoring a real `.sql.gz` archive from `/backups` on `pvc/pg-backups` into a scratch database (`identity_restore_test`), verify row counts, and clean up (see the runnable Pod manifest in [Stage 3 · PostgreSQL operations](../../stage-3#postgresql-operations--backuprestore-rehearsal)):
+
+```bash
+# Inside a Pod mounting pvc/pg-backups at /backups (with PGPASSWORD from apollo-airlines-secrets):
+DUMP=$(ls -1t /backups/identity-*.sql.gz | head -n 1)
+psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE identity_restore_test;"
+gunzip -c "$DUMP" | psql -h identity-db -U postgres -d identity_restore_test -v ON_ERROR_STOP=1 >/dev/null
+psql -h identity-db -U postgres -d identity_restore_test -tAc "SELECT count(*) FROM users;"   # 2
+psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE identity_restore_test;"
+```
 
 **The honest limit of Stage 3 backups:** Notice `pg-backups` lives in the **exact same `apollo-airlines-apps` namespace** and on a `kind` worker node using `local-path`! If someone runs `kubectl delete ns apollo-airlines-apps` or loses that worker node, **both the databases and the `pg-backups` PVC are wiped together.** True disaster recovery requires shipping backups off-cluster (covered in Stage 9's cloud design) and regularly rehearsing a real restore into a clean database.
 

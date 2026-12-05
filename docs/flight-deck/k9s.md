@@ -191,8 +191,49 @@ kill "$PF_PID"
 ```text
 # Watch in k9s: old row transitions Running -> Terminating, new booking-<hash> enters ContainerCreating -> Running 1/1
 # Behavioral proof output:
-{"status":"ready"}
+{"status":"ok"}
 ```
+
+## Interactive operations (sandbox only)
+
+:::warning[Do not mutate live production contexts]
+Always verify the top-left `Context:` header before launching `k9s` without `--readonly`. Practice mutating keys only against `kind-apollo11-sandbox` (`k9s --context kind-apollo11-sandbox -n practice`).
+:::
+
+Launch `k9s` without `--readonly` on the throwaway sandbox from [Contexts and a second cluster](./contexts-and-clusters):
+
+```bash
+k9s --context kind-apollo11-sandbox -n practice
+```
+
+| View | Key | Action |
+|---|---|---|
+| `:deploy` | `s` | Scale `spec.replicas` on the selected Deployment (e.g. `2` → `3`) |
+| `:deploy` | `Ctrl-R` | Trigger a rolling restart (`kubectl rollout restart`) |
+| Any resource | `e` | Open live YAML in `$EDITOR` and apply on save |
+| `:pods` / any | `Ctrl-D` | Delete the selected object (prompts for confirmation) |
+| `:pods` | `s` | Open an interactive shell inside the container |
+
+## Configuration and troubleshooting
+
+Run `k9s info` to see the exact config, alias, plugin, and log paths on your host:
+
+```bash
+k9s info
+```
+
+```text
+Config:            ~/.config/k9s/config.yaml
+Plugins:           ~/.config/k9s/plugins.yaml
+Aliases:           ~/.config/k9s/aliases.yaml
+Logs:              ~/.local/state/k9s/k9s.log
+```
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `k9s` fails to start after `kind delete cluster` | `current-context` in `~/.kube/config` is unset or deleted | Pass `k9s --context kind-apollo11` or run `kubectl config use-context kind-apollo11` |
+| CPU and MEM columns show `n/a` | Metrics API is not installed yet in Stages 1–6 | Normal until Stage 7 installs `metrics-server` |
+| `:ctx` switch affects `kubectl` in other shells | `k9s` updated `current-context` in `~/.kube/config` | Re-check `kubectl config current-context` or isolate shells with `export KUBECONFIG=...` |
 
 ## Switch to the sandbox and Stage 2+ namespaces
 

@@ -1,6 +1,6 @@
 ---
 title: "Signals and metrics"
-description: "Deploy Stage 6, choose between metrics, logs, and traces, use counters/gauges/histograms, and avoid Prometheus label cardinality explosions."
+description: "Choose between metrics, logs, and traces, understand the Prometheus time-series model, all 4 metric types, cardinality math, TSDB internals, and deploy Stage 6."
 ---
 
 # Signals and metrics
@@ -8,22 +8,11 @@ description: "Deploy Stage 6, choose between metrics, logs, and traces, use coun
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- Deploy Stage 6 (`apollo-airlines-apps` + `apollo-observability`) onto `kind-apollo11`.
 - Know what **metrics**, **logs**, and **traces** each answer that the others cannot.
-- Understand **Counters**, **Gauges**, and **Histograms** (RED metrics).
-- Avoid the #1 Prometheus mistake: unbounded label cardinality (putting `booking_id` or `user_id` into metric labels).
+- Understand the **Prometheus time-series data model**, all **4 metric types** (Counter, Gauge, Histogram, Summary), and why Histogram buckets aggregate across Pods while Summary quantiles do not.
+- Avoid **cardinality explosion** (`2–4 KB` head-block RAM per series) and understand Prometheus **TSDB internals** (head block, WAL, 2h compaction, `remote_write` boundary).
+- Deploy Stage 6 (`apollo-airlines-apps` + `apollo-observability`) onto `kind-apollo11`.
 :::
-
-## Step 1: Tear down Stage 5 and deploy Stage 6
-
-From the `Apollo11` repo root (allow ~8 GB of free RAM for the full observability stack):
-
-```bash
-export KUBE_CONTEXT=kind-apollo11
-bash stages/stage5/scripts/teardown.sh
-bash stages/stage6/scripts/apply.sh --env dev --mode helm
-kubectl get pods -n apollo-observability
-```
 
 ## Three signals, three different questions
 
@@ -33,30 +22,65 @@ kubectl get pods -n apollo-observability
 | **Logs** | Discrete structured JSON events | *"What exact error message did `booking` print for that failure?"* | Loki (via Alloy) |
 | **Traces** | End-to-end waterfall of **one** request | *"Did that slow booking stall in `identity`, `flight`, or `booking-db`?"* | Tempo (via OTel Collector) |
 
-## Counters, Gauges, and Histograms (and why `c.FullPath()` matters)
+## Before you deploy: how Prometheus stores and classifies metrics
 
-In `stages/stage6/code/booking/main.go`, Apollo instruments every HTTP handler using two Prometheus metric types:
-- **Counter (`http_requests_total`):** Monotonically increasing total (query rate of change with `rate()`).
-- **Histogram (`http_request_duration_ms`):** Buckets request latencies so PromQL can compute `p50`/`p95`/`p99` percentiles across replicas.
-- *(**Gauge:** Point-in-time value that goes up and down, like `up` or active connections.)*
+### The Prometheus time-series data model
 
-Look at the critical guard in `booking/main.go`:
+Every Prometheus metric is a stream of timestamped `(timestamp_ms, float64)` samples identified by a unique combination of metric name and sorted key-value labels:
+
+```text
+metric_name{label="val", ...}  ->  (1733420000000, 42.0), (1733420030000, 47.0), ...
+```
+
+Internally, Prometheus stores the metric name as the special `__name__` label. Changing any single label value—such as `status="200"` vs. `status="502"`—creates a distinct time series with its own `(timestamp_ms, float64)` stream.
+
+### All four metric types (and Histogram vs. Summary)
+
+Prometheus client libraries expose four metric types:
+
+| Type | What it tracks | Behavior over time | How PromQL queries it |
+|---|---|---|---|
+| **Counter** | Cumulative totals (`http_requests_total`) | Monotonically increases; resets to `0` on Pod restart | `rate()` or `increase()` |
+| **Gauge** | Point-in-time snapshots (`up`, active connections) | Goes up and down arbitrarily | Read directly or via `avg_over_time()` |
+| **Histogram** | Request durations or sizes in pre-defined `le` buckets (`http_request_duration_ms`) | Exposes cumulative `_bucket`, `_sum`, and `_count` counters | `histogram_quantile(0.95, sum by (le, service) (rate(..._bucket[5m])))` |
+| **Summary** | Client-side sliding quantiles (e.g., `0.5`, `0.95`, `0.99`) plus `_sum` and `_count` | Computes exact percentiles inside each Pod | Read quantiles per instance only |
+
+**Why Stage 6 uses Histograms instead of Summaries:** A Summary calculates quantiles locally inside one Pod's memory. Because mathematical percentiles cannot be averaged or summed across instances (the average of three Pods' `p95` latencies is **not** the fleet `p95`), Summaries break as soon as a Deployment scales past one replica. Histograms emit raw cumulative bucket counts (`le="50"`, `le="100"`, …), which sum cleanly across every Pod before `histogram_quantile()` computes the fleet percentile on the Prometheus server.
+
+### Cardinality explosion mechanics (and `c.FullPath()`)
+
+In `stages/stage6/code/booking/main.go`, Apollo instruments every HTTP handler using a Counter and a Histogram guarded by route templates:
 
 ```go
 path := c.FullPath()    // "/api/bookings/:id" — NEVER c.Request.URL.Path ("/api/bookings/aa12...")
 httpRequestsTotal.WithLabelValues(service, c.Request.Method, path, status).Inc()
 ```
 
-Every unique combination of metric labels creates a separate time series in Prometheus. Using a raw booking ID or user ID as a metric label blows up into millions of series (**cardinality explosion**), crashing Prometheus out of memory. Put high-cardinality IDs (`request_id`, `trace_id`) in **logs and traces**, never in Prometheus labels.
+Every unique label combination becomes a separate time series that occupies roughly **2–4 KB of head-block RAM** in Prometheus before compaction. Total series count is the Cartesian product of all label values:
 
-## Under the hood (optional)
+- **Bounded labels:** `4 services × 4 methods × 10 route patterns × 5 status codes = 800` active series (~2–3 MB of RAM).
+- **Unbounded labels:** Adding `user_id` or `booking_id` across 100,000 users multiplies `800 × 100,000 = 80,000,000` series, exhausting cluster memory and OOMKilling Prometheus (`Exit 137`).
 
-<details>
-<summary>Under the hood (optional): Prometheus TSDB memory and Cartesian label math</summary>
+Keep metric labels bounded (`service`, `method`, route templates, `status`) and put high-cardinality IDs (`request_id`, `trace_id`, `booking_id`) in **logs and traces**. You can inspect live series counts via Prometheus's `/api/v1/status/tsdb` endpoint.
 
-Each active time series costs roughly 2–4 KB of head-block RAM in Prometheus's TSDB before compaction. A metric with `4 services × 4 methods × 10 route patterns × 5 status codes = 800` series is tiny; adding `user_id` across 100,000 users multiplies that to 80 million series and OOMKills Prometheus (`Exit 137`). You can inspect live series counts via `/api/v1/status/tsdb`.
+### Prometheus TSDB internals and single-node boundary
 
-</details>
+- **In-memory head block & WAL:** Newly scraped samples land in an in-memory **head block** (roughly 2 hours of active series) while simultaneously appending to an on-disk **Write-Ahead Log (WAL)** so uncommitted samples survive a Pod crash.
+- **Compaction & retention:** Every 2 hours, Prometheus compacts the head block into **immutable 2-hour disk blocks** and enforces time and size limits (`30d` retention on a `1Gi` PVC in Stage 6).
+- **Single-node boundary:** One Prometheus server scales vertically within a single node's RAM and disk. When you outgrow one node or need cross-cluster views and multi-year retention, Prometheus streams samples out via **`remote_write`** to distributed storage engines such as **Thanos** or **Grafana Mimir**.
+
+## Step 1: Tear down Stage 5 and deploy Stage 6
+
+From the `Apollo11` repo root (allow ~8 GB of free RAM for the full observability stack):
+
+```bash
+export KUBE_CONTEXT=kind-apollo11
+bash stages/stage5/scripts/teardown.sh --purge   # add --mode kustomize if needed, or use stages/stage5/argocd/scripts/teardown.sh --purge
+bash stages/stage6/scripts/apply.sh --env dev --mode helm
+kubectl get pods -n apollo-observability
+```
+
+Always pass `--purge` when tearing down Stage 5 so cluster-scoped resources without Helm ownership metadata (such as `PriorityClass` objects) are deleted cleanly instead of colliding with Stage 6's Helm install.
 
 ## Check your understanding
 
@@ -67,11 +91,21 @@ Each active time series costs roughly 2–4 KB of head-block RAM in Prometheus's
       question: "Why does booking/main.go record c.FullPath() (/api/bookings/:id) instead of the raw URL (/api/bookings/<uuid>) in http_requests_total?",
       options: [
         "Prometheus rejects UUID characters.",
-        "Each unique label value creates a separate time series; unbounded UUIDs cause a cardinality explosion and OOMKill Prometheus.",
+        "Each unique label value creates a separate time series (2–4 KB head RAM each); unbounded UUIDs cause a cardinality explosion and OOMKill Prometheus.",
         "c.FullPath() is faster to parse."
       ],
       answer: 1,
       explanation: "Keep metric labels bounded (route templates, status codes); put high-cardinality request and booking IDs in logs and traces."
+    },
+    {
+      question: "Why does Apollo measure request latency with a Prometheus Histogram instead of a Summary?",
+      options: [
+        "Client-side Summary quantiles cannot be mathematically aggregated across multiple Pods, whereas Histogram `le` buckets sum cleanly across replicas.",
+        "Summaries only measure integer seconds.",
+        "Prometheus drops Summary metrics during WAL compaction."
+      ],
+      answer: 0,
+      explanation: "You cannot average per-Pod percentiles into a fleet percentile; Histogram cumulative buckets sum across Pods before histogram_quantile() interpolates."
     },
     {
       question: "A passenger asks: 'Did my slow booking stall inside identity or flight?' Which signal answers that directly?",

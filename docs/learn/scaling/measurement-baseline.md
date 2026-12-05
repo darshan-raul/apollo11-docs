@@ -11,6 +11,39 @@ Through Stage 6, `search` forwards every `GET /api/search` call to `flight` and 
 
 Before tuning anything, lock every variable except one and record a repeatable **"before"** number.
 
+## How `metrics-server` and `k6` measure fairly
+
+### The `metrics-server` pipeline (no historical TSDB)
+
+Kubernetes autoscaling and `kubectl top` rely on a short-lived, in-memory pipeline rather than a time-series database:
+
+1. **`cAdvisor` (inside `kubelet`):** Reads container CPU and memory cgroup counters directly on each worker node.
+2. **`kubelet` Summary API (`/stats/summary`):** Exposes each node's latest container and Pod usage over HTTPS.
+3. **`metrics-server` (in-memory store):** Scrapes every node's `/stats/summary` every `15s` (`--metric-resolution=15s`) and keeps only the most recent sample window in RAM—never persisting historical series to disk or an external TSDB.
+4. **`kube-apiserver` (`v1beta1.metrics.k8s.io`):** Registers `metrics-server` as an aggregated API so `kubectl top` and HPA read live utilization via the standard Kubernetes API.
+
+Stage 6's Prometheus stores long-term history for Grafana dashboards and SLO alerts; `metrics-server` stays lightweight in memory so the control plane can poll current CPU/memory every 15 seconds. (In `kind`, `metrics-server` passes `--kubelet-insecure-tls` because kind kubelets serve self-signed certificates that omit node `InternalIP` SANs.)
+
+### Open-loop k6, coordinated omission, and why averages lie
+
+How a load generator schedules requests determines whether it reveals queueing cliffs or hides them:
+
+| Load model | k6 executor | Behavior when `search` slows down |
+|---|---|---|
+| **Closed-loop** | `constant-vus` | Each virtual user waits for a reply before sending the next request, automatically lowering throughput under saturation (**coordinated omission**). |
+| **Open-loop** | `constant-arrival-rate` (`search.js`), `ramping-arrival-rate` (`capacity.js`) | Launches requests on a fixed arrival schedule (`RATE` req/s) regardless of whether earlier replies returned; if queueing exceeds `maxVUs`, k6 records `dropped_iterations > 0`. |
+
+**Why averages lie:** If 95% of requests finish in `5 ms` and 5% stall for `800 ms` waiting on `flight-db`, the arithmetic mean (`avg`) looks healthy at ~`45 ms` even though 1 in 20 travelers waits nearly a second. Track `p(95)` and `p(99)` tail percentiles instead, and inspect `http_req_waiting` (Time To First Byte, TTFB) alongside `http_req_duration` to isolate server/DB processing time from response download time.
+
+### What makes `search.js` a fair baseline
+
+`stages/stage7/k6/search.js` controls four things one `curl` misses:
+
+- **Fixed arrival rate (open-loop):** Starts `50` requests/s for `2m` so queueing delay accumulates honestly instead of easing off like a closed-loop worker pool.
+- **Warmup excluded:** `setup()` hits the 6 seeded routes first so cold startup doesn't skew the 2-minute window.
+- **Payload assertions:** `checks: ['rate==1']` verifies every reply actually contains flight data (and `X-Cache` matches `EXPECT_CACHE`), so a fast error never looks like high speed.
+- **Local acceptance gate vs SLO:** `p(95)<200` ms is only a local experiment pass/fail gate — never treat laptop `kind` latency as a production capacity guarantee.
+
 ## Step 1: Deploy Stage 7 and verify `metrics-server`
 
 From the root of `Apollo11`, tear down Stage 6 cleanly so Stage 7 installs its updated `search` image and `metrics-server`, then deploy Stage 7 in `dev` mode (requires [k6](https://grafana.com/docs/k6/latest/) installed for Step 2):
@@ -21,10 +54,19 @@ bash stages/stage6/scripts/teardown.sh
 bash stages/stage7/scripts/apply.sh --env dev
 
 kubectl get deploy metrics-server -n kube-system
+kubectl get apiservice v1beta1.metrics.k8s.io
 kubectl top pods -n apollo-airlines-apps -l app=search
 ```
 
-Wait ~30 seconds if `kubectl top` says metrics are not available yet; `metrics-server` scrapes kubelets every `15s`.
+Wait ~30 seconds if `kubectl top` says metrics are not available yet; `metrics-server` scrapes kubelets every `15s`. If `kubectl top` or `search-hpa` still fails, inspect the aggregated API registration, logs, and container flags:
+
+```bash
+kubectl describe apiservice v1beta1.metrics.k8s.io
+kubectl logs -n kube-system deploy/metrics-server --tail=40
+kubectl get deploy metrics-server -n kube-system -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
+```
+
+`stages/stage7/helm/apollo11/bundles/metrics-server-install.yaml` sets `--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname`, `--metric-resolution=15s`, and `--kubelet-insecure-tls`.
 
 ## Step 2: Run the cache-off baseline
 
@@ -47,16 +89,31 @@ BASE_URL=http://localhost:18083 EXPECT_CACHE=off \
 kill $PF_PID 2>/dev/null || true
 ```
 
-If k6 exits non-zero because `p(95)<200` breached under uncached load, **keep that result** — failing a threshold on the baseline is data, not a broken lab.
+If k6 exits with code `99` because `p(95)<200` breached under uncached load, **keep that result** — exit code `99` means a threshold failed, which is baseline data, not a broken lab.
 
-## What makes `search.js` a fair baseline
+## Reading k6 stdout summary and environment knobs
 
-`stages/stage7/k6/search.js` controls four things one `curl` misses:
+k6 prints a summary table to stdout after each run and exits `0` on pass or `99` on any threshold breach:
 
-- **Fixed arrival rate (open-loop):** `constant-arrival-rate` starts `50` requests/s for `2m` whether earlier requests have finished or not. A naive loop ("send next request after reply") slows down when the server stalls, hiding queueing delay. If `search` backs up past `100` concurrent VUs, k6 records `dropped_iterations > 0`.
-- **Warmup excluded:** `setup()` hits the 6 seeded routes first so cold startup doesn't skew the 2-minute window.
-- **Payload assertions:** `checks: ['rate==1']` verifies every reply actually contains flight data (and `X-Cache` matches `EXPECT_CACHE`), so a fast error never looks like high speed.
-- **Local acceptance gate vs SLO:** `p(95)<200` is only a local experiment pass/fail gate — never treat laptop `kind` latency as a production capacity guarantee.
+| Output metric / field | What it tells you |
+|---|---|
+| `http_req_duration` (`avg`, `p(90)`, `p(95)`) | End-to-end HTTP request time (wait + response transfer); `search.js` and `capacity.js` gate on `p(95)<200` ms |
+| `http_req_waiting` | Time waiting for the first response byte (TTFB); isolates server/DB processing from body download |
+| `http_req_failed` | Fraction of HTTP/network errors; threshold is `rate<0.01` |
+| `iterations` | Total completed requests during the measured window (excluding `setup()`) |
+| `dropped_iterations` | Iterations k6 could not start at the target arrival rate because `maxVUs` saturated (`count==0` required) |
+| `vus` / `vus_max` | Active concurrent virtual users vs. the `maxVUs` cap (`100` in `search.js`, `200` in `capacity.js`) |
+
+Both Stage 7 k6 scripts read environment variables so you can adjust runs without editing JavaScript:
+
+| Script | Env var | Default | Purpose |
+|---|---|---|---|
+| `search.js` | `BASE_URL` | `https://search.apollo.local` | Target base URL (`http://localhost:18083` for `port-forward`) |
+| `search.js` | `RATE` / `DURATION` | `50` / `2m` | Constant arrival rate (`req/s`) and measured window |
+| `search.js` | `SEARCH_DATE` | Today (UTC `YYYY-MM-DD`) | Seeded flight date (`setup()` fails if no flights exist on that date) |
+| `search.js` | `EXPECT_CACHE` | `on` | `off` requires `cache_hit_rate == 0`; `on` requires `cache_hit_rate > 0.9` |
+| `capacity.js` | `BASE_URL` / `HOST_HEADER` | `https://search.apollo.local` / `search.apollo.local` | Target URL and HTTP `Host` header for Envoy Gateway routing |
+| `capacity.js` | `SEARCH_DATE` | Today (UTC `YYYY-MM-DD`) | Seeded date for the 14-minute `10→50→100→200→10 req/s` ramp |
 
 To restore `search-hpa` and `CACHE_ENABLED=true` after any experiment, run:
 
@@ -68,7 +125,7 @@ bash stages/stage7/scripts/apply.sh --env dev --skip-build
 <summary>Under the hood (optional): queueing knees and port-forward overhead</summary>
 
 1. **Queueing knees:** Once utilization passes roughly 70–80%, wait time rises nonlinearly with every extra request per second (Little's Law: $L = \lambda W$). That is why `constant-arrival-rate` reveals sudden tail-latency cliffs (`p(95)`, `p(99)`) while fixed-worker loops flatten out.
-2. **Port-forward ceiling:** `kubectl port-forward` tunnels TCP over a single SPDY/WebSocket stream through `kube-apiserver`. Keeping the same `port-forward` path across both `CACHE_ENABLED=false` and `CACHE_ENABLED=true` ensures tunnel overhead stays constant between runs; when you want to test the full Envoy Gateway + TLS edge path later, `stages/stage7/k6/capacity.js` hits `https://search.apollo.local` directly.
+2. **Port-forward ceiling:** `kubectl port-forward` tunnels TCP over a single SPDY/WebSocket stream through `kube-apiserver`. Keeping the same `port-forward` path across both `CACHE_ENABLED=false` and `CACHE_ENABLED=true` ensures tunnel overhead stays constant between runs; when you want to test the full Envoy Gateway + TLS edge path later, `stages/stage7/k6/capacity.js` hits `https://search.apollo.local` directly on Linux (or `BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local k6 run --insecure-skip-tls-verify` via Envoy `port-forward` on Docker Desktop because the self-signed cert lacks a `127.0.0.1` IP SAN — see [Normal-policy capacity](../../stage-7#normal-policy-capacity-and-cache-correctness)).
 
 </details>
 

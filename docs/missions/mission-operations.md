@@ -133,10 +133,10 @@ Follow the [Stage 6 walkthrough](../stage-6) from `Apollo11/stages/stage6`.
   title="Stage 6: Author Rules, Deploy Signals & Run Fault Drills"
   badge="AUTHOR + 212 CHECKS"
   directory="Apollo11"
-  command="bash learner-work/stage6/check.sh && bash stages/stage6/scripts/apply.sh --env dev --mode helm && bash stages/stage6/scripts/signals-lab.sh"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage6/check.sh && bash stages/stage6/scripts/apply.sh --env dev --mode helm && bash stages/stage6/scripts/verify.sh --mode helm --env dev && bash stages/stage6/scripts/trace-test.sh"
   environment="kind-apollo11 (apollo-airlines-apps + apollo-observability)"
   duration="40–45 min"
-  verify="check.sh passes, 5 ServiceMonitors UP, ordered metrics/logs/traces verified, and signals-lab.sh passes."
+  verify="check.sh passes, 5 ServiceMonitors UP, 212/212 verify checks pass, and trace-test.sh correlates Tempo spans with Loki logs."
   walkthroughTo="/docs/stage-6"
   walkthroughLabel="Open Stage 6 walkthrough →"
 />

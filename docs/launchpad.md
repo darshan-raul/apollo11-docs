@@ -69,6 +69,60 @@ day. Existing initialized volumes are not rewritten by changing `init.sql`.
 Database health checks and verification use the configured `POSTGRES_USER`.
 Use a disposable lab volume when comparing first-start seed behavior.
 
+## Warm-up: author a minimal 2-service `compose.yaml` from scratch
+
+Before running Apollo's ten-service stack, write and run a minimal two-service `compose.yaml` in `/tmp/hello-compose` so every keyword in `stages/launchpad/docker-compose.yml` is concrete:
+
+```bash
+mkdir -p /tmp/hello-compose && cd /tmp/hello-compose
+cat <<'EOF' > compose.yaml
+services:
+  db:
+    image: redis:7-alpine
+    volumes:
+      - hello-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 5
+    networks:
+      - hello-net
+
+  web:
+    image: nginx:1.27-alpine
+    ports:
+      - "18080:80"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - hello-net
+
+volumes:
+  hello-data:
+
+networks:
+  hello-net:
+    driver: bridge
+EOF
+
+docker compose up -d --wait
+docker compose ps
+curl -fsSI http://127.0.0.1:18080/ | head -n 1
+docker compose down -v
+cd - >/dev/null && rm -rf /tmp/hello-compose
+```
+
+```text
+NAME                  IMAGE               STATUS                   PORTS
+hello-compose-db-1    redis:7-alpine      Up ... (healthy)         6379/tcp
+hello-compose-web-1   nginx:1.27-alpine   Up ...                   0.0.0.0:18080->80/tcp
+HTTP/1.1 200 OK
+```
+
+Notice the four building blocks you just authored: a **named volume** (`hello-data`), a **`healthcheck`**, **`depends_on` with `condition: service_healthy`** so `web` waits for `db`, and a custom **bridge network** (`hello-net`). `docker compose down -v` removes the containers, network, and temporary `hello-data` volume cleanly.
+
 ## Walkthrough
 
 ### Step 1: Read one service end to end before starting anything

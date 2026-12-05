@@ -1,6 +1,6 @@
 ---
 title: "Logs"
-description: "Collect structured JSON logs with Grafana Alloy, keep high-cardinality trace_id out of Loki stream labels, and query fast with LogQL."
+description: "Understand Loki's label-index + compressed-chunk architecture vs Elasticsearch, keep trace_id out of stream labels, and query fast with LogQL."
 ---
 
 # Logs
@@ -8,17 +8,34 @@ description: "Collect structured JSON logs with Grafana Alloy, keep high-cardina
 *Stage 6 · Mission Operations*
 
 :::info[What you will build and learn]
-- See how **Grafana Alloy** (`DaemonSet`) collects container logs via `loki.source.kubernetes` into **Loki**.
-- Know the golden rule of Loki cardinality: put low-cardinality metadata (`namespace`, `app`) in **stream labels**, and high-cardinality IDs (`trace_id`, `request_id`) inside the **JSON log body**.
-- Write fast LogQL queries that filter raw text (`|= "<trace_id>"`) **before** parsing `| json`.
+- Contrast **Loki** (index only stream labels + compressed chunks) with **Elasticsearch** (full-text inverted index) and understand `TSDB v13` flush and compaction.
+- See how **Grafana Alloy** (`DaemonSet`) collects container logs via `loki.source.kubernetes` into **Loki** with stream labels `namespace`, `service`, `pod`, and `container`.
+- Know the golden rule of Loki cardinality: put low-cardinality metadata (`namespace`, `service`) in **stream labels**, and high-cardinality IDs (`trace_id`, `request_id`) inside the **JSON log body**.
+- Write fast LogQL queries using line filters (`|=`, `!=`, `|~`, `!~`), parsers (`| json`, `| logfmt`), parsed label filters, and log metric queries (`rate()`, `count_over_time()`).
+- Query Loki in **Grafana Explore**, via HTTP API (`/loki/api/v1/label/service/values`, `/loki/api/v1/query_range`), and debug missing logs via Alloy `:12345` and `pods/log` RBAC.
 :::
 
 `kubectl logs` only shows one Pod at a time and loses history when that Pod is deleted. Stage 6 runs a **Grafana Alloy `DaemonSet`** that streams every Apollo container's `stdout` JSON logs into **Loki** (`1Gi` PVC).
 
+## How Loki stores logs (vs. Elasticsearch)
+
+Traditional log stores like **Elasticsearch** build a **full-text inverted index** over every word in every log message. That makes arbitrary keyword queries fast, but the inverted index consumes large amounts of RAM and disk—often matching or exceeding the raw log volume.
+
+Loki takes the opposite design: **index only stream labels, and compress raw log lines into chunks**:
+
+| Concern | Elasticsearch | Grafana Loki (Stage 6) |
+|---|---|---|
+| **What gets indexed** | Every tokenized word in every log body | Only the stream label set (`namespace`, `service`, `pod`, `container`) |
+| **Storage layout** | Lucene inverted index + document store | **`TSDB v13`** label index (24h periods) + **compressed chunk blocks** (`1Gi` PVC) |
+| **Write path** | Parse, tokenize, and index on ingest | Buffer in **ingester memory** → flush immutable compressed chunks to block storage → **compactor** enforces retention |
+| **How search works** | Index lookup on any term | Label index narrows down matching streams → query-time parallel scan over compressed chunk bytes (`\|= "..."`) |
+
+**Why `namespace`, `service`, `pod`, and `container` stay labels while `trace_id` stays in JSON:** Because those four labels form a small, bounded set, Loki's `TSDB v13` index stays tiny and quickly narrows queries to the right chunks. Meanwhile, `trace_id`, `request_id`, and `message` stay inside the JSON line body where `|= "..."` scans compressed bytes at query time and `| json` extracts fields only for matching lines.
+
 ## The #1 Loki mistake: indexing `trace_id` as a stream label
 
-Just like Prometheus metrics, **Loki creates a separate log stream and index entry for every unique label combination**:
-- **Safe stream labels (small, fixed sets):** `namespace`, `app`, `container`, `node_name`.
+Just like Prometheus metrics, **Loki creates a separate log stream and index entry for every unique label combination**. In Stage 6 (`loki/alloy.yaml`), Alloy relabels `__meta_kubernetes_pod_label_app` to **`service`** and sets **only four stream labels** (`app` and `node_name` do not exist in Loki):
+- **Safe stream labels (small, fixed sets):** `namespace`, `service`, `pod`, `container`.
 - **Unsafe stream labels (millions of unique values):** `trace_id`, `request_id`, `user_id`, `booking_id`. Putting `trace_id` into Loki labels creates millions of tiny chunks and grinds Loki to a halt.
 
 Keep `trace_id` and `request_id` inside the JSON log line body—and query them fast with LogQL's line filter **before** JSON parsing:
@@ -27,27 +44,72 @@ Keep `trace_id` and `request_id` inside the JSON log line body—and query them 
 # FAST: filter raw bytes for the trace_id first, then parse matching JSON lines
 {namespace="apollo-airlines-apps"} |= "4bf92f3577b34da6a3ce929d0e0e4736" | json
 
-# All error logs across booking
-{namespace="apollo-airlines-apps", app="booking"} | json | level="ERROR"
+# All ERROR logs from booking (note: Alloy maps pod label app -> stream label service)
+{namespace="apollo-airlines-apps", service="booking"} | json | level="ERROR"
+
+# Negative & regex line filters (discard noisy health checks before parsing)
+{namespace="apollo-airlines-apps", service="booking"} != "/healthz" |~ "booking|flight" !~ "debug"
 ```
 
-## Check logs in Loki live
+## LogQL parsers, label filters, and log metric queries
+
+Once line filters narrow the stream, extract fields and turn logs into numbers:
+
+| Pattern | Example | When to use |
+|---|---|---|
+| **`\| json`** | `{namespace="apollo-airlines-apps", service="booking"} \| json \| level="ERROR"` | Apollo's 5 backends emit single-line JSON (`timestamp`, `level`, `service`, `request_id`, `trace_id`, `span_id`, `message`) |
+| **`\| logfmt`** | `{namespace="kube-system"} \| logfmt \| level="error"` | Containers emitting `key=value` text instead of JSON |
+| **`count_over_time()`** | `sum by (service) (count_over_time({namespace="apollo-airlines-apps"} \|= "ERROR" [5m]))` | Count matching log lines per service over 5 minutes |
+| **`rate()` on logs** | `sum by (service) (rate({namespace="apollo-airlines-apps"} \|= "ERROR" [5m]))` | Error-log lines per second per service |
+
+## Check logs in Grafana Explore and via Loki HTTP API
+
+- **Grafana Explore:** Port-forward Grafana (`kubectl port-forward -n apollo-observability svc/grafana 13000:3000`), open `http://localhost:13000`, click **Explore**, switch the datasource dropdown to **Loki**, and run `{namespace="apollo-airlines-apps", service="booking"} | json`. Expanding any log row shows the parsed fields (`trace_id`, `request_id`, `message`) and a **View trace** link into Tempo.
+- **Loki CLI (`svc/loki`):**
 
 ```bash
 kubectl get ds -n apollo-observability -l app.kubernetes.io/name=alloy
+kubectl port-forward -n apollo-observability svc/loki 13100:3100 >/dev/null 2>&1 &
+sleep 2
+
+# Confirm which service labels Loki actually has
+curl -s localhost:13100/loki/api/v1/label/service/values | jq -r '.data[]'
+# Expected: booking, flight, frontend, identity, notification, search
+
+# Fetch recent booking log lines (omitting start/end defaults to [now-1h, now])
+curl -sG localhost:13100/loki/api/v1/query_range \
+  --data-urlencode 'query={namespace="apollo-airlines-apps", service="booking"}' \
+  --data-urlencode 'limit=5' | jq -r '.data.result[].values[][1]'
 ```
 
+:::note[Loki `query_range` timestamps use nanoseconds]
+When `start` and `end` are omitted on `/loki/api/v1/query_range`, Loki defaults to `[now-1h, now]`. When you pass them explicitly, Loki accepts RFC3339 strings or **nanosecond** Unix epochs (unlike Prometheus's second-resolution timestamps):
+
+```bash
+START_NS="$(date -u -d '15 minutes ago' +%s)000000000"
+END_NS="$(date -u +%s)000000000"
+curl -sG localhost:13100/loki/api/v1/query_range \
+  --data-urlencode 'query={namespace="apollo-airlines-apps", service="booking"}' \
+  --data-urlencode "start=$START_NS" \
+  --data-urlencode "end=$END_NS" \
+  --data-urlencode 'limit=5' | jq -r '.data.result[].values[][1]'
+```
+:::
+
+### Debugging missing logs
+
+If a query returns zero streams, check the four collection stages in order:
+1. **Namespace regex in `alloy-config`:** Alloy keeps only Pods whose namespace matches `apollo-airlines-(.*-)?(apps|ui)`. Logs from `apollo-observability` or `kube-system` are excluded intentionally.
+2. **Pod `app` label:** Alloy maps `__meta_kubernetes_pod_label_app` to `service`. A Pod without `metadata.labels.app` won't appear under `service="..."`.
+3. **Alloy DaemonSet logs & `:12345` HTTP UI:**
+   ```bash
+   kubectl logs -n apollo-observability ds/alloy --tail=30
+   kubectl -n apollo-observability port-forward ds/alloy 12345:12345
+   # Open http://localhost:12345 to inspect loki.source.kubernetes and loki.write health
+   ```
+4. **`pods/log` RBAC:** Alloy tails logs via the Kubernetes API (`loki.source.kubernetes`). Verify `ClusterRole/apollo-observability` grants `get, list, watch` on `pods` and `pods/log` for `ServiceAccount/observability-stack`.
+
 *(You will inspect live correlated JSON log entries across `booking`, `identity`, `flight`, and `notification` in Grafana and via `scripts/trace-test.sh` in the [Stage 6 walkthrough](../../stage-6).)*
-
-## Under the hood (optional)
-
-<details>
-<summary>Under the hood (optional): Alloy pods/log collection and Loki TSDB v13 index</summary>
-
-1. **How Alloy collects without mounting `/var/log` host paths:** Stage 6's Alloy config (`loki.source.kubernetes`) uses `discovery.kubernetes` + `discovery.relabel` to read Pod logs through the Kubernetes API (`pods/log` subresource), requiring a ClusterRole with `pods/log` read access.
-2. **Loki storage:** Loki stores compressed log chunks paired with a lightweight TSDB v13 index (24h index periods) over low-cardinality stream labels, scanning matching chunk bytes quickly when you add `|= "..."` line filters.
-
-</details>
 
 ## Check your understanding
 
@@ -62,7 +124,7 @@ kubectl get ds -n apollo-observability -l app.kubernetes.io/name=alloy
         "JSON parsers cannot read labels."
       ],
       answer: 1,
-      explanation: "Keep Loki stream labels bounded (namespace, app) and put per-request IDs inside the log line."
+      explanation: "Keep Loki stream labels bounded (namespace, service, pod, container) and put per-request IDs inside the log line."
     },
     {
       question: "Between LogQL query A (`{namespace=\"apollo-airlines-apps\"} | json | trace_id=\"abc\"`) and B (`{namespace=\"apollo-airlines-apps\"} |= \"abc\" | json | trace_id=\"abc\"`), why is B much faster?",
