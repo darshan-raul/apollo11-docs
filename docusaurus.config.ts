@@ -90,13 +90,13 @@ const config: Config = {
     colorMode: {
       defaultMode: 'dark',
       disableSwitch: false,
-      respectPrefersColorScheme: true,
+      respectPrefersColorScheme: false,
     },
     navbar: {
       title: 'Apollo 11',
       items: [
         {to: '/docs', label: 'Flight Plan', position: 'left'},
-        {to: '/docs/start/prerequisites', label: 'Start Learning', position: 'left'},
+        {to: '/docs/start/prerequisites', label: 'Start Here', position: 'left'},
         {
           type: 'dropdown',
           label: 'Mission Stages',

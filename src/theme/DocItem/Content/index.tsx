@@ -14,6 +14,7 @@ export default function DocItemContentWrapper(props: Props): ReactNode {
   const {isCompleted, toggleLesson} = useLessonProgress();
   const normalizedPath = normalizeDocPath(metadata.permalink);
   const isOverviewPage = normalizedPath === '/docs';
+  const isLearnPage = normalizedPath.startsWith('/docs/learn/');
   const done = isCompleted(normalizedPath);
 
   const customStage =
@@ -38,7 +39,13 @@ export default function DocItemContentWrapper(props: Props): ReactNode {
           minutes={customMinutes}
         />
       )}
-      <OriginalDocItemContent {...props} />
+      {isLearnPage ? (
+        <div className="apollo-learn-doc">
+          <OriginalDocItemContent {...props} />
+        </div>
+      ) : (
+        <OriginalDocItemContent {...props} />
+      )}
       {!isOverviewPage && (
         <div className={styles.bottomBar}>
           <button

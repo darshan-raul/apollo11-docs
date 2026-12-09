@@ -13,7 +13,7 @@ const sidebars: SidebarsConfig = {
       ],
     },
     {
-      type: 'category', label: 'Launchpad · Containers', collapsed: false,
+      type: 'category', label: 'Launchpad · Containers', collapsed: true,
       items: [
         'missions/launchpad',
         'learn/containers/process-image-container',

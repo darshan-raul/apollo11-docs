@@ -75,9 +75,14 @@
   transition: all 0.15s ease;
 }
 
-.ctrlBtn:hover {
+.ctrlBtn:hover:not(:disabled) {
   border-color: var(--apollo-accent);
   color: var(--apollo-accent);
+}
+
+.ctrlBtn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .ctrlPrimary {
@@ -86,10 +91,15 @@
   color: #ffffff;
 }
 
-.ctrlPrimary:hover {
+.ctrlPrimary:hover:not(:disabled) {
   background: var(--apollo-accent-hover);
   border-color: var(--apollo-accent-hover);
   color: #ffffff;
+}
+
+.ctrlPrimary:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .svgStage {

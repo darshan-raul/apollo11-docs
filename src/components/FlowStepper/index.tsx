@@ -127,6 +127,8 @@ export default function FlowStepper({
   const [playing, setPlaying] = useState(false);
 
   const currentStep = steps[stepIndex] ?? steps[0];
+  const isFirst = stepIndex <= 0;
+  const isLast = stepIndex >= steps.length - 1;
 
   useEffect(() => {
     if (!playing || steps.length <= 1) {
@@ -416,9 +418,10 @@ export default function FlowStepper({
           <button
             type="button"
             className={styles.ctrlBtn}
+            disabled={isFirst}
             onClick={() => {
               setPlaying(false);
-              setStepIndex((prev) => (prev - 1 + steps.length) % steps.length);
+              setStepIndex((prev) => Math.max(0, prev - 1));
             }}
             aria-label="Previous step">
             ← Prev
@@ -433,9 +436,10 @@ export default function FlowStepper({
           <button
             type="button"
             className={`${styles.ctrlBtn} ${styles.ctrlPrimary}`}
+            disabled={isLast}
             onClick={() => {
               setPlaying(false);
-              setStepIndex((prev) => (prev + 1) % steps.length);
+              setStepIndex((prev) => Math.min(steps.length - 1, prev + 1));
             }}
             aria-label="Next step">
             Next →

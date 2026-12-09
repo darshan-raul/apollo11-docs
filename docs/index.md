@@ -9,9 +9,21 @@ import ToolMap from '@site/src/components/ToolMap';
 
 # Apollo11: the learner's flight plan
 
+<div className="apollo-overview-banner">
+
 ![Apollo11 banner: a Kubernetes astronaut and a Helm robot floating in a space station cupola above Earth](./images/apollo11-banner.webp)
 
-<FlightPlanHub />
+</div>
+
+<FlightPlanHub section="hero" />
+
+## Start here · Mission onboarding
+
+<FlightPlanHub section="onboarding" />
+
+## Choose your stage
+
+<FlightPlanHub section="stages" />
 
 ## The toolkit
 

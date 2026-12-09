@@ -1,3 +1,4 @@
+import React from 'react';
 import MDXComponents from '@theme-original/MDXComponents';
 import LabCard from '@site/src/components/LabCard';
 import TerminalOutput from '@site/src/components/TerminalOutput';
@@ -22,6 +23,11 @@ import ServiceMonitorViz from '@site/src/components/ServiceMonitorViz';
 
 export default {
   ...MDXComponents,
+  table: (props: React.ComponentProps<'table'>) => (
+    <div className="apollo-table-wrap">
+      <table {...props} />
+    </div>
+  ),
   LabCard,
   TerminalOutput,
   KnowledgeCheck,

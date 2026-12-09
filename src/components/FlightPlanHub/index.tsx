@@ -19,138 +19,164 @@ const ONBOARDING_LINKS = [
   {step: '5', title: 'Prepare your launchpad', meta: 'Local cluster setup', to: '/docs/labs/setup'},
 ];
 
-export default function FlightPlanHub(): React.JSX.Element {
+export interface FlightPlanHubProps {
+  section?: 'all' | 'hero' | 'onboarding' | 'stages';
+}
+
+export default function FlightPlanHub({
+  section = 'all',
+}: FlightPlanHubProps): React.JSX.Element {
   const {totalDone, totalLessons, getStageStats} = useLessonProgress();
   const pct = totalLessons > 0 ? Math.round((totalDone / totalLessons) * 100) : 0;
 
+  const showHero = section === 'all' || section === 'hero';
+  const showOnboarding = section === 'all' || section === 'onboarding';
+  const showStages = section === 'all' || section === 'stages';
+
   return (
-    <div className={styles.hub}>
-      <section className={styles.heroCard}>
-        <div className={styles.heroTop}>
-          <div>
-            <p className={styles.eyebrow}>
-              APOLLO11 KUBERNETES COURSE · FREE &amp; OPEN SOURCE
-            </p>
-            <h2 className={styles.heroTitle}>
-              Take one real airline from Docker Compose to production-shaped Kubernetes
-            </h2>
-            <p className={styles.heroLead}>
-              Every stage solves a real operational bottleneck in the 10-component{' '}
-              <strong>Apollo Airlines</strong> platform. Read concepts alongside runnable{' '}
-              <code>kind</code> labs, fault drills, and verification scripts—or follow as a pure
-              architectural study track.
-            </p>
-          </div>
-          <div className={styles.progressBox}>
-            <div className={styles.progressHeader}>
-              <span>Course progress</span>
-              <strong>
-                {totalDone} / {totalLessons} read
-              </strong>
+    <div className={section === 'all' ? styles.hub : styles.hubSection}>
+      {showHero && (
+        <section className={styles.heroCard}>
+          <div className={styles.heroTop}>
+            <div>
+              <p className={styles.eyebrow}>
+                APOLLO11 KUBERNETES COURSE · FREE &amp; OPEN SOURCE
+              </p>
+              <h2 className={styles.heroTitle}>
+                Take one real airline from Docker Compose to production-shaped Kubernetes
+              </h2>
+              <p className={styles.heroLead}>
+                Every stage solves a real operational bottleneck in the 10-component{' '}
+                <strong>Apollo Airlines</strong> platform. Read concepts alongside runnable{' '}
+                <code>kind</code> labs, fault drills, and verification scripts—or follow as a pure
+                architectural study track.
+              </p>
             </div>
-            <div className={styles.progressTrack} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-              <div className={styles.progressFill} style={{width: `${pct}%`}} />
-            </div>
-            <span className={styles.progressHint}>Saved locally in your browser</span>
-          </div>
-        </div>
-
-        <div className={styles.trustRow}>
-          <span className={styles.trustPill}>Launchpad → Stage 7 runnable today</span>
-          <span className={styles.trustPill}>10-component Go, Python &amp; React app</span>
-          <span className={styles.trustPill}>Fault-injection &amp; recovery drills</span>
-          <Link className={styles.trustLink} to="/docs/status">
-            View live verification status →
-          </Link>
-        </div>
-
-        <div className={styles.loopGrid}>
-          {LOOP_STEPS.map((item) => (
-            <div key={item.step} className={styles.loopStep}>
-              <span className={styles.loopNum}>{item.step}</span>
-              <div>
-                <div className={styles.loopName}>{item.name}</div>
-                <div className={styles.loopDetail}>{item.detail}</div>
+            <div className={styles.progressBox}>
+              <div className={styles.progressHeader}>
+                <span>Course progress</span>
+                <strong>
+                  {totalDone} / {totalLessons} read
+                </strong>
               </div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h3>Start here · Mission onboarding</h3>
-          <span>5 short primers before Launchpad</span>
-        </div>
-        <div className={styles.onboardingGrid}>
-          {ONBOARDING_LINKS.map((item) => (
-            <Link key={item.to} to={item.to} className={styles.onboardingCard}>
-              <span className={styles.onboardingStep}>{item.step}</span>
-              <div>
-                <div className={styles.onboardingTitle}>{item.title}</div>
-                <div className={styles.onboardingMeta}>{item.meta}</div>
+              <div className={styles.progressTrack} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                <div className={styles.progressFill} style={{width: `${pct}%`}} />
               </div>
+              <span className={styles.progressHint}>Saved locally in your browser</span>
+            </div>
+          </div>
+
+          <div className={styles.trustRow}>
+            <span className={styles.trustPill}>Launchpad → Stage 7 runnable today</span>
+            <span className={styles.trustPill}>10-component Go, Python &amp; React app</span>
+            <span className={styles.trustPill}>Fault-injection &amp; recovery drills</span>
+            <Link className={styles.trustLink} to="/docs/status">
+              View live verification status →
             </Link>
-          ))}
-        </div>
-      </section>
+          </div>
 
-      <section className={styles.section}>
-        <div className={styles.sectionHeader}>
-          <h3>Choose your stage</h3>
-          <span>11 progressive stages · Launchpad through Cloud Capstone</span>
-        </div>
-        <div className={styles.stageGrid}>
-          {COURSE_STAGES.map((stage) => {
-            const {done, total} = getStageStats(stage.id);
-            const statusClass =
-              stage.status === 'runnable'
-                ? styles.statusRunnable
-                : stage.status === 'partial'
-                  ? styles.statusPartial
-                  : styles.statusPlanned;
-
-            return (
-              <article key={stage.id} className={styles.stageCard}>
-                <div className={styles.stageCardTop}>
-                  <span className={styles.stageBadge}>{stage.badge}</span>
-                  <span className={`${styles.statusBadge} ${statusClass}`}>
-                    {stage.statusText}
-                  </span>
-                  <span className={styles.stageCount}>
-                    {done}/{total} read
-                  </span>
+          <div className={styles.loopGrid}>
+            {LOOP_STEPS.map((item) => (
+              <div key={item.step} className={styles.loopStep}>
+                <span className={styles.loopNum}>{item.step}</span>
+                <div>
+                  <div className={styles.loopName}>{item.name}</div>
+                  <div className={styles.loopDetail}>{item.detail}</div>
                 </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
-                <h4 className={styles.stageTitle}>
-                  <Link to={stage.briefingHref}>{stage.title}</Link>
-                </h4>
-                <p className={styles.stageQuestion}>“{stage.question}”</p>
-                <p className={styles.stageSummary}>{stage.summary}</p>
+      {showOnboarding && (
+        <section className={styles.section}>
+          {section === 'all' ? (
+            <div className={styles.sectionHeader}>
+              <h3>Start here · Mission onboarding</h3>
+              <span>5 short primers before Launchpad</span>
+            </div>
+          ) : (
+            <p className={styles.sectionSubtitle}>5 short primers before Launchpad</p>
+          )}
+          <div className={styles.onboardingGrid}>
+            {ONBOARDING_LINKS.map((item) => (
+              <Link key={item.to} to={item.to} className={styles.onboardingCard}>
+                <span className={styles.onboardingStep}>{item.step}</span>
+                <div>
+                  <div className={styles.onboardingTitle}>{item.title}</div>
+                  <div className={styles.onboardingMeta}>{item.meta}</div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
 
-                <div className={styles.toolChips}>
-                  {stage.tools.map((tool) => (
-                    <span key={tool} className={styles.toolChip}>
-                      {tool}
+      {showStages && (
+        <section className={styles.section}>
+          {section === 'all' ? (
+            <div className={styles.sectionHeader}>
+              <h3>Choose your stage</h3>
+              <span>11 progressive stages · Launchpad through Cloud Capstone</span>
+            </div>
+          ) : (
+            <p className={styles.sectionSubtitle}>
+              11 progressive stages · Launchpad through Cloud Capstone
+            </p>
+          )}
+          <div className={styles.stageGrid}>
+            {COURSE_STAGES.map((stage) => {
+              const {done, total} = getStageStats(stage.id);
+              const statusClass =
+                stage.status === 'runnable'
+                  ? styles.statusRunnable
+                  : stage.status === 'partial'
+                    ? styles.statusPartial
+                    : styles.statusPlanned;
+
+              return (
+                <article key={stage.id} className={styles.stageCard}>
+                  <div className={styles.stageCardTop}>
+                    <span className={styles.stageBadge}>{stage.badge}</span>
+                    <span className={`${styles.statusBadge} ${statusClass}`}>
+                      {stage.statusText}
                     </span>
-                  ))}
-                </div>
+                    <span className={styles.stageCount}>
+                      {done}/{total} read
+                    </span>
+                  </div>
 
-                <div className={styles.stageLinks}>
-                  <Link to={stage.briefingHref} className={styles.primaryStageLink}>
-                    Mission briefing →
-                  </Link>
-                  {stage.walkthroughHref && (
-                    <Link to={stage.walkthroughHref} className={styles.secondaryStageLink}>
-                      {stage.walkthroughLabel ?? 'Walkthrough'}
+                  <h4 className={styles.stageTitle}>
+                    <Link to={stage.briefingHref}>{stage.title}</Link>
+                  </h4>
+                  <p className={styles.stageQuestion}>“{stage.question}”</p>
+                  <p className={styles.stageSummary}>{stage.summary}</p>
+
+                  <div className={styles.toolChips}>
+                    {stage.tools.map((tool) => (
+                      <span key={tool} className={styles.toolChip}>
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
+
+                  <div className={styles.stageLinks}>
+                    <Link to={stage.briefingHref} className={styles.primaryStageLink}>
+                      Mission briefing →
                     </Link>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
+                    {stage.walkthroughHref && (
+                      <Link to={stage.walkthroughHref} className={styles.secondaryStageLink}>
+                        {stage.walkthroughLabel ?? 'Walkthrough'}
+                      </Link>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

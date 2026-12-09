@@ -7,16 +7,20 @@ description: "Prerequisites, the two-repository layout (apollo11-docs and Apollo
 # Before you board
 
 :::info[What you will learn]
-- Verify whether your terminal and HTTP prerequisites are sufficient to start.
-- Distinguish what `apollo11-docs` contains from what the `Apollo11` lab repository contains (`stages/` and `learner-work/`).
-- Install Docker separately from `mise.toml`, verify all toolchain binaries with `./prep.sh --verify`, and check your host access path before Stage 2.
+- Confirm the minimal background required before starting (just basic terminal commands and HTTP).
+- Understand the two-repository split (`apollo11-docs` for reading vs. `Apollo11` for running labs).
+- Follow a simple 3-step setup if you want to run the hands-on `kind` labs (optional if you are reading only).
 :::
 
 ## Assumed knowledge
 
-- Run commands in a terminal; use `cd`, `ls`, `cat`.
-- A browser sends HTTP requests to a server.
+- Run commands in a terminal (`cd`, `ls`, `cat`).
+- Know that a browser sends HTTP requests to a server.
 - Nothing else. Containers, YAML, DNS, storage, and signals are taught when needed.
+
+:::tip[Just reading?]
+You don't need Docker or any local setup to read the concepts and walkthroughs — skip straight to [How this course works](./how-to-use-this-course).
+:::
 
 ## Two repositories
 
@@ -27,16 +31,24 @@ description: "Prerequisites, the two-repository layout (apollo11-docs and Apollo
 
 ## Setup for the hands-on route
 
-Follow [Prepare your launchpad](../labs/setup#prepare-the-verified-workspace)
-for the canonical clone → pinned checkout → bootstrap → verification sequence.
+Three steps get your machine ready to run Launchpad through Stage 7:
 
-- **Install Docker first:** `mise.toml` explicitly excludes Docker because Docker requires a daemon. Install Docker Engine (Linux) or Docker Desktop (macOS / Windows + WSL2) with Compose v2, and confirm `docker ps` succeeds before running `./prep.sh`.
+1. **Install Docker:** Install Docker Engine (Linux) or Docker Desktop (macOS / Windows + WSL2) with Compose v2, and confirm `docker ps` succeeds.
+2. **Clone `Apollo11` and verify tools:** Follow [Prepare your launchpad](../labs/setup#prepare-the-verified-workspace) to check out the pinned course revision and run `./prep.sh --verify` from the `Apollo11` repo root.
+3. **Check host access before Stage 2:** Review [Local Gateway access](../labs/local-access) — Docker Desktop routes to `kind` differently from native Linux.
+
+<details>
+<summary>Toolchain details (`mise.toml` binaries &amp; repo layout)</summary>
+
+- **Why Docker is separate:** `mise.toml` explicitly excludes Docker because Docker requires a daemon. Confirm `docker ps` succeeds before running `./prep.sh`.
 - **Toolchain pins in `mise.toml`:** `mise.toml` installs 12 cluster/CLI tools at `latest` (`kubectl`, `kind`, `helm`, `jq`, `kustomize`, `k9s`, `argocd`, `k6`, `trivy`, `task`, `k3d`, `minikube`) and **4 pinned CI/validation tools** (`go = "1.27.3"`, `promtool = "3.15.0"`, `shellcheck = "0.11.0"`, `yq = "4.54.1"`). Optional `awscli` and `terraform` are commented out.
 - **Verify every dependency:** Run `./prep.sh --verify` from the `Apollo11` repo root to check `git`, `curl`, `docker`, `docker compose version`, `docker ps`, and every binary in `mise.toml`.
 - **Working directories:** Run every walkthrough from the `Apollo11` repo root. Stage manifests and scripts live under `stages/`, while hands-on YAML authoring labs (`stage1`, `stage3`–`stage7`) and `EVIDENCE_TEMPLATE.md` live under `learner-work/`.
-- **Host access boundary:** Check the [host access boundary](../labs/local-access) before Stage 2: Docker Desktop needs a different route to the Gateway than native Linux.
 
-## Optional glass-box lab CLI (`apollo`)
+</details>
+
+<details>
+<summary>Optional: `apollo` helper CLI (advanced / requires `main`)</summary>
 
 Prefer one command for host checks, workspace syncing, multi-node `kind` lifecycle, and clean stage transitions while still seeing every real `git`, `kind`, and stage script invocation? Install `apollo` from the `Apollo11` repo.
 
@@ -76,6 +88,8 @@ What `apollo` does **not** do for Launchpad (as of `6cf135f`):
 | `apollo stage up launchpad` / `stage switch launchpad` | Fails with "does not yet have an automated apply script". Run `docker compose up --build --wait -d` in `stages/launchpad` |
 | `apollo stage switch <stage>` from Launchpad | Does not stop the Compose stack. Run `docker compose down` in `stages/launchpad` first |
 | `apollo stage verify launchpad` | Works: it runs `stages/launchpad/scripts/verify.sh` |
+
+</details>
 
 ## Learning loop used throughout
 
