@@ -108,7 +108,7 @@ kubectl get svc -n apollo-airlines-apps        # all ClusterIP
 - **What a namespace is:** a boundary for names. Two objects can share a name if they live in different namespaces. Quotas, RBAC and NetworkPolicies are also set per namespace.
 - **Why split here:** the UI and the backends have different owners, different risks and (from Stage 8) different network rules. A namespace is the cheapest boundary to draw early.
 - **Why two copies of config:** a Pod can only read ConfigMaps and Secrets from its own namespace. That restriction is the point: the UI namespace never holds `POSTGRES_PASSWORD`.
-- **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (There is no `k8s/networkpolicies/` folder in Stage 2; `NetworkPolicy` enforcement is deferred to Stage 8 with Calico because kind's `kindnet` CNI does not enforce `NetworkPolicy`.)
+- **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (There is no `k8s/networkpolicies/` folder in Stage 2, so no traffic between Pods is restricted. Policy is deliberately deferred to Stage 8, which installs Calico. Whether the default `kindnet` CNI enforces a `NetworkPolicy` depends on your kind release; see [Pod networks and CNI](./learn/networking/pod-network-and-cni#networkpolicy-on-kind).)
 
 ### Step 3: Substage 1, find services by name across namespaces
 
@@ -224,7 +224,7 @@ spec:
 ```
 
 - **What happens:** every request arrives at the same port. Traefik reads the `Host` header and picks the Service. `identity/flight/booking/search` return `200`. `nonexistent` returns `404`.
-- **Reading a 404 vs a 503:** the 404 is Traefik's own reply: no rule matched, no backend was contacted. If a rule matches but its Service has no ready Pods, you get `503` instead. 404 means "routing", 5xx means "routing worked, backend didn't".
+- **Reading a 404 from Traefik:** the 404 is Traefik's own reply: no backend was contacted. It has two causes. Either no rule matched the host, or the matching Service has **no ready endpoints**. Traefik's Ingress provider drops such backends by default (`allowEmptyServices: false`), so they look like unknown hosts. With `--providers.kubernetesingress.allowEmptyServices=true`, the second case returns `503` instead. Stage 2's DaemonSet does not set that flag, so check the EndpointSlice whenever Traefik says 404 for a host that has an Ingress. Envoy Gateway (substage 5) keeps the two cases apart: `404` for no route, `503` for no ready endpoints.
 - **TLS:** [`generate-certs.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh) makes one self-signed `*.apollo.local` certificate and stores it as `apollo-tls-secret` in **both** namespaces, because each Ingress can only reference a Secret in its own namespace. Traefik decrypts at the edge and talks plain HTTP to the Pods. This is **TLS termination**.
 - **Default certificate fallback (dual-namespace caveat):** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection—it serves `TRAEFIK DEFAULT CERT` instead. Because Traefik pools certificates across namespaces, triggering that fallback in an observation run requires deleting `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`; deleting only one copy leaves `*.apollo.local` active. `curl -k` hides the fallback, so inspect the issuer line (`subject:` / `issuer:`):
   ```bash
@@ -453,16 +453,22 @@ Work along the request path: name → Service → endpoints → edge address →
 | You see | Likely cause | First command |
 |---|---|---|
 | `could not resolve host` / `NXDOMAIN` | Short name used from another namespace | `kubectl exec -n apollo-airlines-ui curl-client -- nslookup <svc>.apollo-airlines-apps` |
-| Timeout or refused to a Service, Pods `Running` | No ready endpoints (selector, `targetPort`, or a failing dependency) | `kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=<svc>` |
+| Instant `connection refused` to a ClusterIP, Pods `Running` | No ready endpoints (selector or a failing dependency): kube-proxy (`iptables` mode) installs a `REJECT` rule | `kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=<svc>` |
+| Refused/empty reply while endpoints are ready | `targetPort` does not match the container port | `kubectl get svc <svc> -n <ns> -o yaml` vs. the Deployment's `containerPort` |
+| Timeout to an IP that `kubectl get svc` shows | L2 announcement missing (no `L2Advertisement`), wrong network, or Docker Desktop host | `kubectl get l2advertisement -n metallb-system`; `curl` from `apollo11-control-plane` |
+| `nslookup` times out (not NXDOMAIN) | CoreDNS down or unreachable | `kubectl get pods -n kube-system -l k8s-app=kube-dns` |
 | Works in the cluster, not from the laptop | Port not in kind's mappings, or LB IP not routable from host | `kubectl get svc -A`, `docker ps` ports, then `curl` from `apollo11-control-plane` |
 | `EXTERNAL-IP <pending>` | No MetalLB controller, no pool, or address outside the pool | `kubectl describe svc <svc>` → Events; `kubectl get ipaddresspool -n metallb-system` |
-| `404` from the proxy | No route matches the `Host` header | `kubectl get ingress -A` / `kubectl get httproute -A` |
-| `5xx` from the proxy | Route matched, backend wrong or has no ready Pods | `kubectl describe httproute <name> -n <ns>` → conditions |
+| `404` from Traefik | No Ingress matches the `Host`, wrong `ingressClassName`, **or** the backend has no ready endpoints | `kubectl get ingress -A`; EndpointSlice of the backend |
+| `404` from Envoy | No `HTTPRoute` matches host and path (access-log flag `NR`) | `kubectl get httproute -A` |
+| `503` from Envoy | Route matched, backend has no ready Pods (flag `UH`) | EndpointSlice of the backend |
+| `500` from Envoy | Route attached but the backend ref is unresolved (wrong port, missing `ReferenceGrant`) | `kubectl describe httproute <name> -n <ns>` → conditions |
+| HTTPRoute has empty `status` | `parentRefs` names no Gateway this controller owns (typo, missing `namespace`) | `kubectl get gateway -A` |
 | Route `Accepted=False` | Listener's `allowedRoutes` rejects its namespace | `kubectl get httproute <name> -n <ns> -o yaml` → `status.parents` |
 | Route `ResolvedRefs=False` | Wrong Service name/port, or missing `ReferenceGrant` | Same as above; check `reason` |
 | TLS error, or issuer `TRAEFIK DEFAULT CERT` | Certificate Secret missing, or stale CA on your side | Gateway listener conditions; `curl -v` issuer line |
 
-More in the [troubleshooting page](./troubleshooting).
+More in the [troubleshooting page](./troubleshooting). To practise each row yourself (new hosts, TLS, route-attachment failures, Envoy logs, MetalLB, CoreDNS), use [Operate the edge](./operate/ingress-and-gateway) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services).
 
 ## What this stage does not solve yet
 
@@ -507,7 +513,7 @@ The kind cluster stays. Stage 3 installs its own copy of the same MetalLB + Envo
 - Why `identity` doesn't resolve from the UI namespace and `identity.apollo-airlines-apps` does.
 - Why the UI namespace has its own Secret, and why it lacks `POSTGRES_PASSWORD`.
 - What `port`, `targetPort` and `nodePort` each do, and why a NodePort isn't automatically on `localhost`.
-- What an Ingress controller does that a NodePort can't, and what a 404 vs a 5xx from it tells you.
+- What an Ingress controller does that a NodePort can't, why Traefik's 404 can also mean "no ready endpoints", and what Envoy's 404, 500 and 503 each mean.
 - What fulfils `type: LoadBalancer`, and what `<pending>` means.
 - Why Gateway API splits the edge into GatewayClass, Gateway and HTTPRoute, and which object to fix for `Accepted=False` vs `ResolvedRefs=False`.
 - What `curl -k` does not prove.

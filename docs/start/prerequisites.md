@@ -55,7 +55,7 @@ cd cli && make install            # builds & installs ~/.local/bin/apollo
 Every `apollo` subcommand echoes each underlying command it executes (`→ ...`), and accepts `--dry-run` to preview without mutating anything:
 
 ```bash
-apollo doctor                # Check Docker, RAM, tools, ports, and /etc/hosts
+apollo doctor                # Check Docker, RAM, tools, kind ports, and /etc/hosts
 apollo init                  # Link or clone Apollo11 (pass --prep to run ./prep.sh)
 apollo cluster up            # Create kind cluster from stages/ignition/kind-config.yaml (--single for low RAM)
 apollo stage list            # Inspect stages, capabilities, and interactive labs
@@ -65,6 +65,15 @@ apollo status                # Show repo path, active stage, and cluster nodes
 ```
 
 `apollo` is an optional fast path for setup and switching — keep using raw `kubectl`, `helm`, and the walkthroughs directly to inspect resources and build muscle memory.
+
+What `apollo` does **not** do for Launchpad (as of `6cf135f`):
+
+| Command | Launchpad behaviour |
+|---|---|
+| `apollo doctor` | Checks only the kind ports (`6443`, `30080`–`30084`, `30443`), not Launchpad's `3000` and `8080`–`8084`. Use the preflight in [Prepare your launchpad](../labs/setup#run-the-first-preflight) |
+| `apollo stage up launchpad` / `stage switch launchpad` | Fails with "does not yet have an automated apply script". Run `docker compose up --build --wait -d` in `stages/launchpad` |
+| `apollo stage switch <stage>` from Launchpad | Does not stop the Compose stack. Run `docker compose down` in `stages/launchpad` first |
+| `apollo stage verify launchpad` | Works: it runs `stages/launchpad/scripts/verify.sh` |
 
 ## Learning loop used throughout
 

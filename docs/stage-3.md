@@ -282,15 +282,20 @@ kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli DEL lab:persist
 
 ```bash
 kubectl scale statefulset/flight-db -n apollo-airlines-apps --replicas=0
-kubectl delete pvc pg-data-flight-db-0 -n apollo-airlines-apps
+kubectl wait --for=delete pod/flight-db-0 -n apollo-airlines-apps --timeout=90s   # claim is released only after the Pod is gone
+kubectl delete pvc pg-data-flight-db-0 -n apollo-airlines-apps --wait=true
 kubectl scale statefulset/flight-db -n apollo-airlines-apps --replicas=1
-kubectl wait --for=condition=Ready pod/flight-db-0 -n apollo-airlines-apps --timeout=60s
+kubectl wait --for=create pod/flight-db-0 -n apollo-airlines-apps --timeout=60s
+kubectl wait --for=condition=Ready pod/flight-db-0 -n apollo-airlines-apps --timeout=120s
 kubectl exec -n apollo-airlines-apps flight-db-0 -- psql -U postgres -d flight -tAc 'SELECT count(*) FROM flights;'  # 0
 kubectl delete job seed-flight-db -n apollo-airlines-apps
 kubectl apply -f stages/stage3/k8s/jobs/seed-flight-db.yaml
 kubectl wait --for=condition=Complete job/seed-flight-db -n apollo-airlines-apps --timeout=60s
 kubectl exec -n apollo-airlines-apps flight-db-0 -- psql -U postgres -d flight -tAc 'SELECT count(*) FROM flights;'  # 186
 ```
+
+- **Why the extra waits:** scaling to `0` returns before the Pod is gone. A claim deleted while still mounted sits in `Terminating`, and a new Pod created in that window cannot use it. Waiting for the Pod's deletion, then the claim's, avoids the race.
+- **Re-seeding is not a restore:** it brings back the demo flights only. A real database (bookings, new users) has to come back from a backup. A plain replay of a `pg-backup` dump into a freshly initialised database fails, because `init.sql` has already created the tables. The full procedure is in [Operate PostgreSQL, Redis and PVCs, Task 3](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place).
 
 **Scheduled logical backups (`CronJob/pg-backup`):** [`pg-backup-cronjob.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/pg-backup-cronjob.yaml) defines a `1Gi` `pg-backups` PVC and a daily `CronJob` (`schedule: "0 2 * * *"`, `concurrencyPolicy: Forbid`, `serviceAccountName: pg-backup`, `restartPolicy: OnFailure`) that runs `pg_dump` + `gzip` across `identity-db`, `flight-db`, and `booking-db` (pruning after `7` days / keeping the last `5` per database). Because `standard` uses `WaitForFirstConsumer`, `pvc/pg-backups` stays `Pending` until a backup Job Pod schedules. Trigger one manually and watch the PVC bind:
 
@@ -382,6 +387,8 @@ kubectl logs -n apollo-airlines-apps pg-restore-rehearsal   # lists /backups/*.s
 kubectl delete pod -n apollo-airlines-apps pg-restore-rehearsal
 ```
 
+- **What this proves:** the dump is readable and complete enough to rebuild `users` in an empty database. It does not prove you can replace the live `identity` database. That operation (stop writers, drop and recreate the database, replay, measure lost rows) is a separate runbook: [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md). The same page covers scaling a StatefulSet, resizing a claim, and Redis backups.
+
 ### Step 6: See the two DNS names
 
 ```bash
@@ -454,6 +461,8 @@ bash stages/stage3/scripts/verify.sh --context kind-apollo11
 | A new column or table in the init ConfigMap never appears | Init scripts only run on an empty data directory | `kubectl logs -n apollo-airlines-apps <db>-0`; existing DBs need a migration |
 | Service `identity-db` has two endpoints | Stage 2's Deployment is still running next to the StatefulSet | `kubectl get deploy,sts -n apollo-airlines-apps` |
 | StatefulSet stuck `0/1` | Postgres not starting; check logs before probes | `kubectl logs -n apollo-airlines-apps <db>-0`; `kubectl describe pod -n apollo-airlines-apps <db>-0` |
+| Restoring a dump stops at `relation "…" already exists` | The new volume ran `init.sql`; the dump has no `--clean` | Drop and recreate the database first: [restore runbook](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place) |
+| `kubectl patch pvc … storage` → `Forbidden: only dynamically provisioned pvc can be resized…` | kind's `standard` class has `allowVolumeExpansion: false` | [Resize runbook](./operate/postgres-and-pvcs.md#task-7-resize-a-volume) |
 
 The [troubleshooting page](./troubleshooting) has more.
 

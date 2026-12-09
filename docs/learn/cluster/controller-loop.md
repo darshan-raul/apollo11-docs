@@ -129,7 +129,22 @@ kubectl get deployment loop-demo
 kubectl get pods -l app=loop-demo
 ```
 
-Notice `READY` stays stuck at **`1/2`**! `kube-apiserver` and existing Pods keep running fine, but nobody is watching to replace the missing Pod.
+Compare the two outputs:
+
+```text
+NAME        READY   UP-TO-DATE   AVAILABLE   AGE
+loop-demo   2/2     2            2           2m      <- stale: nobody updates Deployment status
+NAME                         READY   STATUS    RESTARTS   AGE
+loop-demo-6f9c7d5b8d-q2xv7   1/1     Running   0          2m      <- the truth: one Pod
+```
+
+:::caution[Unverified]
+This expected output was derived from which controller writes `Deployment.status`. It has not been captured from a live run.
+:::
+
+- **Only one Pod exists.** `kube-apiserver`, the scheduler and the kubelets keep running, but the ReplicaSet controller that would replace the missing Pod lives inside `kube-controller-manager`.
+- **The Deployment still says `2/2`.** Its `status` is written by the Deployment controller, which is also in `kube-controller-manager`. With the controller down, `status` is a stale snapshot. This is the `spec`/`status` split from above: `status` is only as fresh as the controller that writes it.
+- **Lesson for debugging:** when a controller is unhealthy, trust the objects it would create (`get pods`), not the summary it maintains (`get deploy`).
 
 4. **Restore `kube-controller-manager` and watch it catch up:**
 
@@ -139,7 +154,7 @@ kubectl rollout status deployment/loop-demo --timeout=90s
 kubectl get deployment loop-demo
 ```
 
-The instant `kube-controller-manager` starts, it compares `spec.replicas: 2` against the `1` live Pod in `etcd` and immediately schedules the replacement back to `2/2`—even though it was completely offline when the `kubectl delete pod` event occurred.
+As soon as `kube-controller-manager` starts, the ReplicaSet controller lists the Pods, counts `1` against `spec.replicas: 2`, and creates a replacement, which the scheduler then places. The Deployment controller also refreshes `status`. Neither controller saw the `kubectl delete pod` event: they compare current state, not event history.
 
 ## Under the hood (optional)
 
@@ -160,7 +175,7 @@ The instant `kube-controller-manager` starts, it compares `spec.replicas: 2` aga
       question: "You pause kube-controller-manager and delete a Pod from loop-demo. What happens to the other running Pod and to replica recovery?",
       options: [
         "All running Pods crash immediately.",
-        "The remaining Pod keeps running normally, while the Deployment stays stuck at 1/2 until kube-controller-manager returns.",
+        "The remaining Pod keeps running normally, but no replacement is created until kube-controller-manager returns (and the Deployment's status keeps showing the stale 2/2).",
         "kubelet on the worker node replaces the deleted Pod itself."
       ],
       answer: 1,

@@ -22,6 +22,7 @@ const sidebars: SidebarsConfig = {
         'learn/containers/state-and-dependencies',
         'learn/containers/least-privilege',
         {type: 'doc', id: 'launchpad', label: 'Launchpad walkthrough'},
+        {type: 'category', label: 'Operate: Docker & Compose', collapsed: true, items: ['operate/docker-and-compose']},
       ],
     },
     {
@@ -36,6 +37,7 @@ const sidebars: SidebarsConfig = {
         'learn/cluster/controller-loop',
         'learn/cluster/objects-and-api',
         {type: 'doc', id: 'ignition', label: 'Ignition walkthrough'},
+        {type: 'category', label: 'Operate: kind', collapsed: true, items: ['operate/kind-operations']},
       ],
     },
     {
@@ -50,6 +52,7 @@ const sidebars: SidebarsConfig = {
         'learn/workloads/rollouts-and-rollback',
         'learn/workloads/ephemeral-state',
         {type: 'doc', id: 'stage-1', label: 'Stage 1 walkthrough'},
+        {type: 'category', label: 'Operate: kubectl & debugging', collapsed: true, items: ['operate/kubectl-from-blank', 'operate/debugging-workloads', 'operate/k9s-and-headlamp']},
         {
           type: 'category', label: 'Flight deck: clusters, k9s, Headlamp', collapsed: true,
           items: [
@@ -72,6 +75,7 @@ const sidebars: SidebarsConfig = {
         'learn/networking/pod-network-and-cni',
         'learn/networking/service-control-and-data-paths',
         {type: 'doc', id: 'stage-2', label: 'Stage 2 walkthrough'},
+        {type: 'category', label: 'Operate: edge & networking', collapsed: true, items: ['operate/ingress-and-gateway', 'operate/load-balancer-dns-and-services']},
       ],
     },
     {
@@ -85,6 +89,7 @@ const sidebars: SidebarsConfig = {
         'learn/storage/initialization-and-seeding',
         'learn/storage/recovery-boundaries',
         {type: 'doc', id: 'stage-3', label: 'Stage 3 walkthrough'},
+        {type: 'category', label: 'Operate: databases & PVCs', collapsed: true, items: ['operate/postgres-and-pvcs']},
       ],
     },
     {
@@ -98,6 +103,7 @@ const sidebars: SidebarsConfig = {
         'learn/reliability/priority-and-spreading',
         'learn/reliability/disruption-budgets',
         {type: 'doc', id: 'stage-4', label: 'Stage 4 walkthrough'},
+        {type: 'category', label: 'Operate: drains & disruptions', collapsed: true, items: ['operate/drains-and-disruptions']},
       ],
     },
     {
@@ -110,6 +116,7 @@ const sidebars: SidebarsConfig = {
         'learn/delivery/gitops-and-ownership',
         'learn/delivery/promotion-and-rollback',
         {type: 'doc', id: 'stage-5', label: 'Stage 5 walkthrough'},
+        {type: 'category', label: 'Operate: Helm, Kustomize, CI, Argo CD', collapsed: true, items: ['operate/helm', 'operate/kustomize', 'operate/github-actions', 'operate/argocd']},
       ],
     },
     {
@@ -124,6 +131,7 @@ const sidebars: SidebarsConfig = {
         'learn/observability/traces',
         'learn/observability/correlating-a-booking',
         {type: 'doc', id: 'stage-6', label: 'Stage 6 walkthrough'},
+        {type: 'category', label: 'Operate: Prometheus, alerts, Grafana, OTel', collapsed: true, items: ['operate/prometheus', 'operate/alerting', 'operate/grafana', 'operate/otel-loki-tempo']},
       ],
     },
     {
@@ -135,6 +143,7 @@ const sidebars: SidebarsConfig = {
         'learn/scaling/hpa',
         'learn/scaling/vpa-and-capacity',
         {type: 'doc', id: 'stage-7', label: 'Stage 7 walkthrough'},
+        {type: 'category', label: 'Operate: HPA, VPA, k6', collapsed: true, items: ['operate/hpa-and-vpa', 'operate/k6']},
       ],
     },
     {
@@ -146,6 +155,7 @@ const sidebars: SidebarsConfig = {
         'learn/security/network-policy',
         'learn/security/secrets-and-supply-chain',
         'stage-8',
+        {type: 'category', label: 'Operate labs: RBAC, policy, secrets, supply chain', collapsed: true, items: ['operate/rbac-and-psa', 'operate/network-policy-calico', 'operate/secrets-vault-eso', 'operate/kyverno-and-cosign']},
       ],
     },
     {
@@ -157,6 +167,7 @@ const sidebars: SidebarsConfig = {
         'learn/cloud/topology-scaling-and-upgrades',
         'learn/cloud/backup-restore-and-teardown',
         'stage-9', 'eks',
+        {type: 'category', label: 'Operate labs: Terraform, Velero, EKS', collapsed: true, items: ['operate/terraform-local', 'operate/velero-backup-restore', 'operate/eks-basics']},
       ],
     },
     {

@@ -34,7 +34,7 @@ Both live missions isolate state completely from Stages 1–7: each creates its 
 |---|---|---|
 | Linkerd | Service mesh, mutual TLS | Optional mission (not required in Stage 2/8) |
 | Argo Rollouts | Progressive delivery | Extends Stage 5 deployment/GitOps concepts |
-| Ephemeral-container debugging | Deep-dive live `kubectl debug` workflows | Introduced in **Stage 8**; deepened here as an optional mission |
+| Ephemeral-container debugging | Deep-dive live `kubectl debug` workflows | The basics (including `--profile=restricted` with `--custom`) are in the standalone [RBAC, PSA and kubectl debug lab](./operate/rbac-and-psa); deepened here as an optional mission |
 | Kubeshark | Traffic inspection | Optional diagnostic mission |
 | Chaos Mesh | Controlled failure experiments | Extends Stage 4/7 disruption drills |
 | Advanced DR | Builds on Stage 9's Velero backups | **Required Velero basics live in Stage 9**; advanced DR stays here |

@@ -115,6 +115,8 @@ Both Stage 7 k6 scripts read environment variables so you can adjust runs withou
 | `capacity.js` | `BASE_URL` / `HOST_HEADER` | `https://search.apollo.local` / `search.apollo.local` | Target URL and HTTP `Host` header for Envoy Gateway routing |
 | `capacity.js` | `SEARCH_DATE` | Today (UTC `YYYY-MM-DD`) | Seeded date for the 14-minute `10→50→100→200→10 req/s` ramp |
 
+These knobs only change the existing scripts. To write your own scenario (ramping stages, per-route tags and thresholds, HIT/MISS latency split, `handleSummary`) and run it inside the cluster so the HPA sees it, follow [Operate: k6 load tests](../../operate/k6.md).
+
 To restore `search-hpa` and `CACHE_ENABLED=true` after any experiment, run:
 
 ```bash

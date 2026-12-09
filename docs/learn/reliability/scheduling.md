@@ -152,4 +152,6 @@ kubectl taint node apollo11-worker apollo11.io/maintenance=true:NoSchedule-
   ]}
 />
 
+In Stage 7 the same toleration and preferred affinity decide where HPA scale-out replicas land; [Operate: HPA and VPA, Task 6](../../operate/hpa-and-vpa.md#task-6-watch-affinity-and-spread-place-scaled-out-pods) turns a worker into a dedicated search node and shows the hard spread rule overriding the soft preference.
+
 Next: [Priority and spreading](./priority-and-spreading) prevents all replicas from landing on one node and decides what stays running when capacity runs short.

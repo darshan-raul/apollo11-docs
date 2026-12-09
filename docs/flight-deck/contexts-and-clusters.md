@@ -228,6 +228,8 @@ kubectl --kubeconfig /tmp/demo.kubeconfig config delete-cluster demo
 rm -f /tmp/demo.kubeconfig /tmp/merged.kubeconfig
 ```
 
+To write your own multi-node kind config, map host ports, load images and export node logs, see [Operate kind clusters](../operate/kind-operations.md).
+
 ## Habits that prevent wrong-cluster accidents
 
 | Habit | How |

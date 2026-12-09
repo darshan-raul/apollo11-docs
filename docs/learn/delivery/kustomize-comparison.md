@@ -20,21 +20,24 @@ Helm parameterizes YAML with Go templates (`{{ .Values... }}`) and tracks releas
 
 ### Kustomize build pipeline order
 
-Every `kustomization.yaml` executes in a fixed five-stage pipeline:
+Every `kustomization.yaml` is built in a fixed order. The built-in transformers run in the sequence kustomize's source defines, and `patches:` come **first** among them:
 
 ```text
-1. resources     (load base YAML and other kustomizations)
+1. resources + components   (load base YAML, other kustomizations and components)
       ↓
-2. generators    (create ConfigMaps/Secrets with 10-char content hashes)
+2. generators               (create ConfigMaps/Secrets with 10-char content hashes)
       ↓
-3. transformers  (apply labels, namePrefix/Suffix, images, replicas, namespace)
+3. patches:                 (strategic-merge and JSON 6902 patches listed under `patches:`)
       ↓
-4. patches       (apply Strategic Merge and JSON 6902 patches)
+4. namespace → namePrefix/Suffix → labels → annotations → replicas → images → replacements
       ↓
-5. validators    (optional resource validation plugins)
+5. validators               (optional resource validation plugins)
 ```
 
-Because **`transformers` run after `generators`**, common `labels:` (`includeSelectors: false`), `namespace:`, and name prefixes apply automatically to generated `ConfigMap`s and `Secret`s too—while Kustomize rewrites every matching `configMapRef` / `secretRef` inside workloads to include the generated content hash. Running `patches` after `transformers` lets patches target generated or renamed resources reliably.
+Two consequences:
+
+- **Transformers see generated objects.** Because generators run before the transformers, `labels:`, `namespace:` and name prefixes also apply to generated `ConfigMap`s and `Secret`s. Kustomize rewrites every matching `configMapRef` / `secretRef` in workloads to the hashed name.
+- **Patches see the base's names and values.** A patch targets `booking`, not `prod-booking`, even when the overlay sets `namePrefix: prod-`. A patch cannot match on the `environment` label or the GHCR image name the overlay adds, because those are applied afterwards.
 
 ### Strategic Merge Patch vs. JSON 6902 Patch
 
@@ -246,7 +249,7 @@ Expected output highlights:
 
 :::warning[Two Kustomize footguns to avoid in Apollo]
 1. **Do not use deprecated `commonLabels:`**—unlike `labels:` with `includeSelectors: false`, `commonLabels:` injects labels straight into `Deployment.spec.selector.matchLabels` and `StatefulSet.spec.selector.matchLabels`. `kube-apiserver` rejects selector mutations on existing workloads (`spec.selector: field is immutable`). Always use `labels:` with `includeSelectors: false` instead.
-2. **Do not set top-level `namespace:` on multi-namespace bases**—Apollo's `overlays/base/generated.yaml` spans two workload namespaces (`apollo-airlines-apps` and `apollo-airlines-ui`) *plus* cluster-scoped objects (`GatewayClass`, `PriorityClass`). Setting top-level `namespace:` in `kustomization.yaml` silently rewrites every resource—including `frontend` and cluster-scoped kinds—into one namespace and breaks cross-namespace routing.
+2. **Do not set top-level `namespace:` on multi-namespace bases**—Apollo's `overlays/base/generated.yaml` spans two workload namespaces (`apollo-airlines-apps` and `apollo-airlines-ui`) *plus* cluster-scoped objects (`GatewayClass`, `PriorityClass`). Setting top-level `namespace:` in `kustomization.yaml` silently moves every namespaced resource, including `frontend`, into one namespace, which breaks cross-namespace routing. Kustomize leaves built-in cluster-scoped kinds such as `PriorityClass` alone, but it treats custom kinds it has no schema for (such as `GatewayClass`) as namespaced and stamps the namespace on them too.
 :::
 
 ## Step 3: Compare Helm vs. Kustomize offline (`compare-lab.sh`) and preview live diffs
@@ -270,6 +273,13 @@ kubectl diff -k stages/stage5/overlays/dev      # exit 0 = no diff, exit 1 = liv
 kubectl apply -k stages/stage5/overlays/dev     # apply rendered overlay (requires CRDs + TLS secret)
 kubectl delete -k stages/stage5/overlays/dev    # delete overlay resources (used by teardown.sh)
 ```
+
+## Components and rollback
+
+- **Component** (`kind: Component`, API `kustomize.config.k8s.io/v1alpha1`): a reusable bundle of resources and patches that several overlays opt into with `components:`. Apollo's prod-only `prod/pdb.yaml` is a natural candidate if staging should get the same PDBs.
+- **Rollback is "apply the old YAML", and that never deletes.** `kubectl apply -k` creates and updates; it does not remove objects that disappeared from the overlay. If a bad commit *added* a resource, reverting it and re-applying leaves that resource running. Delete it explicitly, use `kubectl apply --prune` with a careful label selector, or let Argo CD's `prune: true` handle it.
+
+[Operate Kustomize](../../operate/kustomize.md) builds a PDB component, applies it, rolls it back and cleans up the orphans.
 
 ## Helm vs. Kustomize: how to choose
 

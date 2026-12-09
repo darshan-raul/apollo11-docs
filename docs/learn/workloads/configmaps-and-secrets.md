@@ -65,7 +65,7 @@ Verify what is currently injected inside the live `booking` Pod:
 kubectl exec -n apollo-airlines deploy/booking -- printenv | grep -E 'PORT=|FLIGHT_SERVICE_URL='
 ```
 
-*(You will run the full hands-on `env-demo` mutation and rollout-restart drill in Step 8 of the [Stage 1 walkthrough](../../stage-1).)*
+*(You will run the full hands-on `env-demo` mutation and rollout-restart drill in Step 8 of the [Stage 1 walkthrough](../../stage-1). To create ConfigMaps and Secrets yourself with `kubectl create --from-literal/--from-file` and compare volume vs env reload, see [Write and change workloads with kubectl](../../operate/kubectl-from-blank.md).)*
 
 ## Quick troubleshooting & common traps
 

@@ -21,6 +21,15 @@ Never enable VPA `Auto` or `Recreate` mode on CPU for a workload already scaled 
 
 Apollo11 avoids that feedback loop by setting **`updateMode: "Off"`** on `search-vpa` (VPA `1.7.0`, disabled in `values-dev.yaml` to save cluster overhead and enabled in `values-staging.yaml` / `values-prod.yaml`). VPA publishes recommendations to `status.recommendation`; a human reviews them and commits updated tiers to Git (`values.yaml`) through Helm/Argo CD.
 
+### VPA update modes
+
+| Mode | What VPA does to Pods | Needs | Beside a CPU HPA |
+|---|---|---|---|
+| `Off` (Apollo) | Nothing; writes `status.recommendation` only | recommender | Safe |
+| `Initial` | Sets requests when a Pod is created; never evicts | admission controller | Only for resources the HPA does not scale on |
+| `Recreate` / `Auto` | Evicts Pods whose requests are far from the target; the admission controller applies new values on re-creation. `Auto` currently behaves like `Recreate`. | admission controller + updater | Not on CPU |
+| `InPlaceOrRecreate` | Tries an in-place resize, then falls back to eviction | admission controller + updater + Kubernetes in-place Pod resize; feature-gated in recent VPA releases | Not on CPU |
+
 ## The three VPA components
 
 Standard VPA splits observation, eviction, and Pod mutation across three controllers:
@@ -55,9 +64,29 @@ Look at three key fields (and use `vpa-recommender` logs if `Recommendation` sta
 - `minAllowed: {cpu: 50m, memory: 64Mi}` and `maxAllowed: {cpu: 1, memory: 512Mi}` — keeps advice inside safe bounds.
 - No admission webhook deployed — Stage 7 bundles `vpa-recommender` and `vpa-updater` only (`vpa-admission-controller` is intentionally omitted), avoiding webhook certificate complexity since nothing mutates Pods at creation time.
 
+The recommender runs about once a minute and needs usage samples, so generate some traffic (for example `bash stages/stage7/scripts/scaling-lab.sh run`) and check `kubectl get vpa search-vpa -n apollo-airlines-apps` until `PROVIDED` is `True`. When you are done, remove the VPA again, otherwise `verify.sh --env dev` fails with `vpa/search-vpa exists in dev (expected disabled)`:
+
+```bash
+bash stages/stage7/scripts/apply.sh --env dev --skip-build      # without --with-vpa: Helm deletes search-vpa
+```
+
 ### How `requests == limits` (`Guaranteed` QoS) interacts with VPA
 
-Stage 7 sets `requests` and `limits` identically from `tiers` in `values.yaml` (`Guaranteed` QoS — for example `100m / 128Mi` on `search`). When you apply a VPA recommendation by updating `tiers.default` in `values.yaml`, Helm updates **both `requests` and `limits`** together.
+Stage 7 sets `requests` and `limits` identically from `tiers` in `values.yaml` (`Guaranteed` QoS — for example `100m / 128Mi` on `search`). A tier change therefore moves **both `requests` and `limits`** together.
+
+Tiers are shared, and that limits how you can apply advice:
+
+| Tier | Used by (Stage 7 `values.yaml`) |
+|---|---|
+| `default` (100m / 128Mi) | `search` **and** `flight` |
+| `flagship` (200m / 256Mi) | `booking` |
+| `python` (200m / 256Mi) | `identity` |
+| `low` (50m / 64Mi) | `notification` |
+
+- Editing `tiers.default` to match `search-vpa`'s target resizes `flight` as well.
+- `values.schema.json` only accepts these tier names (plus `edge`), so you cannot add a `search` tier through values alone.
+- For a search-only test, change the Deployment out of band (`kubectl set resources`), measure, and let the next `helm upgrade` revert it. The lasting fix is a per-service override in the chart. [Operate: HPA and VPA, Task 9](../../operate/hpa-and-vpa.md#task-9-read-a-vpa-recommendation-and-act-on-it) walks through it.
+- Any change to the CPU request also moves the HPA's trigger point. At 70m, the 70% target fires at about 49m per Pod instead of 70m.
 
 By contrast, if someone switches a VPA to `updateMode: "Auto"` on a cluster with the admission controller, VPA scales `limits` proportionally with `requests` to preserve the original `limit/request` ratio (avoiding `requests > limits` validation errors)—unless `controlledValues: RequestsOnly` is set in `containerPolicies`, which locks `limits` at the Pod spec value while adjusting only `requests`.
 
@@ -68,7 +97,7 @@ When you are ready to run the 14-minute normal-policy Gateway load curve (`stage
 <details>
 <summary>Under the hood (optional): reading VPA's four recommendation bounds and headroom math</summary>
 
-1. **`lowerBound` / `target` / `uncappedTarget` / `upperBound`:** In `kubectl describe vpa search-vpa -n apollo-airlines-apps` (on `staging`/`prod`), `target` is the steady-state `requests` candidate clamped inside `[minAllowed, maxAllowed]`. `uncappedTarget` shows what VPA would pick without clamps — useful if your limits are clipping real demand. `lowerBound` and `upperBound` represent conservative and burst percentiles.
+1. **`lowerBound` / `target` / `uncappedTarget` / `upperBound`:** In `kubectl describe vpa search-vpa -n apollo-airlines-apps` (on `staging`/`prod`), `target` is the steady-state `requests` candidate clamped inside `[minAllowed, maxAllowed]`. `uncappedTarget` shows what VPA would pick without the `minAllowed`/`maxAllowed` clamp (container limits play no part). If it differs from `target`, your resource policy is cutting the advice. `lowerBound` and `upperBound` form a confidence range that is wide with little history and narrows as samples accumulate; an `upperBound` sitting at `maxAllowed` usually means "not enough data yet".
 2. **Safe VPA + HPA pairing:** If you ever wanted VPA to auto-tune *memory* only while HPA scales on *CPU* (or custom request-rate metrics), keeping `controlledResources: ["memory"]` separates the two feedback loops.
 3. **Node headroom check:** Always size cluster node count so the total cluster can still run critical `maxReplicas` even when one worker node is cordoned or draining during maintenance.
 

@@ -7,7 +7,7 @@ description: "Pod Security Admission, container securityContext hardening, nativ
 
 *Command Module · Planned*
 
-:::warning[Planned module — design reference (no runnable lab yet)]
+:::warning[Planned module — design reference (standalone lab available)]
 `Apollo11/stages/stage8/` is planned, not implemented. This page covers the admission and runtime hardening design planned on top of Stage 7.
 :::
 
@@ -34,24 +34,27 @@ metadata:
     pod-security.kubernetes.io/audit: restricted
 ```
 
-Even before Stage 8 lands, you can test whether an arbitrary manifest passes server-side admission against a `restricted` namespace using `--dry-run=server` (no Pod is persisted to `etcd`):
+Even before Stage 8 lands, you can ask the API server which running Stage 7 Pods would violate `restricted`. A **server-side dry-run** of the namespace label runs the PSA check but changes nothing:
 
 ```bash
-kubectl apply --dry-run=server -f - <<'EOF'
-apiVersion: v1
-kind: Pod
-metadata:
-  name: psa-probe
-  namespace: apollo-airlines-apps
-spec:
-  containers:
-    - name: test
-      image: busybox:1.37.0
-      securityContext:
-        runAsUser: 0
-EOF
-# Under a restricted namespace, kube-apiserver rejects this at admission before etcd persistence.
+kubectl --context kind-apollo11 label --dry-run=server --overwrite namespace apollo-airlines-apps \
+  pod-security.kubernetes.io/enforce=restricted
 ```
+
+Expected output (excerpt; Pod suffixes vary):
+
+```text
+Warning: existing pods in namespace "apollo-airlines-apps" violate the new PodSecurity enforce level "restricted:latest"
+Warning: booking-xxxxx (and N other pods): allowPrivilegeEscalation != false, unrestricted capabilities, runAsNonRoot != true, seccompProfile
+namespace/apollo-airlines-apps labeled (server dry run)
+```
+
+- **What it proves:** Stage 7's Pod specs lack the fields `restricted` requires, even though the images already run as UID `10001`/`101`. Admission checks the spec, not the image's `USER`.
+- **What it does not do:** the namespace is unchanged. A `kubectl apply --dry-run=server` of a root Pod into this namespace would *succeed* today, because no PSA label is set.
+
+:::tip[Operate it: standalone lab]
+To enforce `restricted`, read a real rejection, write a compliant Pod and prove what the kernel enforces, run [Operate: RBAC, Pod Security Admission and kubectl debug](../../operate/rbac-and-psa). It covers Tasks 7–10, including `kubectl debug` on a shell-less Pod and a native sidecar ending with its Job.
+:::
 
 ## The four planned Pod hardening settings
 
@@ -67,13 +70,15 @@ EOF
 Hardening images (distroless or read-only filesystems without `sh`, `curl`, or package managers) raises two immediate operational questions:
 
 1. **How do sidecars start before the app and stop cleanly after `Job`s?** Kubernetes **native sidecars** (`initContainers` with `restartPolicy: Always`) start in order, pass probes before main containers start, and terminate automatically once a `Job` completes—solving classic sidecar race conditions.
-2. **How do you debug a shell-less, read-only container?** Never add `curl` back into production images or relax `readOnlyRootFilesystem`. Use **ephemeral containers** via `kubectl debug --profile=restricted`:
+2. **How do you debug a shell-less, read-only container?** Never add `curl` back into production images or relax `readOnlyRootFilesystem`. Use **ephemeral containers** via `kubectl debug --profile=restricted`. The `restricted` profile sets `runAsNonRoot: true`, and `busybox` defaults to root, so also give the debug container a non-root UID with `--custom` (kubectl 1.31 or later):
 
 ```bash
-kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> --profile=restricted -- sh
+echo '{"securityContext":{"runAsUser":65534}}' > debug-nonroot.json
+kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> \
+  --profile=restricted --custom=debug-nonroot.json -- sh
 ```
 
-That attaches a temporary troubleshooting container sharing the target Pod's network/process view without changing your runtime image or restarting traffic.
+Without `--custom`, the ephemeral container never starts: `describe pod` shows `container has runAsNonRoot and image will run as root`. Once running, the debug container shares the target's process namespace (`--target`), so `ps` shows the app's processes, without changing the runtime image or restarting the Pod.
 
 <KnowledgeCheck
   title="Check your understanding"
@@ -102,7 +107,7 @@ That attaches a temporary troubleshooting container sharing the target Pod's net
       question: "How should operators inspect a hardened, shell-less container under restricted PSA?",
       options: [
         "Install bash and curl into the production Dockerfile.",
-        "Attach an ephemeral container with kubectl debug --profile=restricted.",
+        "Attach an ephemeral container with kubectl debug --profile=restricted and a non-root UID via --custom.",
         "Switch the namespace label to privileged."
       ],
       answer: 1,

@@ -133,7 +133,7 @@ Each should print a version and `docker ps` must succeed. Before Stage 2, read [
 
 | Directory | What you author before running `apply.sh` |
 |---|---|
-| `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml` |
+| `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml` (on Apollo11 `main` the objects are named `booking-lab` / `booking-lab-config`, and `mystery-faults.sh` adds hidden-fault practice; both are newer than the docs pin) |
 | `learner-work/stage3/` | Convert `booking-db` from `Deployment` + `emptyDir` to `StatefulSet` + `volumeClaimTemplates` + headless `Service` |
 | `learner-work/stage4/` | Upgrade `booking-dep.yaml` (`/healthz/{startup,live,ready}`, Guaranteed QoS, `preStop`, `terminationGracePeriodSeconds: 30`) + author `booking-pdb.yaml` |
 | `learner-work/stage5/` | Helm `values.yaml`, `_helpers.tpl`, `booking.yaml`, `values.schema.json` + Kustomize `overlays/prod/` patch |
@@ -161,11 +161,13 @@ When recording a Break/Recover experiment or fault drill, copy `learner-work/EVI
 kind get clusters
 kubectl config current-context
 docker ps
-docker ps --format '{{.Ports}}' | grep -E '3000|8080|8081|8082|8083|8084' || true
+docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(3000|808[0-4])->' || true
+ss -ltn | grep -E ':(3000|808[0-4])\s' || true          # Linux: any listener, Docker or not
+# macOS: lsof -nP -iTCP -sTCP:LISTEN | grep -E ':(3000|808[0-4]) ' || true
 ```
 
 - No clusters listed is fine. An old `apollo11` cluster: inspect it or delete it deliberately.
-- Last command prints nothing: Launchpad ports are free. Output means something holds them. Identify it before stopping it.
+- The last two commands print nothing: Launchpad ports are free. The `docker ps` line finds containers. The `ss`/`lsof` line also finds host processes, such as a local dev server on 3000 or a Java app on 8080. Identify the holder (`ss -ltnp 'sport = :8080'` or `lsof -nP -iTCP:8080 -sTCP:LISTEN`) before stopping it.
 - `apply` success = API accepted the objects. It says nothing about scheduling, endpoints, telemetry, or bookings.
 
 ## Order of stages

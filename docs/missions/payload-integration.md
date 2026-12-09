@@ -145,4 +145,15 @@ In the walkthrough you will:
 - **Build & deploy** Apollo Airlines through Helm (`stages/stage5/helm/apollo11/`, 174 checks) and Kustomize (`stages/stage5/overlays/`, 163 checks), plus inspect optional Argo CD `Application` definitions (74 live checks).
 - **Inspect, break & recover** using `scripts/compare-lab.sh` (`helm template` vs. `kubectl kustomize`) and `scripts/release-lab.sh` (broken Helm upgrade → `helm rollback` + `helm test`).
 
+## Operate the tools yourself
+
+The walkthrough runs scripts; these guides make you run each tool by hand, with expected output and break/fix drills:
+
+| Guide | What you practise |
+|---|---|
+| [Operate Helm](../operate/helm.md) | Hand-typed install, inspect, preview and roll out a values change, rollback, stuck `pending-upgrade`, template errors, authoring a value, installing a repo chart |
+| [Operate Kustomize](../operate/kustomize.md) | Render/diff/apply, writing strategic-merge and JSON 6902 patches, components, rollback without orphans, error drills |
+| [Operate GitHub Actions CI](../operate/github-actions.md) | Reading `main.yml`, running it in your fork, reading a failed run, GHCR publishing, changing the workflow |
+| [Operate Argo CD](../operate/argocd.md) | Login and status, delivering a change through Git, rollback with auto-sync on, `Degraded`/`ComparisonError`/AppProject drills, prod sync, authoring an Application |
+
 **Start reading:** [Rendering and Helm](../learn/delivery/rendering-and-helm).

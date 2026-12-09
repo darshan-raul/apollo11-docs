@@ -147,7 +147,7 @@ sleep 5
 kubectl get pods -l app=apollo-web
 ```
 
-Look at the Pods: **one new Pod is stuck in `ImagePullBackOff`, while all three `v2` Pods stay `1/1 Running`**. Because the new Pod never became Ready, the Deployment controller stopped scaling down the `v2` ReplicaSet.
+Look at the Pods: **one new Pod is stuck in `ErrImagePull` (soon `ImagePullBackOff`), while all three `v2` Pods stay `1/1 Running`**. The new Pod's container never starts, so it never becomes Ready or Available. With `maxUnavailable: 0` the Deployment controller may not scale down the `v2` ReplicaSet until a new Pod is Available, so the rollout stalls.
 
 Now undo the bad rollout in one command:
 
@@ -166,11 +166,11 @@ Stage 1's `stages/stage1/k8s/apps/booking/booking-dep.yaml` uses this exact `app
 ## Under the hood (optional)
 
 <details>
-<summary>Under the hood (optional): pod-template-hash, revisionHistoryLimit, and the kubectl v1.37+ undo caveat</summary>
+<summary>Under the hood (optional): pod-template-hash, revisionHistoryLimit, and what rollout undo does not change</summary>
 
 1. **Why old and new ReplicaSets never mix Pods:** The Deployment controller hashes `spec.template` into a `pod-template-hash` label on both the ReplicaSet's `selector` and its Pod template.
 2. **Rollback history:** By default, a Deployment keeps the last `10` ReplicaSets (`revisionHistoryLimit: 10`). Check revisions with `kubectl rollout history deployment/apollo-web`.
-3. **`kubectl rollout undo` vs. Git/YAML drift (`kubectl v1.37+`):** `rollout undo` patches the live Deployment in the cluster by copying an older ReplicaSet's `spec.template`. It does **not** update your local YAML files on disk, and on `kubectl v1.37+` client-side `kubectl apply` strips `last-applied-configuration` during rollback—so in real clusters (and Stage 5 GitOps), follow up an emergency rollback by fixing and re-applying your Git/YAML source.
+3. **`kubectl rollout undo` vs. Git/YAML drift:** `rollout undo` patches the live Deployment in the cluster by copying an older ReplicaSet's `spec.template`. It does **not** update your YAML files or the `kubectl.kubernetes.io/last-applied-configuration` annotation, which both still describe the broken version. In real clusters (and Stage 5 GitOps), follow an emergency rollback by fixing and re-applying your Git/YAML source.
 
 </details>
 
@@ -183,11 +183,11 @@ Stage 1's `stages/stage1/k8s/apps/booking/booking-dep.yaml` uses this exact `app
       question: "You update a Deployment to a broken image tag (ImagePullBackOff) with maxUnavailable: 0. What happens to the existing healthy Pods?",
       options: [
         "Kubernetes deletes all old Pods first and leaves the app down.",
-        "The new Pod fails readiness, so the Deployment stalls and keeps all existing healthy Pods serving.",
+        "The new Pod never becomes Available (its image cannot be pulled), so the Deployment stalls and keeps all existing healthy Pods serving.",
         "Kubernetes automatically edits your YAML file on disk."
       ],
       answer: 1,
-      explanation: "Because RollingUpdate waits for new Pods to pass readinessProbe before scaling down the old ReplicaSet, all existing Pods stay up."
+      explanation: "RollingUpdate scales down the old ReplicaSet only as new Pods become Available. A Pod whose image cannot be pulled never starts, so with maxUnavailable: 0 all existing Pods stay up."
     },
     {
       question: "How does a Deployment keep track of previous versions for kubectl rollout undo?",

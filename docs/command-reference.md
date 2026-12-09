@@ -20,12 +20,18 @@ kind create cluster --config stages/ignition/kind-config.yaml
 # List running kind clusters
 kind get clusters
 
-# Load a locally built Docker image into kind worker nodes
+# Load a locally built Docker image into every node of the kind cluster (use `--nodes` to choose)
 kind load docker-image apollo11/booking:latest --name apollo11
+
+# List the node containers, export kubelet/containerd logs, write a kubeconfig
+kind get nodes --name apollo11
+kind export logs /tmp/kind-logs --name apollo11     # kubelet/containerd logs when the API is down
+kind get kubeconfig --name apollo11 > ~/.kube/apollo11.yaml
 
 # Delete the kind cluster completely
 kind delete cluster --name apollo11
 ```
+Full tasks: [Operate kind clusters](./operate/kind-operations.md) and [kubectl from a blank terminal](./operate/kubectl-from-blank.md).
 
 ### Contexts & Multiple Clusters
 See [Contexts and a second cluster](./flight-deck/contexts-and-clusters).
@@ -129,6 +135,20 @@ kubectl rollout restart deployment/booking -n apollo-airlines-apps
 
 # Scale replicas imperatively
 kubectl scale deployment/booking --replicas=4 -n apollo-airlines-apps
+
+# Generate ConfigMap / Secret / CronJob YAML, trigger a CronJob now
+kubectl create configmap web-content --from-file=index.html --from-literal=GREETING=hello --dry-run=client -o yaml
+kubectl create secret generic web-creds --from-literal=API_TOKEN=... --dry-run=client -o yaml
+kubectl create cronjob tick --image=busybox:1.36.1 --schedule='*/1 * * * *' -- sh -c 'date'
+kubectl create job tick-now --from=cronjob/tick
+
+# Edit live, record a change cause, pause/resume, inspect and undo specific revisions
+kubectl edit deploy/booking
+kubectl annotate deploy/booking kubernetes.io/change-cause="..." --overwrite
+kubectl rollout pause deploy/booking && kubectl rollout resume deploy/booking
+kubectl rollout history deploy/booking --revision=2
+kubectl rollout undo deploy/booking --to-revision=1
+kubectl replace --force -f job.yaml               # immutable objects (Jobs)
 ```
 
 ---
@@ -160,7 +180,17 @@ kubectl port-forward pod/booking-xxx 18082:8082 -n apollo-airlines-apps
 
 # Forward a local port to a Service or Gateway
 kubectl port-forward svc/grafana 3000:3000 -n apollo-observability
+
+# Copy files out, debug a copy of a Pod, debug a node, read events
+kubectl cp <pod>:/path ./local-file
+kubectl debug <pod> -it --copy-to=<pod>-debug --container=<c> -- sh
+kubectl debug node/<node> -it --image=busybox:1.36.1      # node root fs at /host
+kubectl events --for pod/<pod> ; kubectl events --types=Warning
+
+# Stage 1 hidden-fault practice
+bash learner-work/stage1/mystery-faults.sh inject|hint|answer|verify|reset
 ```
+Full tasks: [Debug broken workloads](./operate/debugging-workloads.md), [k9s and Headlamp](./operate/k9s-and-headlamp.md).
 
 ---
 
@@ -196,7 +226,19 @@ kubectl get pods -n kube-system -l k8s-app=kube-proxy
 
 # Inspect TLS certificate SANs & expiry from a Secret
 kubectl get secret apollo-edge-tls -n apollo-airlines-apps -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -dates -ext subjectAltName
+
+# HTTPRoute conditions, Envoy access-log response flags, Envoy admin config dump
+kubectl get httproute <name> -n <ns> -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -c envoy --tail=20 | grep '^{' | jq -c '{host: .[":authority"], code: .response_code, flags: .response_flags}'
+kubectl -n envoy-gateway-system port-forward pod/<envoy-pod> 19000:19000   # then: curl localhost:19000/config_dump
+
+# Certificate served at the edge (SNI)
+openssl s_client -connect "$GW:443" -servername identity.apollo.local </dev/null | openssl x509 -noout -subject -enddate
+
+# Restore CoreDNS after an outage drill
+kubectl -n kube-system scale deploy coredns --replicas=2
 ```
+Full tasks: [Operate the edge: Ingress and Gateway](./operate/ingress-and-gateway.md), [LoadBalancers, DNS and Services](./operate/load-balancer-dns-and-services.md).
 
 ---
 
@@ -220,10 +262,35 @@ kubectl exec -it -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d id
 kubectl exec -n apollo-airlines-apps booking-db-0 -- psql -U postgres -d booking -c '\dt'
 kubectl exec -n apollo-airlines-apps booking-db-0 -- psql -U postgres -d booking -c 'SELECT pid, usename, datname, state FROM pg_stat_activity;'
 
-# Logical backup and restore rehearsal (plain SQL / custom format)
+# Logical backup and restore rehearsal into a scratch database (plain SQL)
 kubectl exec -n apollo-airlines-apps identity-db-0 -- pg_dump -U postgres identity > /tmp/identity.sql
-kubectl exec -i -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity_restore_test < /tmp/identity.sql
+kubectl exec -n apollo-airlines-apps identity-db-0 -- psql -U postgres -c 'CREATE DATABASE identity_restore_test;'
+kubectl exec -i -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity_restore_test -v ON_ERROR_STOP=1 < /tmp/identity.sql
+kubectl exec -n apollo-airlines-apps identity-db-0 -- psql -U postgres -d identity_restore_test -tAc 'SELECT count(*) FROM users;'   # 2
+kubectl exec -n apollo-airlines-apps identity-db-0 -- psql -U postgres -c 'DROP DATABASE identity_restore_test;'
+
+# On-demand backup from the Stage 3 CronJob
+kubectl create job --from=cronjob/pg-backup pg-backup-now -n apollo-airlines-apps
+
+# Restoring a LOST live database (drop + recreate first, because init.sql pre-creates tables):
+# see docs/operate/postgres-and-pvcs.md, Task 3
+
+# Safe PVC deletion: scale down, wait for the Pod to go, then delete the claim
+kubectl scale sts/<db> -n apollo-airlines-apps --replicas=0
+kubectl wait --for=delete pod/<db>-0 -n apollo-airlines-apps --timeout=90s
+kubectl delete pvc pg-data-<db>-0 -n apollo-airlines-apps
+
+# Can this class be resized? (kind "standard": false)
+kubectl get sc standard -o jsonpath='{.allowVolumeExpansion}{"\n"}'
+
+# Redis persistence status
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli INFO persistence
+
+# Preview a drain; bound a drain that may hang on a PDB
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data --dry-run=server
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data --timeout=120s
 ```
+Full tasks: [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place), [Drains, disruptions and probe failures](./operate/drains-and-disruptions.md).
 
 ---
 
@@ -238,15 +305,23 @@ helm lint stages/stage5/helm/apollo11
 helm template apollo11 stages/stage5/helm/apollo11 \
   -f stages/stage5/helm/apollo11/values-dev.yaml
 
-# Install or upgrade a chart atomically with environment overrides
+# Install or upgrade with environment overrides (same flags as stages/stage5/scripts/apply.sh;
+# Envoy Gateway/MetalLB bundles, both namespaces and apollo-edge-tls must already exist: run apply.sh once)
 helm upgrade --install apollo11 stages/stage5/helm/apollo11 \
   -f stages/stage5/helm/apollo11/values-dev.yaml \
-  -n apollo-airlines-apps --wait --timeout 10m
+  --set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false \
+  -n apollo-airlines-apps --wait --wait-for-jobs --timeout 10m
+# Add --rollback-on-failure (Helm 4; --atomic is the deprecated Helm 3 name) to roll back automatically
 
 # Inspect deployed values, live rendered manifest, and revision history
 helm get values apollo11 -n apollo-airlines-apps
 helm get manifest apollo11 -n apollo-airlines-apps
 helm history apollo11 -n apollo-airlines-apps
+helm get values apollo11 -n apollo-airlines-apps --all     # merged values, defaults included
+helm status apollo11 -n apollo-airlines-apps
+# Stuck "another operation (install/upgrade/rollback) is in progress" (pending-upgrade):
+helm history apollo11 -n apollo-airlines-apps              # find the revision still marked "deployed"
+helm rollback apollo11 <deployed-revision> -n apollo-airlines-apps --wait
 
 # Run chart smoke tests & roll back if needed
 helm test apollo11 -n apollo-airlines-apps --logs
@@ -255,6 +330,7 @@ helm rollback apollo11 1 -n apollo-airlines-apps
 # Uninstall a release cleanly
 helm uninstall apollo11 -n apollo-airlines-apps --wait
 ```
+Full tasks: [Operate Helm](./operate/helm.md).
 
 ### Kustomize Overlays
 ```bash
@@ -266,6 +342,7 @@ kubectl diff -k stages/stage5/overlays/dev/
 kubectl apply -k stages/stage5/overlays/dev/
 kubectl delete -k stages/stage5/overlays/dev/
 ```
+Full tasks: [Operate Kustomize](./operate/kustomize.md).
 
 ### Argo CD (GitOps)
 ```bash
@@ -287,8 +364,22 @@ argocd app wait apollo11-prod --health --sync
 # View sync history, roll back, or delete an Application
 argocd app history apollo11-prod
 argocd app rollback apollo11-prod 1
+# rollback is refused on auto-sync apps (dev/staging): "rollback cannot be initiated when auto-sync is enabled"
+argocd app set apollo11-dev --sync-policy none        # pause automation, then rollback; re-enable after fixing Git
+argocd app get apollo11-dev --hard-refresh            # re-read Git now instead of waiting for the 3-min poll
+argocd app set apollo11-dev -p image.tag=<tag>        # image tag is an Application Helm parameter (overrides values files)
 argocd app delete apollo11-dev
 ```
+Full tasks: [Operate Argo CD](./operate/argocd.md).
+
+### GitHub Actions
+```bash
+gh run list --workflow=main.yml --limit 5
+gh run watch <run-id>
+gh run view <run-id> --log-failed
+bash test/ci.sh                                         # local equivalent of the lint job (needs Helm 4)
+```
+Full tasks: [Operate GitHub Actions](./operate/github-actions.md).
 
 ---
 
@@ -314,13 +405,25 @@ curl -s localhost:19090/api/v1/alertmanagers | jq '.data.activeAlertmanagers'
 
 # Validate and unit-test Prometheus rules offline with promtool
 promtool check rules /tmp/rules.yaml
-promtool test rules test/stage6_slo_rules_test.yaml
+# (the test file loads rules.yaml from its own directory, so render the rules next to a copy of it)
+helm template apollo11 stages/stage6/helm/apollo11 --show-only templates/observability/prometheus/rules.yaml | yq '{"groups": .spec.groups}' > /tmp/rules.yaml
+cp test/stage6_slo_rules_test.yaml /tmp/ && promtool test rules /tmp/stage6_slo_rules_test.yaml
+
+# Prometheus version, config-reload state, TSDB head stats
+curl -s localhost:19090/api/v1/status/buildinfo | jq -r .data.version
+curl -s localhost:19090/metrics | grep prometheus_config_last_reload_successful   # Prometheus does not scrape itself
+curl -s localhost:19090/api/v1/status/tsdb | jq '.data.headStats'
 
 # Alertmanager API & webhook receiver inspection
 curl -s localhost:19093/api/v2/status | jq '.cluster.status'
 curl -s localhost:19093/api/v2/alerts | jq '.[] | {name: .labels.alertname, state: .status.state}'
 curl -s localhost:19093/api/v2/silences | jq '.[] | {id, state: .status.state, matchers}'
 curl -s localhost:18090/ | jq '.[0]'
+
+# amtool through the Pod (amtool is not in mise.toml); manual reload (no config reloader in Stage 6)
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool --alertmanager.url=http://127.0.0.1:9093 silence query
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool config routes test --config.file=/etc/alertmanager/alertmanager.yml severity=warning
+kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload
 
 # Loki HTTP API (stream label is service="booking", JSON log field is "message")
 curl -sG localhost:13100/loki/api/v1/label/service/values | jq '.data'
@@ -333,10 +436,14 @@ curl -sG localhost:13200/api/search --data-urlencode 'q={ resource.service.name=
 curl -s localhost:13200/api/traces/<trace_id> | jq '.batches | length'
 kubectl logs -n apollo-observability ds/alloy --tail=40
 kubectl logs -n apollo-observability ds/otel-collector --tail=40
+# Collector self-metrics (exporter sent vs failed spans)
+kubectl port-forward -n apollo-observability <otel-pod> 18888:8888 &
+curl -s localhost:18888/metrics | grep -E 'otelcol_exporter_(sent|send_failed)_spans'
 
 # Direct Blackbox Exporter probe test (with debug trace)
 curl -s "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true"
 ```
+Full tasks: [Operate Prometheus](./operate/prometheus.md), [Alerting](./operate/alerting.md), [Grafana](./operate/grafana.md), [OTel, Loki and Tempo](./operate/otel-loki-tempo.md).
 
 ---
 
@@ -355,10 +462,12 @@ kubectl top pods -n apollo-airlines-apps
 kubectl get hpa -A
 kubectl describe hpa search-hpa -n apollo-airlines-apps
 kubectl get hpa search-hpa -n apollo-airlines-apps -o yaml | grep -A 20 status:
+kubectl describe hpa search-hpa -n apollo-airlines-apps | sed -n '/Conditions:/,$p'
 
 # Inspect Vertical Pod Autoscaler (VPA) components & recommendations
 kubectl get deploy,pods -n kube-system | grep vpa
 kubectl get vpa -A -o yaml
+kubectl get vpa search-vpa -n apollo-airlines-apps     # columns MODE / CPU / MEM / PROVIDED
 
 # Query the raw Metrics API endpoint
 kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/apollo-airlines-apps/pods
@@ -371,9 +480,13 @@ kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli SCAN 0 MATCH 'search:*
 kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli LLEN notifications:queue
 
 # k6 load testing (Linux MetalLB vs. Docker Desktop port-forward without 127.0.0.1 IP SAN)
-k6 run --summary-export=/tmp/k6-baseline.json stages/stage7/k6/search.js
+k6 inspect stages/stage7/k6/search.js                  # scenarios, executors, thresholds without running
+# search.js defaults to https://search.apollo.local; without the edge cert trusted, port-forward and use plain HTTP
+BASE_URL=http://localhost:18083 k6 run --summary-export=/tmp/k6-baseline.json stages/stage7/k6/search.js
+jq '(.metrics.dropped_iterations.count // 0)' /tmp/k6-baseline.json   # 0 = the generator kept up
 BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local k6 run --insecure-skip-tls-verify stages/stage7/k6/capacity.js
 ```
+Full tasks: [Operate HPA and VPA](./operate/hpa-and-vpa.md), [Operate k6](./operate/k6.md).
 
 ---
 
@@ -383,7 +496,9 @@ BASE_URL=https://127.0.0.1:18443 HOST_HEADER=search.apollo.local k6 run --insecu
 # RBAC & Pod inspection (live on any stage)
 kubectl auth can-i --list -n apollo-airlines-apps --as=system:serviceaccount:apollo-airlines-apps:booking
 kubectl get role,rolebinding,clusterrole,clusterrolebinding -A
-kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> --profile=restricted -- sh
+# restricted profile requires non-root; busybox runs as root, so override the UID (kubectl >= 1.31)
+echo '{"securityContext":{"runAsUser":65534}}' > debug-nonroot.json
+kubectl debug -it <pod-name> -n apollo-airlines-apps --image=busybox:1.37.0 --target=<container> --profile=restricted --custom=debug-nonroot.json -- sh
 
 # Trivy local container image CVE scan (mirrors CI gate) & illustrative Cosign check
 trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 apollo11/booking:latest
@@ -401,15 +516,23 @@ kubectl exec -n apollo-data-lab booking-lab-1 -c postgres -- psql -U postgres -c
 # Stage 10 Optional Lab: Falco (namespace: falco)
 kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --tail=50
 kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml
-kubectl -n falco port-forward ds/falco 8765:8765 & curl -s localhost:8765/metrics | grep falco_
+# metrics: see labs/falco.md (requires --set metrics.enabled=true; sleep before curl)
+
+# Standalone operate labs (throwaway apollo11-<lab> kind clusters): docs/operate/
+kubectl auth whoami                                   # kind admin = group kubeadm:cluster-admins (not system:masters) on k8s >= 1.29
+kubectl label --dry-run=server --overwrite ns <ns> pod-security.kubernetes.io/enforce=restricted   # list PSA violators, change nothing
+cosign verify --key cosign.pub <image>@sha256:<digest>                        # key-based
+cosign verify --certificate-identity-regexp '<repo workflow regex>' --certificate-oidc-issuer https://token.actions.githubusercontent.com <image>@sha256:<digest>  # keyless
+velero restore create --from-backup <b> --namespace-mappings old:new --wait   # rehearse into a clean namespace
 
 # Stage 9 / EKS Reference (planned / prototype — illustrative)
 # velero backup get && velero backup describe <backup> --details
 # kubectl get clusterissuer,certificate,certificaterequest -A
-# terraform -chdir=stages/eks/terraform init -backend=false && terraform -chdir=stages/eks/terraform validate
+# terraform -chdir=stages/eks/terraform init -backend=false && terraform -chdir=stages/eks/terraform validate   # expected to FAIL today: Reference to undeclared module (eks.md defect 6)
 # aws ec2 describe-nat-gateways --filter Name=state,Values=available
 # aws elbv2 describe-load-balancers && aws ec2 describe-volumes --filters Name=status,Values=available
 ```
+Full tasks (standalone, Unverified): [RBAC and PSA](./operate/rbac-and-psa.md), [NetworkPolicy with Calico](./operate/network-policy-calico.md), [Secrets, Vault and ESO](./operate/secrets-vault-eso.md), [Kyverno and Cosign](./operate/kyverno-and-cosign.md), [Terraform locally](./operate/terraform-local.md), [Velero backup and restore](./operate/velero-backup-restore.md), [EKS basics](./operate/eks-basics.md).
 
 ---
 
@@ -433,7 +556,29 @@ docker compose down
 
 # Stop containers and DESTROY all persistent volumes
 docker compose down -v
+
+# Rebuild and replace ONE service (no dependency restarts)
+docker compose up -d --build --no-deps --wait booking
+# Re-read .env / compose changes (restart does NOT)
+docker compose up -d
+# See the resolved config (prints secrets!)
+docker compose config booking
+# Shell in a container that will not start
+docker compose run --rm --no-deps --entrypoint sh booking
+# Why is it unhealthy / restarting?
+docker inspect -f '{{json .State}}' launchpad-booking-1 | jq '{Status,ExitCode,OOMKilled,RestartCount,Health: .Health.Log[-1]}'
+docker events --since 10m --filter label=com.docker.compose.service=identity
+# Who holds a port?
+docker ps --filter publish=8081
+ss -ltnp 'sport = :8081'                 # Linux
+lsof -nP -iTCP:8081 -sTCP:LISTEN         # macOS
+# Images, registry, disk
+docker image ls; docker history launchpad-booking
+docker tag launchpad-booking localhost:5001/apollo/booking:0.1.0 && docker push localhost:5001/apollo/booking:0.1.0
+docker system df; docker image prune; docker builder prune
+# NEVER during the course: docker system prune -a --volumes  (deletes DB volumes)
 ```
+Full tasks: [Operate Docker and Compose](./operate/docker-and-compose.md).
 
 ---
 
@@ -464,7 +609,7 @@ kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli keys 'search:*'
 kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli ttl "search:BOM:SIN:$(date -u +%F)"
 
 # Helm: fail loudly and roll back automatically
-helm upgrade <rel> <chart> -f values.yaml --atomic --timeout 60s
+helm upgrade <rel> <chart> -f values.yaml --rollback-on-failure --timeout 60s   # --atomic in Helm 3
 
 # Render without touching the cluster
 helm template <rel> <chart> -f values.yaml | grep -E 'replicas|image:'

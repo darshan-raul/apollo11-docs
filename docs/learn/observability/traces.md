@@ -88,6 +88,8 @@ In **Grafana** (`http://localhost:13000` → **Explore** → select **Tempo** da
   - Failing `booking` traces: `{ resource.service.name="booking" && status=error }`
   - Slow requests above 500 ms: `{ duration > 500ms }`
   - All `booking` traces (used in the **Trace Viewer** dashboard): `{ service.name = "booking" }`
+- Booking's server spans follow the current HTTP semantic conventions: `span.http.route`, `span.http.request.method`, `span.http.response.status_code`. For example, `{ resource.service.name="booking" && span.http.response.status_code >= 500 }` finds the 502s from `slo-lab.sh`. More queries are in [Operate the Collector, Loki and Tempo](../../operate/otel-loki-tempo.md#task-4-traceql-workout).
+- The Tempo datasource configures a service map, but Stage 6's Tempo runs no metrics generator, so the **Service Graph** tab stays empty.
 - *(Note: Prometheus **exemplars** are not wired in Stage 6. Instead, trace correlation pivots via `trace_id` inside structured JSON logs using Grafana's Loki `derivedFields` and Tempo `tracesToLogsV2`.)*
 
 ## Verify OTel Collector and Tempo health

@@ -18,7 +18,7 @@ Kubernetes never schedules a bare container directly. The smallest unit `kube-sc
 
 ## Step 1: Run your first Pod (`apollo-shell`)
 
-Make sure you are in `Apollo11/stages/ignition` with `kind-apollo11` running (from [Architecture and the basic flow](./architecture)). Here is `stages/ignition/pod.yaml`:
+Make sure you are in the `Apollo11` repo root with `kind-apollo11` running (from [Architecture and the basic flow](./architecture)). Here is `stages/ignition/pod.yaml`:
 
 ```yaml
 apiVersion: v1
@@ -53,7 +53,7 @@ spec:
 Apply it and check that it landed on one of your worker nodes (`apollo11-worker` or `apollo11-worker2`):
 
 ```bash
-kubectl apply -f pod.yaml
+kubectl apply -f stages/ignition/pod.yaml
 kubectl wait --for=condition=Ready pod/apollo-shell --timeout=60s
 kubectl get pod apollo-shell -o wide
 ```
@@ -125,6 +125,8 @@ Always keep independent services and databases in separate Pods—which is how S
 | `ImagePullBackOff` | `kubelet` cannot pull the image (typo, private registry, or missing `kind load`) | `kubectl describe pod <name>` |
 | `CrashLoopBackOff` | Container started and kept exiting (app error, missing env, or `Exit 137` OOM) | `kubectl logs <name> --previous` |
 | `Running` (`0/1 Ready`) | Process is alive, but `readinessProbe` is failing | `kubectl describe pod <name>` |
+
+To practise telling these apart on faults you were not told about, use [Debug broken workloads](../../operate/debugging-workloads.md) after Stage 1.
 
 **The `kind` `imagePullPolicy` trap:** When an image tag is `:latest` (like `apollo11/booking:latest` in Stage 1), Kubernetes defaults `imagePullPolicy` to `Always`—causing `kubelet` to try pulling local-only images from Docker Hub and fail with `ImagePullBackOff`. Pinning an explicit tag (`busybox:1.36.1`) or setting `imagePullPolicy: IfNotPresent` tells `kubelet` to use images already loaded in `kind`.
 

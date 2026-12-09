@@ -66,9 +66,9 @@ Why can `search` tolerate a 300-second TTL while `booking` never touches Redis? 
 
 - **TTL-only expiry vs. write-invalidation:** TTL-only expiry (`SET EX 300`) decouples `search` from writers and bounds staleness to 5 minutes with zero cross-service coordination. Write-invalidation (deleting or updating keys when `flight` or `booking` commits) delivers tighter freshness, but couples writers to cache key formats and still risks stale overwrites if a slow read finishes after an invalidation delete.
 - **Cache stampede (thundering herd):** When a hot key expires or starts cold, dozens of concurrent requests see `redis.Nil` at once and stampede `flight` and `flight-db` before the first `SET` completes. Standard mitigations are **request coalescing (`singleflight`)** so one in-flight lookup serves waiting peers on the same Pod, **TTL jitter** (randomizing `300s +/- 10%`) to stagger expirations, and **probabilistic early refresh** (recomputing slightly before expiry). Stage 7 `search` keeps the code simple without distributed locks, so concurrent cold misses hit `flight` briefly until the first `SET EX 300` lands.
-- **Eviction policies and shared-instance blast radius (`128Mi`):** Apollo's `redis-0` shares a `128Mi` memory budget between `search:*` cache keys (with TTLs) and `notification`'s `notifications:queue` list (no TTL):
+- **Eviction policies and shared-instance blast radius (`128Mi`):** Apollo's `redis-0` shares a `128Mi` container memory limit between `search:*` cache keys (with TTLs) and `notification`'s `notifications:queue` list (no TTL). Apollo starts Redis **without** `--maxmemory` (`templates/infra/redis.yaml`), so Redis has no memory ceiling of its own (`maxmemory_human:0B`) and no eviction policy ever runs. If the data outgrows 128Mi, the kernel OOM-kills the container instead. The policies below take effect only once `maxmemory` is set below the container limit (for example `--maxmemory 100mb`):
 
-| `maxmemory-policy` | What it evicts at `128Mi` | Impact on Apollo's shared `redis-0` |
+| `maxmemory-policy` | What it evicts when `maxmemory` is reached | Impact on Apollo's shared `redis-0` |
 |---|---|---|
 | `noeviction` (Redis default) | Nothing; returns OOM errors on writes | Breaks `notification` `LPUSH` on `notifications:queue` as well as `search` `SET` writes when cache fills `128Mi`. |
 | `allkeys-lru` | Least-recently-used key across **all** keys | Can silently evict queued messages from `notifications:queue` to make room for `search:*` cache entries. |
@@ -100,7 +100,7 @@ BASE_URL=http://localhost:18083 EXPECT_CACHE=on \
 
 kill $PF_PID 2>/dev/null || true
 
-jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: .dropped_iterations.count}' \
+jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
   baseline-summary.json optimized-summary.json
 ```
 
@@ -120,7 +120,7 @@ kubectl exec -n $NS deploy/search -- wget -qO- http://127.0.0.1:8083/metrics | g
 Because `redis-0` serves **both** `search` cache-aside keys and `notification`'s `notifications:queue` list inside a `128Mi` memory limit, use non-blocking `redis-cli` checks:
 
 ```bash
-# Connectivity, hit/miss stats, and memory headroom against 128Mi limit
+# Connectivity, hit/miss stats, and memory use (maxmemory_human shows 0B: no Redis-side ceiling is set)
 kubectl exec -n $NS redis-0 -- redis-cli PING
 kubectl exec -n $NS redis-0 -- redis-cli INFO stats | grep -E 'keyspace_hits|keyspace_misses|expired_keys|evicted_keys'
 kubectl exec -n $NS redis-0 -- redis-cli INFO memory | grep -E 'used_memory_human|maxmemory_human'

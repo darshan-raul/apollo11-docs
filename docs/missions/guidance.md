@@ -130,4 +130,8 @@ In the walkthrough you will:
 - **Inspect** `EndpointSlice` addresses, CoreDNS resolution across `apollo-airlines-apps` and `apollo-airlines-ui`, MetalLB L2 IP assignment, and Envoy Gateway route attachment status.
 - **Break & recover** using the Substage 5 blind drill `scripts/fault-drill.sh` (`wrong-selector`, `bad-route-port`, `missing-tls-secret`, `missing-refgrant` via `--inject` / `--verify` / `--restore`), proving recovery with live `curl` requests to `*.apollo.local`.
 
+After the walkthrough, practise operating the edge yourself:
+- [Operate the edge: Ingress, Gateway routes and TLS](../operate/ingress-and-gateway): add a host and a certificate, reproduce `NotAllowedByListeners`, a bad `parentRef` and `NoMatchingListenerHostname`, and read Envoy's access log and `config_dump`.
+- [Operate MetalLB, CoreDNS and Services](../operate/load-balancer-dns-and-services): an assigned-but-unreachable IP, pool exhaustion, a CoreDNS outage, a Corefile edit, and kube-proxy `REJECT` rules.
+
 **Start reading:** [DNS and namespaces](../learn/networking/dns-and-namespaces).

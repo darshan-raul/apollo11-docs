@@ -7,7 +7,7 @@ description: "Authentication, authorization, and least-privilege RBAC over kube-
 
 *Command Module · Planned*
 
-:::warning[Planned module — design reference (no runnable lab yet)]
+:::warning[Planned module — design reference (standalone lab available)]
 `Apollo11/stages/stage8/` is a placeholder for a planned security rebuild on top of Stage 7. This chapter explains the design target cleanly—what you can verify against Stage 7 today versus what waits for Stage 8.
 :::
 
@@ -22,7 +22,7 @@ Every cluster mutation—reading `apollo-airlines-secrets`, patching a Deploymen
 In Stage 7 (`stages/stage7/helm/apollo11/templates/config/serviceaccount.yaml`), Apollo already creates dedicated `ServiceAccount`s for every workload with **`automountServiceAccountToken: false`**. Application Pods hold **zero** Kubernetes API tokens on disk because `booking`, `flight`, `search`, and `frontend` never need to talk to `kube-apiserver`.
 
 What is still missing until Stage 8:
-- **Human/CI scoping:** Local `kind` runs under `system:masters` (`cluster-admin`), which bypasses RBAC completely.
+- **Human/CI scoping:** Your local `kind` user (`kubernetes-admin`) is in group `kubeadm:cluster-admins`, which a ClusterRoleBinding grants `cluster-admin`. On Kubernetes 1.29 and later, kubeadm no longer puts the admin user in `system:masters`, the group that skips authorization. Either way, your laptop identity can do everything, and CI should not reuse it.
 - **Controller scoping:** Planned Stage 8 add-ons (External Secrets Operator, Stakater Reloader, Kyverno) need tight `Role` / `RoleBinding` rules rather than wildcard `verbs: ["*"]`.
 
 ## Check what your ServiceAccounts can do right now
@@ -41,11 +41,25 @@ kubectl --context kind-apollo11 auth can-i get pods -n apollo-airlines-apps \
 # Inspect the full effective permission matrix for booking's ServiceAccount
 kubectl --context kind-apollo11 auth can-i --list -n apollo-airlines-apps \
   --as=system:serviceaccount:apollo-airlines-apps:booking
+# Expected: only the built-in discovery rows, for example
+#   selfsubjectreviews.authentication.k8s.io        []  []  [create]
+#   selfsubjectaccessreviews.authorization.k8s.io   []  []  [create]
+#   selfsubjectrulesreviews.authorization.k8s.io    []  []  [create]
+#                                                   [/api/*]  []  [get]
+# No application resources appear: no Role or RoleBinding grants booking anything.
+
+# Who are you?
+kubectl --context kind-apollo11 auth whoami
+# Expected: Username kubernetes-admin, Groups [kubeadm:cluster-admins system:authenticated]
 
 # Inspect namespace Roles/RoleBindings and cluster-wide ClusterRoles/ClusterRoleBindings
 kubectl --context kind-apollo11 get role,rolebinding -n apollo-airlines-apps
 kubectl --context kind-apollo11 get clusterrole,clusterrolebinding | grep -E 'NAME|apollo|envoy|metallb'
 ```
+
+:::tip[Operate it: standalone lab]
+These checks only ever show `no`. To grant a verb, see `yes`, get a real `403 Forbidden` with a ServiceAccount token, and remove an over-broad binding, run [Operate: RBAC, Pod Security Admission and kubectl debug](../../operate/rbac-and-psa) on a throwaway `apollo11-rbac` cluster.
+:::
 
 ## Mental model: Least-privilege RBAC
 
@@ -56,7 +70,10 @@ kubectl --context kind-apollo11 get clusterrole,clusterrolebinding | grep -E 'NA
 | `RoleBinding` | Single namespace | Attaches a `Role` (or `ClusterRole`) to a `User`, `Group`, or `ServiceAccount` inside one namespace. |
 | `automountServiceAccountToken: false` | Pod / SA | Prevents an exploited app container from reading a bearer token to call `kube-apiserver`. |
 
-Notice two common traps: **RBAC is additive only** (there are no "deny" rules, so start from zero and grant narrowly) and **never grant `verbs: ["*"]` or `system:masters` to automation**.
+Notice three common traps:
+- **RBAC is additive only.** There are no "deny" rules, so start from zero and grant narrowly.
+- **`resourceNames` cannot narrow `list` or `watch`.** Those requests name no object, so a rule restricted to one Secret name never matches them.
+- **Never give automation `verbs: ["*"]`, `cluster-admin` or `system:masters`.**
 
 <KnowledgeCheck
   title="Check your understanding"
@@ -74,12 +91,12 @@ Notice two common traps: **RBAC is additive only** (there are no "deny" rules, s
     {
       question: "Why does kubectl auth can-i still return yes for local admin commands even with no custom Roles?",
       options: [
-        "Local kind kubeconfigs belong to system:masters, a built-in superuser group that bypasses RBAC.",
+        "The kind admin user is in group kubeadm:cluster-admins, which a ClusterRoleBinding grants cluster-admin.",
         "RBAC defaults to allow-all for every ServiceAccount.",
         "automountServiceAccountToken: false grants admin."
       ],
       answer: 0,
-      explanation: "ServiceAccounts start with zero permissions; system:masters bypasses RBAC and must never be used for workloads."
+      explanation: "On Kubernetes 1.29+ kubeadm binds the admin group to cluster-admin through ordinary RBAC (kubectl auth whoami shows the group). ServiceAccounts start with zero permissions."
     },
     {
       question: "Why should a RoleBinding never point a workload to ClusterRole/cluster-admin?",

@@ -237,7 +237,9 @@ helm show all "$C" | head -n 40
 helm show readme "$C"
 
 # Validate rendered manifests against live kube-apiserver CRDs & webhooks without saving a revision
-helm upgrade apollo11 "$C" -n apollo-airlines-apps -f "$C/values-dev.yaml" --install --dry-run=server
+# (keep apply.sh's bundle flags, or the release tries to own the Envoy/MetalLB objects apply.sh installed)
+helm upgrade apollo11 "$C" -n apollo-airlines-apps -f "$C/values-dev.yaml" --install --dry-run=server \
+  --set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false
 ```
 
 Both invalid commands abort immediately with `values don't meet the specifications of the schema(s)`, naming the offending path (`/apps/booking/replicas`).
@@ -309,12 +311,17 @@ kubectl get secret -n apollo-airlines-apps -l owner=helm
 
 You will see `sh.helm.release.v1.apollo11.v1`—a Secret storing the compressed chart, merged values, hooks, and rendered YAML for revision `1` (`helm get manifest --revision N` and `helm get all` read directly from it).
 
-That Release Secret is also how **`helm upgrade` computes a 3-way strategic merge patch** rather than blindly applying the new YAML:
-1. **Old release manifest** (from `sh.helm.release.v1.<name>.vN`)
-2. **Live cluster state** (fetched from `kube-apiserver`)
-3. **New rendered manifest** (produced locally by your upgrade command)
+That Release Secret is also what `helm upgrade` compares against. Helm reads the **old release manifest** from `sh.helm.release.v1.<name>.vN`, renders the **new manifest**, and then:
 
-All three inputs are required. Comparing **old vs. new** tells Helm which resources or fields were deleted from the chart so it can **prune** them cleanly, while comparing against **live cluster state** preserves fields that `kube-apiserver` or controllers defaulted after creation (such as `Service.spec.clusterIP`, `status`, or defaulted probe fields) instead of overwriting them.
+- **Deletes** objects that were in the old manifest but are gone from the new one. That is how Helm prunes, and why it needs the stored record.
+- **Creates or updates** the rest. How it updates depends on the apply method recorded with the release:
+
+| Apply method | When Helm 4 uses it | How live-only fields survive |
+|---|---|---|
+| **Server-side apply** | Default for new installs (`helm install --server-side` defaults to `true`). `helm upgrade --server-side=auto` keeps whatever the previous release used | The API server tracks field ownership (`managedFields`). Fields Helm never set, such as `Service.spec.clusterIP`, stay with their owner. Conflicts with another manager fail unless you pass `--force-conflicts` |
+| **Client-side 3-way merge** | Releases first installed with Helm 3, or `--server-side=false` | Helm builds a patch from old manifest, live object and new manifest, so fields defaulted in the cluster are not overwritten |
+
+Under Helm 4 a fresh `apply.sh` install therefore uses server-side apply.
 
 Now prove why **`STATUS: deployed` does not mean healthy Pods**:
 
@@ -339,7 +346,7 @@ Notice `--reuse-values` keeps the `dev` overrides already stored on the release 
 |---|---|---|
 | *(none)* | No | Reports `deployed` as soon as `kube-apiserver` accepts YAML (even if Pods fail). |
 | `--wait` | Yes (up to `--timeout`) | Marks release `failed` without auto-reverting. |
-| `--rollback-on-failure` *(Helm 4)* / `--atomic` *(Helm 3)* | Yes | Marks release `failed` and automatically rolls back to the last good revision. |
+| `--rollback-on-failure` *(Helm 4)* / `--atomic` *(Helm 3; deprecated alias in Helm 4)* | Yes | Marks release `failed` and automatically rolls back to the last good revision. |
 
 When you want to remove the release directly without running `teardown.sh`:
 
@@ -361,7 +368,7 @@ Standard templates apply together during an upgrade. When a `Job` or `Pod` must 
 - **Ordering (`helm.sh/hook-weight`):** An integer string (default `"0"`) sorted ascending (`"-5"` → `"0"` → `"5"`) within the same hook phase; Helm waits for each hook Job/Pod to finish before advancing.
 - **Cleanup (`helm.sh/hook-delete-policy`):** Controls when Helm deletes the hook resource: `before-hook-creation` (default when omitted—deletes any leftover Pod/Job from the last run right before creating the new one), `hook-succeeded`, and `hook-failed`.
 
-Because hooks run outside normal release tracking, `helm uninstall` does **not** remove hook resources unless they also have `post-delete` or were cleaned by `hook-succeeded`—and **Argo CD ignores `helm.sh/hook` annotations** when rendering via `helm template` (it uses `argocd.argoproj.io/hook` instead).
+Because hooks run outside normal release tracking, `helm uninstall` does **not** remove hook resources unless a `hook-delete-policy` cleaned them up. **Argo CD maps most Helm hooks onto its own:** `pre-install`/`pre-upgrade` become `PreSync`, `post-install`/`post-upgrade` become `PostSync`, and `hook-weight` becomes a sync wave. Hooks with no Argo equivalent, including Helm's test hooks, are ignored. That is why Apollo's `smoke-test.yaml` Pod never appears in the Argo CD environments.
 
 ### 2. The `crds/` folder lifecycle trap
 
@@ -389,9 +396,11 @@ dependencies:
     repository: oci://registry-1.docker.io/bitnamicharts
 ```
 
+Apollo's `Chart.yaml` declares no `dependencies:`, so `helm dependency update` has nothing to fetch for it. The command matters for charts that do declare them:
+
 ```bash
-# Resolve dependencies into charts/, package the chart, and push/pull via OCI
-helm dependency update stages/stage5/helm/apollo11
+# Resolve dependencies into charts/ (only for charts that declare them), package, and push/pull via OCI
+helm dependency update <chart-with-dependencies>
 helm package stages/stage5/helm/apollo11                 # writes apollo11-1.0.0.tgz
 helm registry login ghcr.io -u <github-user>
 helm push apollo11-1.0.0.tgz oci://ghcr.io/<owner>/charts
@@ -452,5 +461,7 @@ Helm runs only when a human or CI script invokes it—it **never watches for man
     }
   ]}
 />
+
+**Practise it:** [Operate Helm](../../operate/helm.md) walks through a hand-typed install, a previewed values change, rollback, a stuck `pending-upgrade`, template error drills and authoring a new value.
 
 Next: [Kustomize comparison](./kustomize-comparison) compares Helm templates against Kustomize's template-free YAML overlays.

@@ -135,7 +135,7 @@ Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 />
 
 In this module you will:
-- **Author-Before-Bootstrap:** Practice writing `booking-cm.yaml`, `booking-dep.yaml`, and `booking-svc.yaml` (`type: ClusterIP`) from starter templates in `Apollo11/learner-work/stage1/` and validate them with `bash learner-work/stage1/check.sh`.
+- **Author and deploy:** write `booking-lab`'s ConfigMap, Deployment and `ClusterIP` Service from starter templates in `Apollo11/learner-work/stage1/`, validate them with `bash learner-work/stage1/check.sh`, then apply them next to the live `booking` and prove `/readyz` returns `200`.
 - **Build & deploy** all 30 resource manifests (35 YAML files including `kustomization.yaml`; 42 resources) with `stages/stage1/scripts/apply.sh`.
 - **Inspect, break & recover** live endpoints, ConfigMap reloads, tokenless ServiceAccounts, bounded Jobs, rollouts, and `emptyDir` data loss, then confirm with `scripts/verify.sh` (197 checks).
 
@@ -146,5 +146,14 @@ Once Stage 1 is running—and **before tearing it down**—try the daily cluster
 1. [Contexts and a second cluster](../flight-deck/contexts-and-clusters) — preventing cross-cluster mistakes.
 2. [k9s](../flight-deck/k9s) — fast terminal UI for inspecting Apollo live.
 3. [Headlamp](../flight-deck/headlamp) — visual object-relationship graphs.
+
+### Operate on your own
+
+The flight deck only inspects. These runbooks make you change and fix things:
+
+- [Debug broken workloads](../operate/debugging-workloads.md) — six hidden faults from `learner-work/stage1/mystery-faults.sh`.
+- [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) — every object and mutating verb from an empty file.
+- [Operate kind clusters](../operate/kind-operations.md) — kind configs, port mappings, `kind load`, node logs.
+- [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md) — scale, edit, shell, port-forward and diagnose from the UIs.
 
 **Start reading:** [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) (or jump straight into [Services and readiness](../learn/workloads/services-and-readiness)).

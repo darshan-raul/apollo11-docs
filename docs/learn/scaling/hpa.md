@@ -75,9 +75,11 @@ kubectl get deploy search -n apollo-airlines-apps -o jsonpath='{.spec.template.s
 ```
 
 Inspect `.status.conditions` in the `kubectl get hpa ... -o yaml` output whenever scaling behaves unexpectedly:
-- **`AbleToScale`:** Can the HPA controller fetch the `Deployment` scale subresource?
-- **`ScalingActive`:** Is the metric source healthy? (`False` with `FailedGetResourceMetric` when `metrics-server` is down or `resources.requests.cpu` is missing.)
-- **`ScalingLimited`:** Did `minReplicas`, `maxReplicas`, or `behavior` policies clamp the desired count?
+- **`AbleToScale`:** Can the HPA controller read and update the `Deployment` scale subresource? Reason `ScaleDownStabilized` here means the scale-down window is holding a higher recent recommendation.
+- **`ScalingActive`:** Is the metric source healthy? (`False` with `FailedGetResourceMetric` when `metrics-server` is down or `resources.requests.cpu` is missing. The message names which.)
+- **`ScalingLimited`:** Did `minReplicas`, `maxReplicas`, or `behavior` policies clamp the desired count? Reasons: `DesiredWithinRange` (no clamp), `TooManyReplicas`, `TooFewReplicas`, `ScaleUpLimit`.
+
+The decision log is in the events: `SuccessfulRescale  New size: 3; reason: cpu resource utilization (percentage of request) above target`. [Operate: HPA and VPA, Task 1](../../operate/hpa-and-vpa.md#task-1-read-a-healthy-hpa) walks through a full annotated `kubectl describe hpa`.
 
 ### Debugging `<unknown>` targets and `metrics-server`
 
@@ -90,7 +92,9 @@ kubectl logs -n kube-system deploy/metrics-server --tail=40
 kubectl get deploy metrics-server -n kube-system -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
 ```
 
-`metrics-server` in `kind` requires `--kubelet-insecure-tls` because kind kubelets present self-signed certificates without node `InternalIP` SANs. Without that flag, `v1beta1.metrics.k8s.io` fails TLS verification, `kubectl top` errors out, and HPA reports `<unknown>`.
+`metrics-server` in `kind` requires `--kubelet-insecure-tls` because kind kubelets present self-signed certificates without node `InternalIP` SANs. Without that flag, metrics-server's scrapes of the kubelets fail with `x509` errors in its logs. It never becomes Ready, so `v1beta1.metrics.k8s.io` reports `Available=False`, `kubectl top` errors out, and the HPA reports `<unknown>`. The other hop, from the API server to metrics-server, is not the problem: the bundled `APIService` already sets `insecureSkipTLSVerify: true`.
+
+[Operate: HPA and VPA, Tasks 3–4](../../operate/hpa-and-vpa.md#task-3-break-and-fix-metrics-server-down) break both causes on purpose and show the exact condition messages.
 
 Now watch live scaling in two terminals:
 
@@ -102,12 +106,48 @@ watch -n3 "kubectl get hpa search-hpa -n apollo-airlines-apps; kubectl get pods 
 bash stages/stage7/scripts/scaling-lab.sh run
 ```
 
-`scaling-lab.sh` temporarily lowers `search-hpa`'s target to `10%` and its scale-down window to `30s` so a laptop run scales `1 → 3 → 1` within minutes, deploys `search-load`, waits for scale-out across both worker nodes, deletes `search-load`, and restores everything on exit. (If interrupted, run `bash stages/stage7/scripts/scaling-lab.sh cleanup`.)
+`scaling-lab.sh` temporarily lowers `search-hpa`'s target to `10%` and its scale-down window to `30s` so a laptop run scales `1 → 3 → 1` within minutes, deploys `search-load` (in-cluster `wget` loops, not k6), waits until ready replicas exceed `minReplicas`, prints where they landed (it does not assert the spread; read the `NODE` column), deletes `search-load`, and restores everything on exit. (If interrupted, run `bash stages/stage7/scripts/scaling-lab.sh cleanup`.)
+
+### Who owns `spec.replicas`
+
+Two writers set `deploy/search`'s replica count: the HPA, and whoever applies the chart. `templates/apps/search.yaml` always renders `replicas: {{ $appCfg.replicas }}`. As a result:
+
+| Deploy path | What happens to replicas on deploy |
+|---|---|
+| `helm upgrade` (and `apply.sh`) | Reset to `apps.search.replicas` (dev 1, default 2, prod 3); the HPA raises them again within about 15 s |
+| Argo CD (Stage 5) | Left alone: the Applications set `ignoreDifferences: /spec/replicas` for `search` |
+
+The usual chart pattern is to omit `replicas` while an HPA is enabled. Until the chart does that, see [Operate: HPA and VPA, Task 8](../../operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset) for safe ways to deploy during a peak.
 
 <details>
 <summary>Under the hood (optional): metrics-server vs. Prometheus</summary>
 
 `metrics-server` powers `kubectl top` and HPA in memory via the lightweight `v1beta1.metrics.k8s.io` `APIService`, whereas Stage 6's Prometheus stores time-series history for Grafana dashboards, SLO burn rates, and alerting.
+
+</details>
+
+<details>
+<summary>Under the hood (optional): more than one metric, and metrics other than CPU</summary>
+
+`spec.metrics` is a list. With two entries, the HPA computes a replica count for each and uses the larger one:
+
+```yaml
+metrics:
+  - type: Resource
+    resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
+  - type: Resource
+    resource: {name: memory, target: {type: Utilization, averageUtilization: 80}}
+```
+
+CPU and memory come from `metrics.k8s.io` (metrics-server). Other metric types read other APIs, which Apollo does not install:
+
+| Type | Example for search | Served by | Without it |
+|---|---|---|---|
+| `Pods` | Average requests/s per Pod: `{metric: {name: http_requests_per_second}, target: {type: AverageValue, averageValue: "20"}}` | `custom.metrics.k8s.io`, for example prometheus-adapter mapping `sum(rate(http_requests_total{service="search"}[1m])) by (pod)` | `<unknown>`, `FailedGetPodsMetric` |
+| `Object` | A value for one object, such as requests/s on an HTTPRoute | `custom.metrics.k8s.io` | `FailedGetObjectMetric` |
+| `External` | A value outside the cluster, such as a queue length | `external.metrics.k8s.io` (adapter or KEDA) | `FailedGetExternalMetric` |
+
+Why this matters for search: once the cache is on, most requests cost little CPU, so a CPU target can lag behind real traffic. Requests per second per Pod tracks load directly. Search already exports `http_requests_total`. The first debugging step for any of these types is `kubectl get --raw /apis/custom.metrics.k8s.io/v1beta1 | jq '.resources[].name'`. The planned Stage 11 KEDA track covers event-driven scaling.
 
 </details>
 

@@ -54,7 +54,9 @@ Look at `stages/stage4/k8s/apps/booking/booking-dep.yaml`:
 
 **Why Stage 4 narrows `/healthz/ready` to `booking-db` only:** In Stage 3, `booking`'s `/readyz` checked `booking-db`, `identity`, `flight`, *and* `notification`. Whenever `notification` or Redis had a brief blip, `booking` failed readiness and went down too—even though bookings still worked! In Stage 4, each service checks only its own database or Redis.
 
-**How StatefulSets probe:** `booking-db`, `flight-db`, `identity-db`, and `redis` use `exec` probes (`pg_isready` and `redis-cli ping`) with no `startupProbe`—because Postgres doesn't accept connections until `initdb` finishes.
+**How StatefulSets probe:** `booking-db`, `flight-db`, `identity-db`, and `redis` use `exec` probes (`pg_isready` and `redis-cli ping`) with no `startupProbe`. That is enough for Apollo's small demo databases, but it is not a start-up check:
+- During first-time initialization, the Postgres image runs a temporary server on the Unix socket only. `pg_isready` without `-h` connects through that socket, so readiness can pass before Postgres accepts TCP connections. `pg_isready -h 127.0.0.1` tests the real listener.
+- Without a `startupProbe`, liveness (`10s` delay, `10s × 3`) restarts a Postgres whose crash recovery takes longer than about 40 s. Large production databases add a `startupProbe` with a long budget.
 
 ## Inspect probes live
 
@@ -123,5 +125,7 @@ When readiness fails, `EndpointSlice` drops the Pod IP from `ready: true` endpoi
     }
   ]}
 />
+
+To practise a startup-probe failure and compare its events with liveness and readiness failures, see [Operate drains, disruptions and probe failures, Task 4](../../operate/drains-and-disruptions.md#task-4-diagnose-a-startup-probe-failure).
 
 Next: [Termination and draining](./termination-and-draining) shows how `preStop` and `SIGTERM` eliminate dropped requests during rolling updates.

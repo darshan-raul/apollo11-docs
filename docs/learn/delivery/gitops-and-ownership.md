@@ -73,6 +73,7 @@ Helm and Kustomize still wait for **a human or CI script** to run a command—an
 
 - **Tracking ID (`tracking-id` annotation vs. `app.kubernetes.io/instance` label):** Argo CD must know which cluster objects belong to which `Application` so `prune: true` does not delete unrelated workloads. Legacy Argo CD tracked ownership via the `app.kubernetes.io/instance` label—which **collides with Helm charts** because Helm templates (including Apollo's `_helpers.tpl`) already emit `app.kubernetes.io/instance: {{ .Release.Name }}`. Modern Argo CD defaults to the **`argocd.argoproj.io/tracking-id` annotation** (encoding `<app>:<group>/<kind>:<namespace>/<name>`), avoiding label collisions completely.
 - **Server-Side Diff vs. client-side 3-way diff:** Client-side 3-way diff compares Git manifests against live cluster objects and `last-applied-configuration` inside the controller, frequently triggering false `OutOfSync` noise on API-server defaults or mutating webhooks. Setting `argocd.argoproj.io/compare-options: ServerSideDiff=true` sends a Server-Side Apply **dry-run** to `kube-apiserver` so schema defaults and admission mutations run before diffing.
+- **`ignoreDifferences` affects diffing, not syncing, unless you say so:** by default an ignored field is still overwritten whenever the app syncs for another reason. Stage 7's `apollo11-dev` ignores `search`'s `/spec/replicas` *and* sets the sync option `RespectIgnoreDifferences=true`, so a sync leaves the HPA's replica count alone instead of resetting it to the chart's value (`stages/stage7/argocd/applications/dev.yaml`).
 - **Intentional drift exclusions (`ignoreDifferences`):** When controllers, HPAs, admission webhooks, or on-call engineers legitimately mutate specific fields in-cluster, tell Argo CD to ignore those paths using JSON Pointers (`jsonPointers`), jq selectors (`jqPathExpressions`), or SSA field managers (`managedFieldsManagers`):
 
 ```yaml
@@ -181,10 +182,11 @@ spec:
 | `PruneLast=true` | Creates/updates new objects first and prunes removed ones at the end of the sync to prevent brief outages. |
 | `ApplyOutOfSyncOnly=true` | Applies only resources with actual diffs rather than all 58+ manifests on every sync. |
 | `revisionHistoryLimit` | Caps stored `status.history` entries (`10` in `dev`/`staging`, `50` in `prod`) available to `argocd app rollback`. |
+| `source.helm.parameters` | Helm `--set` values. Argo CD's precedence is `parameters > valuesObject > values > valueFiles`, so Apollo's `image.repository`, `image.tag`, namespaces and platform toggles come from the Application, not from `values-<env>.yaml`. Editing `image.tag` in a values file changes nothing; change the parameter. |
 
 ### 3. Sync Phases and Waves
 
-Argo CD ignores `helm.sh/hook` annotations when rendering with `helm template`. Use Argo CD's native annotations when ordering migrations, schema seeds, or post-deploy checks:
+Argo CD maps Helm hooks onto its own: `helm.sh/hook: pre-install`/`pre-upgrade` run as `PreSync`, `post-install`/`post-upgrade` as `PostSync`, and `helm.sh/hook-weight` acts as a sync wave. Hooks with no Argo equivalent, including Helm's test hooks such as Apollo's `smoke-test.yaml`, are ignored. In charts written for Argo CD, use the native annotations:
 
 ```yaml
 metadata:
@@ -201,7 +203,7 @@ Remember one key boundary: **Argo CD renders the chart via `helm template` and a
 
 ### 4. Scaling GitOps: App-of-Apps vs. `ApplicationSet`
 
-Apollo manages three hand-authored `Application` files (`dev.yaml`, `staging.yaml`, `prod.yaml`) under `AppProject/apollo-airlines`. As teams grow to dozens of services or clusters, two scaling patterns emerge:
+Apollo manages three hand-authored `Application` files (`dev.yaml`, `staging.yaml`, `prod.yaml`) under `AppProject/apollo-airlines`. `scripts/bootstrap.sh` applies them with `kubectl`; they are **not** themselves managed by Argo CD. A pushed edit to `applications/dev.yaml` therefore has no effect until you re-run `bootstrap.sh`, and `argocd app set` changes survive only until the next bootstrap. An app-of-apps root would close that gap. As teams grow to dozens of services or clusters, two scaling patterns emerge:
 
 | Pattern | How it generates `Application`s | Tradeoffs & `AppProject` guardrails |
 |---|---|---|
@@ -281,7 +283,7 @@ argocd app list --grpc-web
 # NAME                    CLUSTER                         NAMESPACE                 PROJECT          STATUS     HEALTH   SYNCPOLICY
 # argocd/apollo11-dev     https://kubernetes.default.svc  apollo-airlines-dev-apps  apollo-airlines  Synced     Healthy  Auto-Prune
 # argocd/apollo11-staging https://kubernetes.default.svc  apollo-airlines-staging-apps apollo-airlines Synced Healthy  Auto-Prune
-# argocd/apollo11-prod    https://kubernetes.default.svc  apollo-airlines-prod-apps apollo-airlines  OutOfSync  Healthy  Manual
+# argocd/apollo11-prod    https://kubernetes.default.svc  apollo-airlines-prod-apps apollo-airlines  OutOfSync  Missing  Manual   (nothing synced yet)
 
 # Inspect source revision, parameters, conditions, and resource tree
 argocd app get apollo11-prod --grpc-web
@@ -299,6 +301,9 @@ argocd app history apollo11-prod --grpc-web
 # 0   2026-10-24 14:10:00 +0000 UTC  18c887e6c2dde6f86cccc521686c636d0e3c3f34
 # 1   2026-10-24 15:02:11 +0000 UTC  4f9a21b...
 argocd app rollback apollo11-prod 0 --grpc-web
+# On dev/staging (automated sync) the same command is refused:
+#   rollback cannot be initiated when auto-sync is enabled
+# Revert in Git instead, or pause automation first (see Operate Argo CD, Task 4).
 
 # Delete an Application: default cascades (prunes workloads via resources-finalizer)
 argocd app delete apollo11-dev --grpc-web
@@ -374,7 +379,9 @@ kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.repli
 | **`ComparisonError` / `InvalidSpecError` / `SyncError`** | `argocd app get apollo11-dev --grpc-web` or `kubectl get app apollo11-dev -n argocd -o jsonpath='{.status.conditions}'` | `InvalidSpecError`: fix bad `repoURL`, `targetRevision`, or `AppProject` restriction (`403`). `ComparisonError`: check `helm template` / `argocd-repo-server` logs. `SyncError`: check cluster quota, CRD readiness, or RBAC in `argocd-application-controller` logs. |
 | **Controller didn't pick up a new Git push yet** | Default Git polling interval is 3 minutes | Force a cache-bypassing hard refresh: `argocd app get apollo11-dev --hard-refresh --grpc-web` or `kubectl annotate app apollo11-dev -n argocd argocd.argoproj.io/refresh=hard --overwrite`. |
 | **Rendering or apply controller errors** | `kubectl logs -n argocd -l app.kubernetes.io/name=argocd-repo-server --tail=100` (render) and `kubectl logs -n argocd -l app.kubernetes.io/name=argocd-application-controller --tail=100` (sync/diff) | Fix chart/value errors reported by `repo-server` or server-side apply conflicts reported by `application-controller`. |
-| **Helm-to-Argo adoption ownership collision** | Installed via `apply.sh --mode helm` first, then bootstrapped Argo CD → `OutOfSync` or shared-ownership errors | Tear down Helm first (`bash stages/stage5/scripts/teardown.sh --mode helm`) before bootstrapping, or adopt existing objects explicitly with `argocd app sync <app> --replace --grpc-web` (never let both own the same namespaces). |
+| **Helm-to-Argo adoption ownership collision** | Installed via `apply.sh --mode helm` first, then bootstrapped Argo CD → `OutOfSync` or shared-ownership errors | Tear down Helm first (`bash stages/stage5/scripts/teardown.sh --mode helm`) before bootstrapping. Never let two installers own the same namespaces. |
+| **`rollback cannot be initiated when auto-sync is enabled`** | `argocd app rollback` on `apollo11-dev` / `-staging` | `git revert` the bad commit and push, or `argocd app set <app> --sync-policy none`, roll back, fix Git, then re-enable automation. |
+| **Values-file edit has no effect** | `argocd app manifests <app> \| grep image:` still shows the old tag | The Application's Helm parameter overrides `valueFiles`; change the parameter and re-run `bootstrap.sh`. |
 | **Application or namespace stuck `Terminating`** | `kubectl get app -n argocd` stays `Terminating` when `AppProject` or controller is already gone, blocking `resources-finalizer.argocd.argoproj.io` | Clear the finalizer only when you intend to remove the orphaned CR (and clean tenant namespaces separately): `kubectl patch app apollo11-dev -n argocd --type merge -p '{"metadata":{"finalizers":[]}}'` (automated by `argocd/scripts/teardown.sh --full`). |
 
 ## Check your understanding
@@ -424,5 +431,7 @@ kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.repli
     }
   ]}
 />
+
+**Practise it:** [Operate Argo CD](../../operate/argocd.md) has the login, drift, Git delivery, rollback and break/fix drills (`Degraded`, `ComparisonError`, AppProject denial) as runnable tasks.
 
 Next: [Promotion and rollback](./promotion-and-rollback) covers moving tested builds from `dev` → `staging` → `prod` and why `helm rollback` cannot undo database migrations.

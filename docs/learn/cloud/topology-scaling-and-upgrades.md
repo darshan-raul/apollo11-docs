@@ -51,10 +51,47 @@ kubectl --context "$KUBE_CONTEXT" uncordon apollo11-worker
 kubectl --context "$KUBE_CONTEXT" wait --for=condition=Ready pod/booking-db-0 -n apollo-airlines-apps --timeout=90s
 ```
 
+Expected `drain` output (excerpt; Pod names and DaemonSet list vary with what is deployed):
+
+```text
+node/apollo11-worker cordoned
+Warning: ignoring DaemonSet-managed Pods: kube-system/kindnet-xxxxx, kube-system/kube-proxy-xxxxx, ...
+evicting pod apollo-airlines-apps/booking-xxxxx-yyyyy
+evicting pod apollo-airlines-apps/booking-db-0
+pod/booking-xxxxx-yyyyy evicted
+pod/booking-db-0 evicted
+node/apollo11-worker drained
+```
+
+If you see `error when evicting pods/"booking-..." (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.`, the PDB has no headroom (`ALLOWED DISRUPTIONS: 0`). `drain` keeps retrying until another replica is Ready elsewhere or you press `Ctrl+C`.
+
 Observe three real behaviors during the drain:
-- **DaemonSets stay** (`--ignore-daemonsets` skips `kindnet` and `kube-proxy`).
+- **DaemonSets stay.** `--ignore-daemonsets` skips every DaemonSet Pod, for example `kindnet` and `kube-proxy`, plus any observability agents you deployed.
 - **`booking` moves safely** (when `ALLOWED DISRUPTIONS: 1`, `booking-pdb` allows evicting one replica onto `apollo11-worker2`; draining a second node simultaneously would be rejected by the Eviction API).
 - **Pinned local PVs stall `StatefulSet`s:** If `booking-db-0`'s `local-path` PV is pinned to `apollo11-worker`, its replacement Pod stays `Pending` until `apollo11-worker` uncordons—the exact local equivalent of an EBS volume locked to `us-east-1a`.
+
+### Part C — See the signal Cluster Autoscaler reacts to (`kind`)
+
+kind has no node groups, so nothing adds a node. You can still produce the exact trigger Cluster Autoscaler watches for: an **unschedulable** Pod.
+
+```bash
+kubectl --context "$KUBE_CONTEXT" create namespace capacity-lab
+kubectl --context "$KUBE_CONTEXT" -n capacity-lab run too-big --image=busybox:1.37.0 \
+  --overrides='{"spec":{"containers":[{"name":"too-big","image":"busybox:1.37.0","command":["sleep","3600"],"resources":{"requests":{"cpu":"64"}}}]}}'
+kubectl --context "$KUBE_CONTEXT" -n capacity-lab get pod too-big
+kubectl --context "$KUBE_CONTEXT" -n capacity-lab get events --field-selector reason=FailedScheduling -o custom-columns=MSG:.message
+kubectl --context "$KUBE_CONTEXT" delete namespace capacity-lab
+```
+
+Expected output (excerpt):
+
+```text
+too-big   0/1   Pending   0   5s
+0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient cpu. preemption: 0/3 nodes are available: ...
+```
+
+- **What it proves:** the scheduler cannot place the Pod anywhere for lack of CPU.
+- **On EKS:** Cluster Autoscaler reads the same `Pending` + `Insufficient cpu` condition, simulates whether a new node from some node group would fit the Pod, and raises that Auto Scaling Group's desired count. A request larger than any instance type (64 CPUs here) would instead produce `NotTriggerScaleUp`.
 
 ### Inspecting Cluster Autoscaler on cloud nodes (planned)
 

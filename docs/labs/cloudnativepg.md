@@ -24,7 +24,7 @@ This mission creates a small `booking-evidence` database (`booking_evidence` tab
 |---|---|---|
 | **CNPG `Cluster` + `booking-lab-rw` Service** | Operator promotes a standby on primary Pod deletion and updates `booking-lab-rw` endpoints automatically | Does **not** migrate Stage 3–7 `booking-db` or guarantee zero data loss on abrupt failure |
 | **PostgreSQL async streaming replication** | Standby receives committed WAL continuously after the primary commits | Does **not** wait for standby flush before acknowledging writes (recent writes can be lost on sudden primary loss) |
-| **`pg_dump` + separate `booking_restore` DB** | Logical SQL dump is readable and restorable without touching the surviving source database | Does **not** provide physical WAL archiving, Point-in-Time Recovery (PITR), or an RPO measurement; Stage 9's Velero backup/restore lab remains separate |
+| **`pg_dump` + separate `booking_restore` DB** | Logical SQL dump is readable and restorable without touching the surviving source database | Does **not** provide physical WAL archiving, Point-in-Time Recovery (PITR), or an RPO measurement; the Velero backup/restore lab planned for Stage 9 is separate |
 
 ## Manifest anatomy: `cluster.yaml`
 
@@ -131,6 +131,54 @@ kubectl cnpg logs cluster booking-lab -n apollo-data-lab
  booking-lab-2    | streaming | async
 (1 row)
 ```
+
+### Drive a failover yourself
+
+:::caution[Unverified]
+This sequence was written against `cluster.yaml` and `verify.sh` at the pinned commit. It has not yet been run live, and the `STATUS` wording comes from CloudNativePG phase names, which vary by operator version.
+:::
+
+Watch the `Cluster` in a second shell (with the same `KUBECONFIG`):
+
+```bash
+kubectl -n apollo-data-lab get cluster booking-lab -w
+```
+
+In the first shell, write a row through the read-write Service, delete the primary, and check the row on the new primary:
+
+```bash
+primary=$(kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.currentPrimary}')
+kubectl -n apollo-data-lab exec "$primary" -- psql -U postgres -d booking \
+  -c "INSERT INTO booking_evidence VALUES ('APOLLO-002', 'failover-drill')"
+kubectl -n apollo-data-lab delete pod "$primary"
+sleep 20
+new=$(kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.currentPrimary}')
+echo "old=$primary new=$new"
+kubectl -n apollo-data-lab exec "$new" -- psql -U postgres -d booking -tAc \
+  "SELECT reference FROM booking_evidence ORDER BY 1"
+kubectl -n apollo-data-lab get endpointslices -l kubernetes.io/service-name=booking-lab-rw \
+  -o jsonpath='{.items[0].endpoints[*].targetRef.name}{"\n"}'
+```
+
+Expected:
+
+```text
+# watch shell
+booking-lab   2   1   Failing over               booking-lab-2
+booking-lab   2   2   Cluster in healthy state   booking-lab-2
+# first shell
+old=booking-lab-1 new=booking-lab-2
+APOLLO-001
+APOLLO-002
+booking-lab-2
+```
+
+- **What changed:** `.status.currentPrimary` and the `booking-lab-rw` endpoint both moved to `booking-lab-2`. `booking-lab-1` comes back as a standby.
+- **Why `APOLLO-002` survived:** it committed and streamed to the standby before the delete. A graceful Pod delete gives the primary time to ship its WAL. A crash (node power loss) with `sync_state=async` can lose the last commits.
+- **If `new` equals `old`:** the operator restarted the same instance faster than it promoted a standby. Wait, re-read `.status.currentPrimary`, and check `kubectl -n apollo-data-lab describe cluster booking-lab` events.
+- **Clean up the drill row** before `verify.sh`: `kubectl -n apollo-data-lab exec "$new" -- psql -U postgres -d booking -c "DELETE FROM booking_evidence WHERE reference='APOLLO-002'"`.
+
+### Run the verifier
 
 Read `verify.sh`, then run it and retain the output:
 

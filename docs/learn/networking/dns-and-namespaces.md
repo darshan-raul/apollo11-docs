@@ -154,18 +154,22 @@ When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-air
 kubectl run dns-debug --rm -it --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -n apollo-airlines-ui -- sh -c '
   dig +search +noall +answer identity.apollo-airlines-apps
   dig @10.96.0.10 SRV _dns._udp.kube-dns.kube-system.svc.cluster.local +noall +answer
-  dig +search +stats example.com | grep -E "QUESTION SECTION|status:|Query time"
-  dig @10.96.0.10 example.com. +noall +answer +stats | grep -E "example\.com|Query time"
+  dig +search +noall +answer example.com
 '
 ```
 
 ```text
 identity.apollo-airlines-apps.svc.cluster.local. 30 IN A 10.96.x.y
 _dns._udp.kube-dns.kube-system.svc.cluster.local. 30 IN SRV 0 100 53 kube-dns.kube-system.svc.cluster.local.
-;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN ...   # example.com walks search suffixes under ndots:5 before querying upstream
+example.com.  ...  IN A  <public address>      # empty if the kind node has no upstream DNS
 ```
 
-Notice how the live output confirms both models above: `_dns._udp.kube-dns.kube-system.svc.cluster.local` resolves to port `53` on `kube-dns` via `SRV`, while `example.com` (1 dot) hits `NXDOMAIN` across the search list under `ndots:5` before reaching upstream unless you append a trailing `.`.
+- The `SRV` answer confirms port `53` on `kube-dns`.
+- `dig` prints only the **final** answer. The three `NXDOMAIN` queries that `ndots:5` causes for `example.com` (one per search suffix) happen first but are not shown. To see them, turn on CoreDNS query logging ([Operate MetalLB, CoreDNS and Services, Task 5](../../operate/load-balancer-dns-and-services#task-5-edit-the-corefile-safely-query-logging)).
+
+:::caution[Unverified]
+The `dig` output above is the expected shape, not a recorded run.
+:::
 
 To lower `ndots` or override DNS settings on a workload Pod, combine `dnsPolicy` and `dnsConfig`:
 
@@ -194,7 +198,7 @@ spec:
 | **ConfigMaps & Secrets** | Pods can only reference ConfigMaps/Secrets in their **own** namespace (`ui` never sees `POSTGRES_PASSWORD`). |
 | **Service selectors** | A `Service` selector matches Pods only inside the **same** namespace. |
 | **RBAC & Quotas** | `Role`, `ResourceQuota`, and `LimitRange` are namespace-scoped. |
-| **Network traffic** | **NOT blocked by Namespaces.** As you just proved with `curl-client`, Pods in `ui` can reach `apps` freely. (`kind`'s default `kindnet` CNI ignores `NetworkPolicy`; enforcement waits for Calico in Stage 8.) |
+| **Network traffic** | **NOT blocked by Namespaces.** As you just proved with `curl-client`, Pods in `ui` can reach `apps` freely. Only a `NetworkPolicy` enforced by the CNI restricts traffic. Stage 2 applies none; see [NetworkPolicy on kind](./pod-network-and-cni#networkpolicy-on-kind) and Stage 8 (Calico). |
 
 ## Under the hood (optional)
 
@@ -245,5 +249,7 @@ spec:
 />
 
 **The wall Substage 1 hits:** `ClusterIP` addresses (`10.96.x.x`) exist only inside the cluster—your laptop still cannot reach Apollo without `kubectl port-forward`.
+
+To tell a CoreDNS outage from a wrong name, and to edit the Corefile with a rollback, see [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services).
 
 Next: [NodePort and host port mapping](./nodeport) opens our first external door out of the cluster.

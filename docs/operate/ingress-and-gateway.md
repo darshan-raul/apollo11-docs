@@ -1,0 +1,478 @@
+---
+title: "Operate the edge: Ingress, Gateway routes and TLS"
+description: "Add a new host to Traefik Ingress and Envoy Gateway, give it TLS, and diagnose 404, 503, route-not-accepted and certificate failures with real Apollo11 Stage 2 objects."
+---
+
+# Operate the edge: Ingress, Gateway routes and TLS
+
+*Stage 2 · Guidance · operating tasks*
+
+This page follows the [Stage 2 walkthrough](../stage-2). In the walkthrough, `apply.sh` created every edge object. Here you write and break the objects yourself, then repair them. All names come from `Apollo11/stages/stage2` at the pinned commit. Run commands from the `Apollo11` repo root with context `kind-apollo11`.
+
+:::caution[Unverified]
+These tasks were checked against the Stage 2 manifests, `apply.sh`, and the upstream Traefik v3.1 and Envoy Gateway v1.5.0 sources. They have not been recorded on a live cluster. Exact log lines, condition messages and Envoy cluster names may differ slightly. Trust the condition **types** and **reasons** over the message text.
+:::
+
+**You will be able to:**
+- Expose an existing Service on a new hostname through a Traefik `Ingress` and through a Gateway API `HTTPRoute`, with TLS.
+- Tell what a 404 means for each controller, and make Traefik return 503 on purpose.
+- Reproduce and fix the three common "route not attached" failures: `NotAllowedByListeners`, a misspelled `parentRef`, and `NoMatchingListenerHostname`.
+- Read Envoy access-log `response_flags` and the Envoy admin `config_dump`.
+- Inspect, rotate and add edge certificates.
+
+## Before you start
+
+| Tasks | Substage | Command |
+|---|---|---|
+| 1–3 (Traefik) | 3 | `bash stages/stage2/scripts/apply.sh --substage 3 --skip-build` |
+| 4–9 (Envoy Gateway) | 5 | `bash stages/stage2/scripts/apply.sh --substage 5` (rebuilds the HTTPS frontend) |
+
+- **Docker Desktop (macOS/Windows):** in Tasks 4–9, prefix the `curl` commands that target `$GW` with `docker exec apollo11-control-plane` (the node image ships `curl`). For `--cacert` checks, use the port-forward route in [Local Gateway and browser access](../labs/local-access#https-through-a-local-port-forward).
+- Every task ends with a restore command. If you get lost, re-run `apply.sh` for the substage.
+
+## Task 1: Expose `notification` through Traefik on a new host
+
+Substage 3 ships Ingresses for `frontend`, `identity`, `flight`, `booking` and `search` (`03-traefik-ingress-tls/02-ingress-frontend.yaml`, `03-ingress-apps.yaml`). It has none for `notification` (Service `notification:8084` in `apollo-airlines-apps`).
+
+1. Confirm the host is unknown to Traefik:
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: notification.apollo.local' http://localhost:30080/healthz
+   ```
+   ```text
+   404
+   ```
+2. Write the Ingress. The TLS Secret must sit in the Ingress's own namespace. `apollo-tls-secret` already exists in `apollo-airlines-apps`.
+   ```bash
+   cat <<'EOF' | kubectl apply -f -
+   apiVersion: networking.k8s.io/v1
+   kind: Ingress
+   metadata:
+     name: notification
+     namespace: apollo-airlines-apps
+   spec:
+     ingressClassName: traefik          # must match IngressClass/traefik
+     tls:
+       - hosts: [notification.apollo.local]
+         secretName: apollo-tls-secret
+     rules:
+       - host: notification.apollo.local
+         http:
+           paths:
+             - path: /
+               pathType: Prefix
+               backend:
+                 service:
+                   name: notification
+                   port:
+                     number: 8084
+   EOF
+   ```
+3. Test HTTP and verified HTTPS:
+   ```bash
+   curl -s -H 'Host: notification.apollo.local' http://localhost:30080/healthz
+   kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-ca.crt
+   curl -s --cacert /tmp/apollo-ca.crt --resolve notification.apollo.local:30443:127.0.0.1 \
+     https://notification.apollo.local:30443/healthz
+   ```
+   ```text
+   {"status":"ok"}
+   {"status":"ok"}
+   ```
+   - The `*.apollo.local` wildcard already covers `notification.apollo.local`, so no new certificate is needed.
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| Still `404` | Wrong `ingressClassName`, host typo, or Traefik has not seen the object yet | `kubectl describe ingress notification -n apollo-airlines-apps`; `kubectl logs -n kube-system -l app=traefik --tail=20` |
+| `404` and the Service has no ready Pods | Traefik drops Ingress backends with no endpoints (see Task 3) | `kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=notification` |
+| curl exit `60` | `/tmp/apollo-ca.crt` is stale (Secret was regenerated) | Re-extract the certificate |
+| curl exit `7` (refused) | Not on Substage 3, or Traefik not running | `kubectl get pods -n kube-system -l app=traefik` |
+
+## Task 2: IngressClass mismatch and the Traefik access log
+
+The Traefik DaemonSet runs with `--accesslog=true` (`01-traefik-daemonset.yaml`), so every request leaves one line in its log.
+
+1. Change the class to one no controller owns:
+   ```bash
+   kubectl patch ingress notification -n apollo-airlines-apps --type=merge -p '{"spec":{"ingressClassName":"nginx"}}'
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: notification.apollo.local' http://localhost:30080/healthz
+   kubectl get ingress notification -n apollo-airlines-apps
+   kubectl logs -n kube-system -l app=traefik --tail=3
+   ```
+   ```text
+   404
+   NAME           CLASS   HOSTS                       ADDRESS   PORTS     AGE
+   notification   nginx   notification.apollo.local             80, 443   2m
+   10.244.0.1 - - [..] "GET /healthz HTTP/1.1" 404 19 "-" "-" 42 "-" "-" 0ms
+   ```
+   - The API server stores the Ingress happily. Traefik ignores it because its class is not `traefik`.
+   - In Traefik's common-log format, the two `"-"` fields after the request counter are the **router** and **backend URL**. `"-"` means no router matched. A matched request shows a router name such as `notification-apollo-airlines-apps-notification-apollo-local@kubernetes` and the Pod `IP:port`.
+2. Restore:
+   ```bash
+   kubectl patch ingress notification -n apollo-airlines-apps --type=merge -p '{"spec":{"ingressClassName":"traefik"}}'
+   ```
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| No access-log lines | You read the wrong Pod, or the request never reached Traefik | `kubectl get pods -n kube-system -l app=traefik -o wide` |
+| `kubectl get ingressclass` shows nothing | Substage 5 deleted Traefik | Re-apply Substage 3 |
+
+## Task 3: Why Traefik says 404, not 503, for a backend with no Pods (and how to change it)
+
+- **Rule (Traefik v3.1 Kubernetes Ingress provider):** `providers.kubernetesIngress.allowEmptyServices` defaults to `false`. When a Service has no ready endpoints, Traefik skips that backend and the client gets **404**, the same as an unknown host. With the flag set to `true`, Traefik keeps the route and returns **503**.
+
+1. Empty the backend:
+   ```bash
+   kubectl scale deploy notification -n apollo-airlines-apps --replicas=0
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: notification.apollo.local' http://localhost:30080/healthz
+   kubectl logs -n kube-system -l app=traefik --tail=20 | grep -i notification
+   ```
+   ```text
+   404
+   ... a log line mentioning apollo-airlines-apps/notification and missing endpoints ...
+   ```
+2. Turn on `allowEmptyServices`, plus the read-only dashboard API (`--api.insecure=true` serves the dashboard on port `8080` inside the Pod):
+   ```bash
+   kubectl -n kube-system patch ds traefik --type=json -p '[
+     {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--providers.kubernetesingress.allowEmptyServices=true"},
+     {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--api.insecure=true"}]'
+   kubectl -n kube-system rollout status ds/traefik
+   curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: notification.apollo.local' http://localhost:30080/healthz
+   ```
+   ```text
+   503
+   ```
+3. Read the live routing table through the dashboard API. In a second terminal, run `kubectl -n kube-system port-forward ds/traefik 8080:8080`, then:
+   ```bash
+   curl -s localhost:8080/api/http/routers | jq -r '.[] | "\(.name)  \(.rule)  \(.status)"'
+   ```
+   - `http://localhost:8080/dashboard/` shows the same data in a browser.
+4. Restore everything:
+   ```bash
+   kubectl scale deploy notification -n apollo-airlines-apps --replicas=2
+   kubectl apply -f stages/stage2/k8s/substages/03-traefik-ingress-tls/01-traefik-daemonset.yaml
+   kubectl delete ingress notification -n apollo-airlines-apps
+   ```
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| Still `404` after the patch | The DaemonSet has not rolled | `kubectl -n kube-system get pods -l app=traefik` (Pod age) |
+| Port-forward refuses `8080` | `--api.insecure=true` is missing | `kubectl -n kube-system get ds traefik -o jsonpath='{.spec.template.spec.containers[0].args}'` |
+
+- **Middlewares:** Traefik middlewares (header rewrites, redirects, rate limits) need Traefik's own CRDs (`traefik.io/v1alpha1`). Stage 2 does not install them. Apollo uses Gateway API filters instead (Task 4).
+
+## Task 4: Add a new host with path routing through Envoy Gateway
+
+Switch to Substage 5 first. Then set the Gateway address and the certificate used by every later task:
+
+```bash
+GW=$(kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.status.addresses[0].value}'); echo "$GW"
+kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-ca.crt
+```
+
+1. Create one host, `api.apollo.local`, that splits by path across two Services and adds a response header with a standard filter:
+   ```bash
+   cat <<'EOF' | kubectl apply -f -
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata:
+     name: api
+     namespace: apollo-airlines-apps
+   spec:
+     parentRefs:
+       - name: apollo-gateway               # same namespace, so no namespace field
+     hostnames: ["api.apollo.local"]
+     rules:
+       - matches:
+           - path: {type: PathPrefix, value: /api/flights}
+         backendRefs:
+           - {name: flight, port: 8081}
+       - matches:
+           - path: {type: PathPrefix, value: /api/search}
+         filters:
+           - type: ResponseHeaderModifier
+             responseHeaderModifier:
+               add: [{name: X-Apollo-Route, value: api-search}]
+         backendRefs:
+           - {name: search, port: 8083}
+   EOF
+   kubectl get httproute api -n apollo-airlines-apps \
+     -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+   ```
+   ```text
+   Accepted=True Accepted
+   ResolvedRefs=True ResolvedRefs
+   ```
+2. Test with TLS verification on:
+   ```bash
+   curl -s --cacert /tmp/apollo-ca.crt --resolve api.apollo.local:443:$GW \
+     https://api.apollo.local/api/flights | jq '.flights | length'
+   curl -s -D - -o /dev/null --cacert /tmp/apollo-ca.crt --resolve api.apollo.local:443:$GW \
+     'https://api.apollo.local/api/search?origin=X' | grep -i x-apollo-route
+   curl -s -o /dev/null -w '%{http_code}\n' --cacert /tmp/apollo-ca.crt --resolve api.apollo.local:443:$GW \
+     https://api.apollo.local/healthz
+   ```
+   ```text
+   <a number greater than 0>
+   x-apollo-route: api-search
+   404
+   ```
+   - `/healthz` matches no rule on this host, so Envoy answers 404 itself.
+3. To open it in a browser on Linux, add `api.apollo.local` to the `# Apollo11 lab` line in `/etc/hosts` ([Local access](../labs/local-access#browser-on-a-routable-linux-host)).
+4. Keep `HTTPRoute/api` for Task 8. Delete it at the end with `kubectl delete httproute api -n apollo-airlines-apps`.
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| No `status.parents` | `parentRefs` names a Gateway that does not exist (Task 6) | `kubectl get gateway -A` |
+| `ResolvedRefs=False` | Service name or port wrong (`BackendNotFound`), or a cross-namespace backend without a `ReferenceGrant` (`RefNotPermitted`) | `kubectl get svc -n apollo-airlines-apps` |
+| `404` on every path | Host header or `--resolve` hostname differs from `hostnames` | Compare with `kubectl get httproute api -n apollo-airlines-apps -o yaml` |
+| curl exit `60` | The hostname is not covered by the certificate. `*.apollo.local` covers **one** label only, so `v2.api.apollo.local` fails | `openssl x509 -in /tmp/apollo-ca.crt -noout -ext subjectAltName` |
+
+## Task 5: Reproduce `NotAllowedByListeners`
+
+Both listeners in `05-envoy-gateway/01-gateway.yaml` use `allowedRoutes.namespaces.from: All`. `HTTPRoute/frontend` lives in `apollo-airlines-ui`, a different namespace from the Gateway.
+
+1. Restrict both listeners to the Gateway's own namespace:
+   ```bash
+   kubectl patch gateway apollo-gateway -n apollo-airlines-apps --type=json -p '[
+     {"op":"replace","path":"/spec/listeners/0/allowedRoutes/namespaces/from","value":"Same"},
+     {"op":"replace","path":"/spec/listeners/1/allowedRoutes/namespaces/from","value":"Same"}]'
+   kubectl get httproute frontend -n apollo-airlines-ui \
+     -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+   curl -s -o /dev/null -w 'frontend %{http_code}\n' -H 'Host: frontend.apollo.local' http://$GW/
+   curl -s -o /dev/null -w 'identity %{http_code}\n' -H 'Host: identity.apollo.local' http://$GW/healthz
+   ```
+   ```text
+   Accepted=False NotAllowedByListeners
+   ResolvedRefs=True ResolvedRefs
+   frontend 404
+   identity 200
+   ```
+   - The route is fine. The **Gateway** refuses it. You fix the listener, not the route.
+2. Restore:
+   ```bash
+   kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml
+   ```
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| Still `Accepted=True` | The patch hit the wrong listener index | `kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.spec.listeners[*].allowedRoutes}'` |
+| `frontend` still `404` after the restore | Status is still converging | Wait a few seconds; re-read the conditions |
+
+## Task 6: A misspelled `parentRef` produces no status at all
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: parent-typo
+  namespace: apollo-airlines-apps
+spec:
+  parentRefs:
+    - name: apollo-gatway        # typo
+  hostnames: ["typo.apollo.local"]
+  rules:
+    - backendRefs: [{name: notification, port: 8084}]
+EOF
+kubectl get httproute parent-typo -n apollo-airlines-apps -o jsonpath='{.status}{"\n"}'
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: typo.apollo.local' http://$GW/healthz
+```
+```text
+{}            (or {"parents":[]})
+404
+```
+
+- **What it means:** no controller claims this route, so nobody writes its status. `Accepted=False` means "a Gateway looked and said no". An **empty** status means "no Gateway looked".
+- **Fix:** `kubectl patch httproute parent-typo -n apollo-airlines-apps --type=json -p '[{"op":"replace","path":"/spec/parentRefs/0/name","value":"apollo-gateway"}]'` returns `200`. Then delete it: `kubectl delete httproute parent-typo -n apollo-airlines-apps`.
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| Status empty even with the right name | The Gateway is in another namespace and `parentRefs[0].namespace` is missing | Compare with `07-httproute-frontend.yaml` |
+| Status names an unknown `sectionName` | `sectionName` must equal a listener name (`http`, `https`) | `kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{.spec.listeners[*].name}'` |
+
+## Task 7: Reproduce `NoMatchingListenerHostname`
+
+A listener with a `hostname` only accepts routes whose `hostnames` overlap with it. Apollo's listeners have no hostname, so they accept everything.
+
+```bash
+kubectl patch gateway apollo-gateway -n apollo-airlines-apps --type=json -p '[
+  {"op":"add","path":"/spec/listeners/0/hostname","value":"*.apollo.test"},
+  {"op":"add","path":"/spec/listeners/1/hostname","value":"*.apollo.test"}]'
+kubectl get httproute identity -n apollo-airlines-apps \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: identity.apollo.local' http://$GW/healthz
+kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml   # restore
+```
+```text
+Accepted=False NoMatchingListenerHostname
+ResolvedRefs=True ResolvedRefs
+404
+```
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| Only some routes fail | You patched one listener; the route still attaches through the other | Patch both, or set `sectionName` on the route |
+
+## Task 8: Read Envoy's own evidence (access log, admin `config_dump`, clusters)
+
+Envoy Gateway v1.5.0 writes a JSON access log to stdout by default. It also binds the Envoy admin API to `127.0.0.1:19000` inside each proxy Pod.
+
+1. Generate three outcomes, then read the log:
+   ```bash
+   curl -s -o /dev/null -H 'Host: nothing.apollo.local' http://$GW/          # no route
+   kubectl scale deploy notification -n apollo-airlines-apps --replicas=0
+   curl -s -o /dev/null -H 'Host: notification.apollo.local' http://$GW/healthz   # no ready Pods
+   kubectl scale deploy notification -n apollo-airlines-apps --replicas=2
+   curl -s -o /dev/null -H 'Host: flight.apollo.local' http://$GW/healthz    # healthy
+   kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway \
+     -c envoy --tail=50 | grep '^{' | \
+     jq -c '{host: .[":authority"], code: .response_code, flags: .response_flags, upstream: .upstream_host, route: .route_name}'
+   ```
+   ```text
+   {"host":"nothing.apollo.local","code":404,"flags":"NR","upstream":null,"route":null}
+   {"host":"notification.apollo.local","code":503,"flags":"UH","upstream":null,"route":"httproute/apollo-airlines-apps/notification/rule/0/match/0/..."}
+   {"host":"flight.apollo.local","code":200,"flags":"-","upstream":"10.244.x.y:8081","route":"httproute/apollo-airlines-apps/flight/rule/0/match/0/..."}
+   ```
+
+   | `response_flags` | Meaning | Where to look next |
+   |---|---|---|
+   | `NR` | No route: no `HTTPRoute` matched host and path | `kubectl get httproute -A`; Tasks 5–7 |
+   | `UH` | No healthy upstream: route matched, zero ready endpoints | EndpointSlice; selector; readiness |
+   | `UF` / `URX` | Upstream connection failure / retries exhausted | `targetPort`; the Pod's listening port |
+   | `DC` / `UC` | Downstream or upstream closed the connection | App logs |
+   | `-` with code `500` and no upstream | Route matched but the backend could not be resolved (`ResolvedRefs=False`) | Route conditions |
+
+2. Ask Envoy what it was told. In a second terminal:
+   ```bash
+   ENVOY_POD=$(kubectl -n envoy-gateway-system get pod \
+     -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -o jsonpath='{.items[0].metadata.name}')
+   kubectl -n envoy-gateway-system port-forward "pod/$ENVOY_POD" 19000:19000
+   ```
+   Then in the first terminal:
+   ```bash
+   curl -s 'localhost:19000/config_dump?resource=dynamic_route_configs' | jq -r '.. | .domains? // empty | .[]' | sort -u
+   curl -s localhost:19000/clusters | grep -E '^httproute/apollo-airlines-apps/flight/.*::health_flags'
+   ```
+   ```text
+   api.apollo.local
+   booking.apollo.local
+   ...
+   httproute/apollo-airlines-apps/flight/rule/0::10.244.1.7:8081::health_flags::healthy
+   httproute/apollo-airlines-apps/flight/rule/0::10.244.2.9:8081::health_flags::healthy
+   ```
+   - Each route hostname appears in `domains` (some versions also list a `host:*` port variant).
+   - A host missing from `domains` is a control-plane problem (route status). A host present with no healthy cluster members is an endpoint problem.
+   - The optional `egctl` CLI (`egctl config envoy-proxy route -n envoy-gateway-system <pod>`) prints the same data without a port-forward. It is not installed by the course.
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| `jq: parse error` | Non-JSON lines (Envoy startup logs) | Keep the `grep '^{'` filter |
+| `error: container envoy not found` | The proxy Pod has `envoy` and `shutdown-manager` containers; the name differs in your version | `kubectl -n envoy-gateway-system get pod "$ENVOY_POD" -o jsonpath='{.spec.containers[*].name}'` |
+| Port-forward fails | Wrong Pod or port | `kubectl -n envoy-gateway-system get pods` |
+
+## Task 9: Inspect, rotate and add edge certificates
+
+1. **See the certificate Envoy actually serves** (SNI chooses it):
+   ```bash
+   openssl s_client -connect "$GW:443" -servername identity.apollo.local </dev/null 2>/dev/null \
+     | openssl x509 -noout -subject -serial -enddate -ext subjectAltName
+   ```
+   ```text
+   subject=CN = *.apollo.local
+   serial=...
+   notAfter=<365 days after generation>
+   X509v3 Subject Alternative Name:
+       DNS:*.apollo.local, DNS:apollo.local
+   ```
+2. **Rotate without restarting Envoy:**
+   ```bash
+   kubectl -n envoy-gateway-system get pods -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway   # note AGE
+   bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --rotate --context kind-apollo11
+   sleep 10
+   openssl s_client -connect "$GW:443" -servername identity.apollo.local </dev/null 2>/dev/null | openssl x509 -noout -serial
+   kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/apollo-ca.crt
+   ```
+   - The serial changes and the Pod age does not. Envoy Gateway pushes the new Secret over xDS.
+   - Re-extract `/tmp/apollo-ca.crt`; the old copy now fails with exit 60.
+3. **Serve a different domain with its own certificate.** `*.apollo.local` cannot cover `demo.apollo.test`. Add a second HTTPS listener with a hostname and its own Secret:
+   ```bash
+   TMP=$(mktemp -d)
+   openssl req -x509 -nodes -days 30 -newkey rsa:2048 -keyout "$TMP/tls.key" -out "$TMP/tls.crt" \
+     -subj '/CN=*.apollo.test' -addext 'subjectAltName=DNS:*.apollo.test' 2>/dev/null
+   kubectl -n apollo-airlines-apps create secret tls apollo-test-tls --cert="$TMP/tls.crt" --key="$TMP/tls.key"
+   kubectl patch gateway apollo-gateway -n apollo-airlines-apps --type=json -p '[{"op":"add","path":"/spec/listeners/-","value":
+     {"name":"https-test","port":443,"protocol":"HTTPS","hostname":"*.apollo.test",
+      "tls":{"mode":"Terminate","certificateRefs":[{"name":"apollo-test-tls"}]},
+      "allowedRoutes":{"namespaces":{"from":"Same"}}}}]'
+   cat <<'EOF' | kubectl apply -f -
+   apiVersion: gateway.networking.k8s.io/v1
+   kind: HTTPRoute
+   metadata: {name: demo-test, namespace: apollo-airlines-apps}
+   spec:
+     parentRefs: [{name: apollo-gateway, sectionName: https-test}]
+     hostnames: ["demo.apollo.test"]
+     rules:
+       - backendRefs: [{name: notification, port: 8084}]
+   EOF
+   kubectl get gateway apollo-gateway -n apollo-airlines-apps \
+     -o jsonpath='{range .status.listeners[*]}{.name}: {range .conditions[*]}{.type}={.status} {end}{"\n"}{end}'
+   curl -s --cacert "$TMP/tls.crt" --resolve demo.apollo.test:443:$GW https://demo.apollo.test/healthz
+   ```
+   ```text
+   http: Accepted=True Programmed=True ResolvedRefs=True ...
+   https: Accepted=True Programmed=True ResolvedRefs=True ...
+   https-test: Accepted=True Programmed=True ResolvedRefs=True ...
+   {"status":"ok"}
+   ```
+   - Two HTTPS listeners share port `443`. Envoy picks the certificate by SNI, and the more specific hostname wins.
+4. **Restore:**
+   ```bash
+   kubectl delete httproute demo-test api -n apollo-airlines-apps
+   kubectl delete secret apollo-test-tls -n apollo-airlines-apps
+   kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml
+   rm -rf "$TMP"
+   ```
+
+| If it fails | Likely cause | Check |
+|---|---|---|
+| `https-test` `ResolvedRefs=False InvalidCertificateRef` | Secret missing or in another namespace | `kubectl get secret apollo-test-tls -n apollo-airlines-apps` |
+| `https-test` `Conflicted=True` | Hostname clash with another listener on the same port | Listener `hostname` values |
+| curl exit `60` on `demo.apollo.test` | Envoy served the `*.apollo.local` certificate: the listener is not programmed or SNI was not sent | Listener conditions; always use `--resolve`, not an IP URL |
+| After `--rotate`, browsers still warn | You trusted the old certificate | Re-import the new one ([Local access](../labs/local-access#clean-up-host-changes)) |
+
+- **mkcert:** if you load an mkcert certificate instead, `tls.crt` is no longer self-signed. Verify with `--cacert "$(mkcert -CAROOT)/rootCA.pem"`, not the extracted `tls.crt`.
+- **cert-manager:** the verified stages do not install it. Its `Certificate` object would write the same `kubernetes.io/tls` Secret that `generate-certs.sh` writes. The Gateway YAML would not change.
+
+## Check yourself
+
+<details>
+<summary>Traefik returns 404 for <code>flight.apollo.local</code>, yet <code>kubectl get ingress flight</code> exists and the host is spelled right. Name two causes.</summary>
+
+The class is not `traefik`, or the Service has no ready endpoints (`allowEmptyServices` is false by default, so Traefik drops the backend). Check the class in `kubectl get ingress`, then the EndpointSlice.
+</details>
+
+<details>
+<summary>An HTTPRoute has an empty <code>status</code>. Another has <code>Accepted=False NotAllowedByListeners</code>. Which object do you fix in each case?</summary>
+
+Empty status: the route's `parentRefs` (name, namespace or `sectionName`). `NotAllowedByListeners`: the Gateway listener's `allowedRoutes`.
+</details>
+
+<details>
+<summary>Envoy logs <code>"response_code":503,"response_flags":"UH"</code>. Is the route wrong?</summary>
+
+No. `UH` means the route matched but the backend cluster has no healthy members. Check the Service's EndpointSlice and Pod readiness.
+</details>
+
+<details>
+<summary>Why does <code>v2.api.apollo.local</code> fail TLS while <code>api.apollo.local</code> works?</summary>
+
+A wildcard SAN matches exactly one DNS label. `*.apollo.local` covers `api.apollo.local` but not `v2.api.apollo.local`. You need a SAN for `*.api.apollo.local` (or the exact name) on a listener whose certificate carries it.
+</details>
+
+<details>
+<summary>After <code>generate-certs.sh --rotate</code>, do the Envoy proxy Pods restart?</summary>
+
+No. Envoy Gateway watches the Secret and pushes the new certificate over xDS. The served serial changes while the Pod age stays the same.
+</details>
+
+Next: [Operate MetalLB, CoreDNS and Services](./load-balancer-dns-and-services).

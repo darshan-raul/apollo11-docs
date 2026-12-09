@@ -68,7 +68,7 @@ kubectl get pod identity-db-0 -n apollo-airlines-apps -o jsonpath='PodIP={.statu
 Notice: `identity-db` returned the virtual `10.96.x.x` `ClusterIP`, while `identity-db-0.identity-db-headless` returned `identity-db-0`'s **actual Pod IP** (`10.244.x.y`) directly!
 
 :::warning[StatefulSet `replicas: 2` creates two diverged databases]
-Setting `replicas: 2` on `booking-db` starts `booking-db-1` with its own **blank** `pg-data-booking-db-1` PVC—it does **not** sync rows from `booking-db-0`. Both Pods boot as independent writable primaries with zero replication between them.
+Setting `replicas: 2` on `booking-db` starts `booking-db-1` with its own **blank** `pg-data-booking-db-1` PVC—it does **not** sync rows from `booking-db-0`. Both Pods boot as independent writable primaries with zero replication between them, and the `booking-db` ClusterIP Service would balance the app's connections across both. To watch this safely on `redis`, then scale back and clean up the leftover claim, see [Operate PostgreSQL, Redis and PVCs, Task 6](../../operate/postgres-and-pvcs.md#task-6-scale-a-statefulset-up-and-back-down).
 :::
 
 ## StatefulSet invariants vs. true database replication

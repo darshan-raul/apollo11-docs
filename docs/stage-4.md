@@ -74,6 +74,7 @@ bash stages/stage4/scripts/apply.sh   # add --skip-build to reuse loaded images
 
 - **What happens:** the script rebuilds the six images (the code changed), applies config, PriorityClasses, `LimitRange`, and `ResourceQuota`, then workloads and PDBs, waits for the StatefulSets and Deployments, runs the seed Jobs, and finally sets up MetalLB and Envoy Gateway. It prints the Gateway IP at the end.
 - **Object names are the same as Stage 3.** On a running Stage 3 the apply becomes a rolling update, except Stage 3's `pg-backup-cronjob.yaml` (`CronJob/pg-backup`, `pvc/pg-backups`) and `pg-backup` ServiceAccount are **removed** in Stage 4 (13 ServiceAccounts, 6 files in `k8s/jobs/`). For a clean start, run `bash stages/stage3/scripts/teardown.sh` first.
+- **No scheduled backups from here on:** Stage 4's folder has no `CronJob/pg-backup`, so after a clean start Stages 4–7 take no database dumps. Applied over a running Stage 3, the old CronJob stays, because `kubectl apply` does not delete objects that are missing from the folder. To keep backups after a clean start, re-apply `stages/stage3/k8s/config/serviceaccounts.yaml` (adds the `pg-backup` ServiceAccount) and `stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`. The `LimitRange` gives the backup container default requests and limits.
 - **Why PriorityClasses go first:** a Pod that names a PriorityClass that doesn't exist is rejected. Config always comes before the things that refer to it, as in Stage 1.
 
 ### Step 2: Read the three probes on booking
@@ -115,7 +116,9 @@ r.GET("/healthz/ready", func(c *gin.Context) {
   - **Readiness:** "should it get traffic right now?" Fail it and the Pod is **removed from the Service's endpoints**. Nothing restarts.
 - **Why readiness checks only the database:** in Stage 3, booking's `/readyz` also called identity, flight and notification. One slow neighbour made every booking Pod unready, and the outage spread. Now each service checks only what it needs to answer at all: flight, identity and booking their database, notification its Redis. Search and frontend have nothing to check and always answer ready.
 - **Compared with Stage 3:** liveness used to wait a fixed 10 s and then start counting. A slow start meant restarts that fixed nothing. The startup probe replaces that guess with a budget.
-- **Databases are different:** the StatefulSets keep their `pg_isready` and `redis-cli ping` exec probes, with no startup probe. Postgres doesn't accept connections until `initdb` finishes, so `pg_isready` already acts as a start-up check.
+- **Databases are different:** the StatefulSets keep their `pg_isready` and `redis-cli ping` exec probes, with no startup probe. This is simple, but it has two limits:
+  - **Readiness can pass during first-time initialization.** While it runs `/docker-entrypoint-initdb.d`, the Postgres image starts a temporary server that listens only on the Unix socket. `pg_isready -U postgres -d <db>` without `-h` uses that socket, so it can report ready before the TCP server is up. The seed Jobs and `wait-for-booking-db` retry over TCP, which hides this. Adding `-h 127.0.0.1` to the probe would make it test the real listener.
+  - **Liveness can kill a slow recovery.** With `initialDelaySeconds: 10`, `periodSeconds: 10` and the default `failureThreshold: 3`, a Postgres that needs more than about 40 s for crash recovery on a large `PGDATA` is restarted mid-recovery. A `startupProbe` with a generous budget (for example `failureThreshold: 30`, `periodSeconds: 10`) would protect that window. Apollo's 1Gi demo databases start in seconds, so the manifests leave it out.
 
 ### Step 3: See readiness and liveness do different things
 
@@ -175,7 +178,7 @@ kill "$LOG_PID" 2>/dev/null || true
 
 - **What happens, in order:** the Pod is marked `Terminating`. Two things then start at the same time: the endpoint controller removes it from the Service, and the kubelet runs `preStop`. After the 5 s sleep the app gets SIGTERM, logs `Received SIGTERM, shutting down gracefully`, finishes open requests and closes its database connection.
 - **Why the 5 s sleep:** removing a Pod from the Service has to reach kube-proxy and Envoy on every node. That takes a moment. Without the sleep the app could stop listening while traffic is still being routed to it. The sleep gives routing a head start. It narrows the gap; it can't prove zero failures.
-- **Why the grace period:** if the app ignores SIGTERM, the kubelet waits the whole grace period and then kills it (exit code 137). Apps get 30 s, the same as their own drain timeout. Postgres and Redis get 60 s to checkpoint and flush to disk.
+- **Why the grace period:** if the app ignores SIGTERM, the kubelet waits the whole grace period and then kills it (exit code 137). The 30 s grace period starts when `preStop` starts, so after the 5 s sleep the app has about 25 s left. Its own drain timeout is 30 s, which means a drain still running at 25 s is cut off by SIGKILL. Keep the app's timeout at or below grace period minus `preStop` (25 s), or raise `terminationGracePeriodSeconds` to 35. Postgres and Redis get 60 s to checkpoint and flush to disk.
 - **Compared with Stage 3:** SIGTERM ended the process at once, and nothing delayed it. Each rolling update and each drain could drop a few requests.
 - **How `identity` (Python) handles `SIGTERM`:** `stages/stage4/code/identity/Dockerfile` runs `CMD ["python", "main.py"]`, and [`code/identity/main.py`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4/code/identity/main.py#L470-L482) subclasses `uvicorn.Server` (`LoggingServer.handle_exit`) to emit the `"Received SIGTERM, shutting down gracefully"` JSON log and then call `super().handle_exit(sig, frame)` with `timeout_graceful_shutdown=30`. Replacing `signal.signal()` directly would swallow uvicorn's own signal handler and prevent a clean exit.
 
@@ -368,7 +371,7 @@ JSON
 }
 PODS=($(kubectl get pod -n $NS -l app=booking -o jsonpath='{.items[*].metadata.name}'))
 evict ${PODS[0]}     # allowed
-evict ${PODS[1]}     # refused: "Cannot evict pod as it would violate the pod disruption budget"
+evict ${PODS[1]}     # refused: "Cannot evict pod as it would violate the pod's disruption budget."
 kubectl rollout status deploy/booking -n $NS
 kubectl get pdb booking-pdb -n $NS      # ALLOWED DISRUPTIONS back to 1
 
@@ -385,6 +388,8 @@ kubectl get nodes                       # Ready again; replacement/DB Pods can s
 - **What you see:** the first eviction succeeds. The second is refused (HTTP 429) until the replacement is Ready. Traffic through the Gateway keeps flowing, because one booking Pod is always ready.
 - **What a PDB does not stop:** `kubectl delete pod`, scaling down, a node crash, an OOM kill. None of these use the Eviction API. A PDB is a rule for planned maintenance, not a promise of uptime.
 - **Why only booking and frontend:** they are the services passengers notice first. Stage 5 makes PDBs a per-environment choice.
+- **What the drain does to the databases:** the drill avoids `booking-db-0`'s node, but `identity-db-0`, `flight-db-0` or `redis-0` may still be on `$NODE`. They have no PDB, so they are evicted at once, and their local-path volumes pin them to `$NODE`, so they stay `Pending` (`volume node affinity conflict`) until `kubectl uncordon`. Identity, flight or notification readiness fails for that time. Check with `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide` before you drain.
+- **Practising failures:** a drain that hangs on a PDB, a database stranded by a drain, and a startup-probe failure are worked through in [Operate drains, disruptions and probe failures](./operate/drains-and-disruptions.md).
 
 ### Step 8: Blind troubleshooting (`fault-drill.sh`)
 
@@ -414,7 +419,8 @@ Available drill IDs (`--inject-id <name>`): `bad-readiness-path`, `bad-liveness-
 | `Pending`, `FailedScheduling … Insufficient cpu/memory` | Requests don't fit on any node | `kubectl describe node <node>` → Allocated resources |
 | `OOMKilled`, exit code 137 | Container used more than its memory limit | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` (use `.state.terminated.reason` for `restartPolicy: Never` Pods) |
 | Pod takes exactly its grace period to stop | App ignores SIGTERM, killed by SIGKILL | `kubectl logs <pod>` for the SIGTERM line |
-| `kubectl drain` hangs | A PDB allows 0 disruptions (too few ready replicas) | `kubectl get pdb -A` |
+| `kubectl drain` hangs | A PDB allows 0 disruptions (too few ready replicas) | `kubectl get pdb -A`; `kubectl describe pdb <name> -n <ns>` ([runbook](./operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget)) |
+| A database Pod `Pending` after a drain, `volume node affinity conflict` | Its local-path PV lives on the cordoned node | `kubectl uncordon <node>` |
 | Pod rejected: PriorityClass not found | `config/` not applied first | `kubectl get priorityclass` |
 
 The [troubleshooting page](./troubleshooting) has more.
@@ -450,7 +456,7 @@ The teardown now also audits and removes owned Gateway API, Envoy Gateway and Me
 ## Clean up
 
 ```bash
-bash stages/stage4/scripts/verify.sh      # optional: checks probes, QoS, LimitRange/Quota, scheduling, eviction, OOM/CPU cgroups & zero-drop rollout (149+ checks)
+bash stages/stage4/scripts/verify.sh      # optional: checks probes, QoS, LimitRange/Quota, scheduling, eviction, OOM/CPU cgroups & zero-drop rollout; expect 0 failures
 bash stages/stage4/scripts/teardown.sh
 kubectl get ns apollo-airlines-apps apollo-airlines-ui   # NotFound
 kubectl get priorityclass | grep apollo || echo "PriorityClasses removed"

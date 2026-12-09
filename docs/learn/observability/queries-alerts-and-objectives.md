@@ -259,20 +259,25 @@ inhibit_rules:
 - **Via Alertmanager UI (`http://localhost:19093`):**
   1. Open **Alerts** and toggle the **Active**, **Silenced**, and **Inhibited** filter chips to see current alert state.
   2. Click **Silence** on a firing alert (or open **Silences → New Silence**), set a matcher such as `alertname="ApolloBookingErrorBudgetBurn"`, pick a short duration (e.g., `5m`), enter an author/comment, and click **Create**.
-  3. Confirm the alert shifts from **Active** to **Silenced** and stops hitting `alert-receiver`; click **Expire** on the silence to resume delivery if the alert is still firing.
+  3. Confirm the alert shifts from **Active** to **Silenced** and no new payload reaches `alert-receiver`. Prometheus still shows it as firing. Clicking **Expire** does not always resend at once: if the alert was delivered before the silence, Alertmanager waits for `repeat_interval` (1h) because the group has not changed.
 - **Via HTTP API (`/api/v2/silences`) or `amtool`:**
 
+`amtool` is not installed by the repo's `mise.toml`, but the Alertmanager image includes it. Run it in the Pod, or install it from the Alertmanager release archive to use the port-forward:
+
 ```bash
-# Query active alerts and silences with amtool
+# In the Pod (no local install needed)
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool --alertmanager.url=http://127.0.0.1:9093 alert query
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool --alertmanager.url=http://127.0.0.1:9093 silence query
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool --alertmanager.url=http://127.0.0.1:9093 silence add \
+  alertname="ApolloBookingErrorBudgetBurn" --duration=5m --author=operator --comment="Investigating flight outage"
+
+# Validate the live config and simulate how labels route
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool check-config /etc/alertmanager/alertmanager.yml
+kubectl exec -n apollo-observability deploy/alertmanager -- amtool config routes test --config.file=/etc/alertmanager/alertmanager.yml severity=critical
+
+# With a local amtool binary instead, against the port-forward and a copied config
 amtool --alertmanager.url=http://localhost:19093 alert query
-amtool --alertmanager.url=http://localhost:19093 silence query
-
-# Create a 5-minute silence with amtool (or via HTTP POST below)
-amtool --alertmanager.url=http://localhost:19093 silence add \
-  alertname="ApolloBookingErrorBudgetBurn" \
-  --duration=5m --author=operator --comment="Investigating flight outage"
-
-# Validate an Alertmanager config offline and simulate how labels route
+kubectl get cm alertmanager-config -n apollo-observability -o jsonpath='{.data.alertmanager\.yml}' > /tmp/alertmanager.yml
 amtool check-config /tmp/alertmanager.yml
 amtool config routes test --config.file=/tmp/alertmanager.yml team=payments severity=critical
 
@@ -284,7 +289,7 @@ curl -sX POST localhost:19093/api/v2/silences \
   -d "{\"matchers\":[{\"name\":\"alertname\",\"value\":\"ApolloBookingErrorBudgetBurn\",\"isRegex\":false}],\"startsAt\":\"$START\",\"endsAt\":\"$END\",\"createdBy\":\"operator\",\"comment\":\"Investigating flight outage\"}"
 ```
 
-*(Caveat: Alertmanager mounts `--storage.path=/data` on an ephemeral `emptyDir: {}` volume, so active silences reset if the `alertmanager` Pod restarts.)*
+*(Caveats: Alertmanager mounts `--storage.path=/data` on an ephemeral `emptyDir: {}` volume, so active silences reset if the `alertmanager` Pod restarts. It also runs without a config reloader. After you change `ConfigMap/alertmanager-config`, wait for the kubelet to update the file, then run `kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload`. [Operate alerting](../../operate/alerting.md) changes routing and inhibition this way, and writes, fires and silences an alert of your own.)*
 
 ## Blackbox Exporter mechanics: multi-target probing & TLS/SNI
 
@@ -405,5 +410,7 @@ In Prometheus, verify both `blackbox-internal` and `blackbox-edge` via PromQL:
     }
   ]}
 />
+
+Practice: the [PromQL workout in Operate Prometheus](../../operate/prometheus.md#task-2-promql-workout-on-apollos-metrics) asks eight questions about Apollo's real metrics and gives the expected shape of each answer.
 
 Next: [Logs](./logs) shows how Grafana Alloy ships JSON logs into Loki—and why `trace_id` stays out of Loki stream labels.

@@ -110,7 +110,7 @@ Stage 7 teaches disciplined, measurement-first elasticity: record a load baselin
 | **Redis cache-aside** | `search` (`search:{origin}:{destination}:{date}`, 300s TTL) | `X-Cache: HIT/MISS` header, `cache_hits_total`/`cache_misses_total`, and `cache.get` Tempo spans |
 | **`search-hpa` (`HorizontalPodAutoscaler`)** | `search` (default `2–10` @ `70%` CPU; dev `1–3`; prod `3–20` @ `60%`) | `kubectl get hpa` shows live scaling `1 → 3 → 1` across both worker nodes |
 | **`search-vpa` (`VerticalPodAutoscaler`)** | `search` (`VPA 1.7.0`, `updateMode: "Off"`, disabled in `values-dev.yaml`) | Emits CPU/memory recommendations without fighting the CPU HPA |
-| **Live scheduling exercise (from Stage 4)** | `search` (`PriorityClass`, tolerations, `nodeAffinity`, `topologySpreadConstraints` with `nodeTaintsPolicy: Honor`) | Reversible taint/toleration, `nodeAffinity`, and spread proof during `scripts/scaling-lab.sh` scale-out |
+| **Scheduling under scale-out (from Stage 4)** | `search` (`PriorityClass`, tolerations, `nodeAffinity`, `topologySpreadConstraints` with `nodeTaintsPolicy: Honor`) | `scripts/scaling-lab.sh` prints where scaled-out Pods land (`-o wide`); it does not taint or label nodes. Toleration and affinity are exercised in [Operate: HPA and VPA, Task 6](../operate/hpa-and-vpa.md#task-6-watch-affinity-and-spread-place-scaled-out-pods) |
 
 ## Chapter roadmap
 
@@ -132,7 +132,7 @@ Follow the [Stage 7 walkthrough](../stage-7) from `Apollo11/stages/stage7`.
   command="export KUBE_CONTEXT=kind-apollo11 && bash learner-work/stage7/check.sh && bash stages/stage7/scripts/apply.sh --env dev --mode helm && bash stages/stage7/scripts/scaling-lab.sh"
   environment="kind-apollo11 (metrics-server + HPA + Redis + k6)"
   duration="35–45 min"
-  verify="X-Cache HITs verified, HPA scales search under k6 load, and Redis outage degrades gracefully."
+  verify="X-Cache HITs verified, HPA scales search under in-cluster HTTP load (scaling-lab.sh), and Redis outage degrades gracefully."
   walkthroughTo="/docs/stage-7"
   walkthroughLabel="Open Stage 7 walkthrough →"
 />
@@ -141,7 +141,8 @@ In the walkthrough you will:
 - **Author first (optional offline lab):** Write `search-hpa.yaml` in `Apollo11/learner-work/stage7/` and validate it offline with `bash learner-work/stage7/check.sh`.
 - **Build & deploy** the upgraded `search` service with Redis cache-aside, `metrics-server`, `search-hpa`, `PriorityClass`es, and (outside dev) `search-vpa` (`updateMode: "Off"`) via Helm (227 checks) or Kustomize (216 checks).
 - **Inspect** `X-Cache: MISS` → `HIT` headers, `cache_hits_total` / `cache_misses_total` counters in Prometheus, `cache.get` child spans in Tempo, and live HPA target utilization.
-- **Break & stress** the system using `stages/stage7/k6/search.js`, `stages/stage7/k6/capacity.js`, and `scripts/scaling-lab.sh` in three reversible experiments: (1) drive sustained load to watch `search` autoscale `1 → 3 → 1` across 2 worker nodes, (2) interrupt Redis to prove `search` degrades gracefully to uncached responses and lazily reconnects, and (3) observe Stage 4's toleration, `nodeAffinity`, and `nodeTaintsPolicy: Honor` topology-spread behavior under live HPA scale-out.
+- **Break & stress** the system using `stages/stage7/k6/search.js`, `stages/stage7/k6/capacity.js`, and `scripts/scaling-lab.sh` in reversible experiments: (1) drive sustained in-cluster `wget` load to watch `search` autoscale `1 → 3 → 1` and see which workers the new Pods land on, and (2) interrupt Redis to prove `search` degrades gracefully to uncached responses and lazily reconnects.
+- **Operate** the tools beyond the scripts: break and fix `search-hpa`, add an HPA to `flight`, act on VPA advice, and watch toleration and affinity under scale-out in [Operate: HPA and VPA](../operate/hpa-and-vpa.md); write and run your own k6 scenario in [Operate: k6 load tests](../operate/k6.md).
 - **Recover** cleanly and verify metrics, replicas, and cluster state return to baseline.
 
 **Start reading:** [Measurement baseline](../learn/scaling/measurement-baseline).

@@ -50,7 +50,7 @@ Stage 1 closes both gaps, and moves the rest of what Compose did (config, secret
 | `k8s/kustomization.yaml` | Lists every file above | A single list for rendering; Kustomize proper comes in Stage 5 |
 | `scripts/apply.sh` | Builds, loads and applies in dependency order | Replaces `docker compose up` |
 | `scripts/verify.sh`, `teardown.sh` | Full 197-check verification, and clean removal | — |
-| `../../learner-work/stage1/` | Author-Before-Bootstrap `booking` ConfigMap, Deployment, and `ClusterIP` Service lab | Offline authoring practice before bootstrapping |
+| `../../learner-work/stage1/` | `booking-lab` authoring lab (ConfigMap, Deployment, `ClusterIP` Service) and `mystery-faults.sh` hidden-fault drill | Authoring and debugging practice; `booking-lab` never replaces the live `booking` |
 
 ## Walkthrough
 
@@ -102,7 +102,7 @@ spec:
 
 ### Practice before bootstrapping (`learner-work/stage1/`)
 
-Before deploying the full 10-component fleet, author `booking`'s `ConfigMap`, `Deployment`, and `ClusterIP` `Service` in [`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) and inspect the live API schema for each field:
+[`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) holds an authoring lab: write a ConfigMap, Deployment and `ClusterIP` Service for `booking-lab`, a second copy of booking with its own names and labels. Check the files offline now, and apply them once Step 2 has deployed the fleet. The lab README has the apply and `curl` steps.
 
 ```bash
 kubectl explain deployment.spec.strategy
@@ -115,6 +115,9 @@ cp learner-work/stage1/starter/*.yaml learner-work/stage1/work/
 bash learner-work/stage1/check.sh
 bash learner-work/stage1/check.sh --solution   # compare against the reference solution
 ```
+
+- **Why a separate name:** applying `booking-lab` creates new objects next to the real `booking` instead of replacing it, so a mistake in your file cannot take booking down.
+- **Why it still needs the Secret:** booking builds `DATABASE_URL` from `POSTGRES_PASSWORD`. A ConfigMap alone leaves the Pod `Running` but `0/1`, which is the readiness failure from Step 4.
 
 ### Step 2: Apply in dependency order
 
@@ -161,8 +164,8 @@ kubectl get pods -n apollo-airlines -l app=booking -o wide
 ```
 
 - **What you see:** the Service has one ClusterIP that never changes. The EndpointSlice lists the two Pod IPs, which match the Pod list.
-- **What it means:** the EndpointSlice controller keeps watching for Pods that match the selector **and are Ready**, and updates the list. kube-proxy on every node turns that list into forwarding rules. Callers only ever use the Service name.
-- **Why readiness is involved:** booking's `/readyz` checks its database and dependencies. A booking Pod that is running but can't reach its database is removed from the list, so it gets no traffic. A failing Pod stops receiving requests without anyone touching the Service.
+- **What it means:** the EndpointSlice controller keeps watching for Pods that match the selector and records each one with a `ready` condition taken from its readiness probe. kube-proxy on every node turns the **ready** endpoints into forwarding rules. Callers only ever use the Service name.
+- **Why readiness is involved:** booking's `/readyz` checks its database and dependencies. A booking Pod that is running but can't reach its database stays in the list marked `ready: false`, so it gets no traffic. A failing Pod stops receiving requests without anyone touching the Service.
 - **Why `ClusterIP` everywhere:** Stage 1 keeps every Service strictly internal (`type: ClusterIP`) with zero host-bound ports, and uses `kubectl port-forward` for local inspection. Stage 2 introduces `NodePort` as Substage 2.
 - **Why `notification` needs no `port-forward`:** only `booking` calls `notification` (`8084`) inside the cluster. A service that no external client calls stays internal-only.
 
@@ -245,7 +248,7 @@ kubectl rollout status deploy/search -n apollo-airlines
 
 - **Self-healing:** the deleted name is gone for good. The ReplicaSet made a *new* Pod to get back to two. That is reconciliation, the idea from Ignition, now doing real work.
 - **The rollout:** changing the image changes the Pod template, so the Deployment creates a second ReplicaSet and scales it up while scaling the old one down. With the default `maxUnavailable` setting, an old Pod is not removed until a new one is Ready. Because the new Pods never become Ready, the old ones keep serving. A bad release stalls instead of causing an outage.
-- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. (`kubectl v1.37+` warns that `rollout undo` does not update the `kubectl.kubernetes.io/last-applied-configuration` annotation on the Deployment; re-running `kubectl apply` on the manifest later restores client-side apply agreement.)
+- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. It changes only the live Deployment: your files and the `kubectl.kubernetes.io/last-applied-configuration` annotation still describe the broken version, so fix the source before the next `kubectl apply`.
 
 Now verify two controller boundaries that surprise newcomers:
 
@@ -365,7 +368,16 @@ Keep Stage 1 running for one more detour. Every check on this page was a kubectl
 | [k9s](./flight-deck/k9s) | Steps 3–8's checks (and Ignition's) in a keyboard-driven terminal UI |
 | [Headlamp](./flight-deck/headlamp) | The same checks in a graphical UI, with a map of Deployments, ReplicaSets, Pods and Services |
 
-They only look; nothing in them changes Apollo. Come back here when you are done.
+They only look; nothing in them changes Apollo. To practise operating on your own, the runbooks below change things and break things on purpose:
+
+| Runbook | What you do |
+|---|---|
+| [Debug broken workloads](./operate/debugging-workloads.md) | Diagnose six hidden faults injected by `learner-work/stage1/mystery-faults.sh` |
+| [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) | Write a ConfigMap, Secret, Deployment, Service, Job and CronJob from empty files; use every mutating verb |
+| [Operate kind clusters](./operate/kind-operations.md) | Write a kind config, map ports, load images, export node logs |
+| [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md) | Scale, edit, shell, port-forward and diagnose from the UIs |
+
+Come back here when you are done.
 
 ## Clean up
 
