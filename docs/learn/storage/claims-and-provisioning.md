@@ -102,14 +102,17 @@ spec:
 |---|---|---|
 | PVC stays `Pending` even after a Pod schedules | Dynamic provisioner error or missing `StorageClass` | `kubectl describe pvc <name> -n apollo-airlines-apps`; inspect provisioner logs:<br />`kubectl -n local-path-storage logs -l app=local-path-provisioner --tail=50` |
 | PVC stuck `Terminating` after `kubectl delete pvc` | `kubernetes.io/pvc-protection` finalizer prevents deleting a claim still mounted by a Pod | Find and delete or scale down the mounting Pod first (`kubectl get pods -n apollo-airlines-apps -o wide`); do **not** strip `finalizers` while a Pod still writes to it |
+| Pod event `volume node affinity conflict` | The bound local-path PV lives on a cordoned, drained or missing node | `kubectl get pv <pv> -o jsonpath='{.spec.nodeAffinity}'`; `kubectl uncordon <node>` |
 | `Retain`-policy PV shows `Released` after PVC deletion | `Retain` keeps the data intact, but `pv.spec.claimRef` still locks it to the deleted PVC's UID | Back up or inspect the node path, then clear `claimRef` (`kubectl patch pv <pv> --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'`) only when intentionally rebinding to a new PVC |
+
+To practise this table on throw-away claims (a claim with a missing class, and a claim stuck in `Terminating`), see [Operate PostgreSQL, Redis and PVCs, Tasks 4–5](../../operate/postgres-and-pvcs.md#task-4-debug-a-pending-pvc).
 
 ## Two critical rules: `WaitForFirstConsumer` and `ReadWriteOnce`
 
 <StorageBindingViz />
 
 1. **`WaitForFirstConsumer` prevents stranded volumes:** Inspect `standard` with `kubectl get sc standard -o yaml` and notice `volumeBindingMode: WaitForFirstConsumer`. Instead of creating a PV on a random node the instant a PVC appears, Kubernetes **waits until `kube-scheduler` picks a worker node for the Pod**, then creates the PV on *that* node. (A brand-new PVC showing `Pending` before its Pod schedules is completely normal!)
-2. **`ReadWriteOnce` (`RWO`) is node-scoped, not Pod-scoped:** Two Pods on the **same** worker node could technically mount an RWO volume, whereas a Pod scheduled onto a **different** worker node cannot attach a node-local PV pinned to worker 1 (`FailedScheduling` / `Multi-Attach`).
+2. **`ReadWriteOnce` (`RWO`) is node-scoped, not Pod-scoped:** Two Pods on the **same** worker node could technically mount an RWO volume, whereas a Pod cannot use a node-local PV pinned to worker 1 from a **different** worker. For local-path the scheduler refuses it up front (`FailedScheduling … volume node affinity conflict`). Attachable cloud disks such as EBS report `Multi-Attach error` instead, when the volume is still attached to the old node.
 
 *(You will test this live by cordoning `identity-db-0`'s pinned node and watching Kubernetes refuse to move `identity-db-0` to the other worker in Step 7 of the [Stage 3 walkthrough](../../stage-3).)*
 

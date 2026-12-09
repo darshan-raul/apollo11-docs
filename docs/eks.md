@@ -34,8 +34,10 @@ sidebar_label: "Cloud Appendix: EKS Boundary"
 
 ## AWS control-plane and data-plane mechanics in the prototype
 
-- **EKS Pod Identity (`terraform/cluster/pod-identity.tf`), not IRSA:** Associates four IAM roles (`ebs-csi-controller-sa`, `aws-load-balancer-controller`, `aws-node`, `eks-pod-identity-agent`) trusting `pods.eks.amazonaws.com` via `aws_eks_pod_identity_association`. Pods fetch temporary STS tokens from the node-local `eks-pod-identity-agent` DaemonSet without per-cluster OIDC issuer annotations.
-- **Why `ebs-gp3` `StorageClass` is required (`terraform/storage/storageclass.tf`):** Fresh EKS clusters ship with **zero `StorageClass` objects**—the `aws-ebs-csi-driver` addon installs the `ebs.csi.aws.com` provisioner without creating a default class. Without `ebs-gp3` (`is-default-class: "true"`, `encrypted: "true"`, `WaitForFirstConsumer`), Stage 3 PVCs remain `Pending` indefinitely. `WaitForFirstConsumer` delays EBS volume creation until `kube-scheduler` picks a node in one Availability Zone. *(Note: the prototype carries `mountOptions: ["debug"]` as an experimental setting.)*
+- **EKS Pod Identity (`terraform/cluster/pod-identity.tf`), not IRSA:** The file associates four IAM roles trusting `pods.eks.amazonaws.com` via `aws_eks_pod_identity_association`, for the ServiceAccounts `ebs-csi-controller-sa`, `aws-load-balancer-controller`, `aws-node` and `eks-pod-identity-agent`. Pods fetch temporary credentials from the node-local `eks-pod-identity-agent` DaemonSet without per-cluster OIDC issuer annotations. IRSA remains a supported alternative (and the only option on Fargate). Two parts of this wiring are open questions, not reference mechanics:
+  - The association for `eks-pod-identity-agent` itself is circular. The agent is what serves Pod Identity credentials, and AWS documents its `AmazonEKSPodIdentityAgentPolicy` on the **node** role.
+  - `terraform/cluster/addons.tf` also passes these `pods.eks.amazonaws.com` roles as `service_account_role_arn`, which is the IRSA annotation path.
+- **Why the `ebs-gp3` `StorageClass` is required (`terraform/storage/storageclass.tf`):** A fresh EKS cluster has **no default StorageClass backed by the EBS CSI driver**. The `aws-ebs-csi-driver` addon installs the `ebs.csi.aws.com` provisioner but creates no class. Depending on version, a legacy `gp2` class using the in-tree provisioner may exist, but on 1.30 and later it is not marked default. The prototype's comment ("no StorageClass objects at all") overstates this. Without `ebs-gp3` (`is-default-class: "true"`, `encrypted: "true"`, `WaitForFirstConsumer`), Stage 3 PVCs that omit `storageClassName` remain `Pending`. `WaitForFirstConsumer` delays EBS volume creation until `kube-scheduler` picks a node in one Availability Zone. *(Note: the prototype carries `mountOptions: ["debug"]` as an experimental setting.)*
 - **LBC NLB annotations + VPC CNI (`terraform/gateway/envoyproxy.yaml.tftpl`):** Configures `aws-load-balancer-type: external` and `aws-load-balancer-nlb-target-type: ip`. Because EKS VPC CNI assigns each Pod a VPC-routable IP, IP target mode lets the NLB send packets directly to Envoy Pod IPs and skips the `NodePort` hop.
 
 :::note[Prototype / Research input only — do not run as a learner lifecycle]
@@ -65,13 +67,15 @@ spec:
 
 ## Known structural defects on disk
 
-Five concrete defects verified in `stages/eks/` block it from being a runnable stage:
+Seven concrete defects verified in `stages/eks/` block it from being a runnable stage:
 
 1. **Missing directory (`scripts/apply-workloads.sh:105`):** Runs `kubectl apply -f "${STAGE3_DIR}/k8s/serviceaccounts/"`, which does not exist (`ServiceAccount` manifests in Stage 3 live in `stages/stage3/k8s/config/`).
 2. **Placeholder frontend URLs & HTTP-only Gateway (`scripts/apply-workloads.sh:70-79`, `terraform/gateway/gateway.yaml:14-16`):** Bakes `http://identity.nip.io` (without the NLB address) into the `frontend` bundle before NLB provisioning, and `gateway.yaml` only configures HTTP port `80` with no TLS listener.
 3. **Un-isolated kubeconfig & missing account guard (`scripts/up.sh:57`):** Mutates `~/.kube/config` via `aws eks update-kubeconfig`, and none of the scripts enforce an `APOLLO11_AWS_ACCOUNT` allowlist.
 4. **Broken cleanup path & substring ENI sweep (`scripts/down.sh:57,119,129-133`):** `down.sh` changes directory (`cd "$TF_DIR"`) at line 57 and then invokes `./scripts/ebs-sweep.sh` at line 119, breaking the relative path; `down.sh:129-133` also still sweeps EC2 network interfaces by `*${CLUSTER_NAME}*` description substring.
 5. **No Stage 4–8 hardening:** Ports Stage 2 set 5 + Stage 3 manifests without probes, resource limits, PDBs, Helm packaging, observability, autoscaling, or Stage 8 security controls.
+6. **Root module never declares its modules (`terraform/outputs.tf:20-52`, `terraform/providers.tf:10-16`):** Terraform loads only the `.tf` files in the working directory. The root references `module.eks` and `module.vpc`, but no root file has a `module` block, and the `cluster/`, `network/`, `storage/` and `gateway/` sub-directories are never called. `terraform validate` therefore fails with `Reference to undeclared module`, and `up.sh`'s `terraform apply` cannot build the cluster.
+7. **Mixed `terraform-aws-modules/eks` v20/v21 argument names (`terraform/cluster/eks.tf`, verify):** The file pins `~> 21.0` and uses v21 names (`name`, `kubernetes_version`, `endpoint_public_access`), but also v20 names (`cluster_addons`, `cluster_security_group_additional_rules`) that v21 renamed to `addons` and `security_group_additional_rules`. It would fail validation once defect 6 is fixed.
 
 ## What changes in the cloud
 
@@ -90,14 +94,26 @@ sed -n '1,90p' stages/eks/terraform/cluster/pod-identity.tf
 sed -n '1,37p' stages/eks/terraform/gateway/envoyproxy.yaml.tftpl
 sed -n '1,157p' stages/eks/scripts/down.sh
 
-# Read-only Terraform validation on the prototype modules (no cloud resources created)
+# Read-only Terraform validation on the prototype (no cloud resources created;
+# init downloads providers from registry.terraform.io)
 terraform -chdir=stages/eks/terraform fmt -check -recursive
 terraform -chdir=stages/eks/terraform init -backend=false
 terraform -chdir=stages/eks/terraform validate
-# When inspecting an existing workspace with state:
-# terraform -chdir=stages/eks/terraform state list
-# terraform -chdir=stages/eks/terraform output
 ```
+
+Expected `validate` result: **failure**, which is defect 6 (excerpt, unverified):
+
+```text
+Error: Reference to undeclared module
+
+  on outputs.tf line 20, in output "cluster_name":
+  20:   value       = module.eks.cluster_name
+
+No module call named "eks" is declared in the root module.
+```
+
+- A failing `validate` is the expected evidence here, not a problem with your setup.
+- To practise `init → plan → apply → state → destroy` with a root module that *does* call its modules, use [Operate: Terraform on a local cluster](./operate/terraform-local) ($0). For a cost-guarded EKS walkthrough that does not use this prototype, see [Operate: EKS basics](./operate/eks-basics).
 
 | Resource | Scope | Stateful? | Billable? |
 |---|---|---|---|
@@ -107,7 +123,7 @@ terraform -chdir=stages/eks/terraform validate
 | ECR repo | Regional | Images | Storage |
 | IAM role | Account | No | No |
 
-- **The rule a safe teardown must follow:** delete only what *your own* Terraform run created and tagged. Never sweep a region by tag or name.
+- **The rule a safe teardown must follow:** delete only what *your own* Terraform run or cluster controllers created, as proven by state or ownership tags. Never sweep a region by a name substring or a broad tag.
 
 ## You should now be able to explain
 

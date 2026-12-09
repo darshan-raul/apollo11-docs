@@ -209,10 +209,12 @@ k9s --context kind-apollo11-sandbox -n practice
 | View | Key | Action |
 |---|---|---|
 | `:deploy` | `s` | Scale `spec.replicas` on the selected Deployment (e.g. `2` → `3`) |
-| `:deploy` | `Ctrl-R` | Trigger a rolling restart (`kubectl rollout restart`) |
+| `:deploy` | `r` | Trigger a rolling restart (`kubectl rollout restart`); confirm the key with `?` in your release |
 | Any resource | `e` | Open live YAML in `$EDITOR` and apply on save |
 | `:pods` / any | `Ctrl-D` | Delete the selected object (prompts for confirmation) |
 | `:pods` | `s` | Open an interactive shell inside the container |
+
+To run each of these with an expected result, and to diagnose a hidden Stage 1 fault using only k9s, see [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md).
 
 ## Configuration and troubleshooting
 

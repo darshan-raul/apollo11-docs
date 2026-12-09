@@ -257,4 +257,6 @@ Remove the test container and network when you are done:
 docker rm -f flight-mock && docker network rm apollo-net
 ```
 
+To diagnose a service that cannot reach its database, and a host port clash, see [Operate Docker and Compose](../../operate/docker-and-compose.md) (Tasks 8–9).
+
 Next, [State and dependencies](./state-and-dependencies) tackles two questions every multi-container app hits: where database files actually survive container replacement, and how `/healthz` vs. `/readyz` keeps a downed database from crash-looping healthy web servers.

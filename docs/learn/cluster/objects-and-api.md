@@ -92,7 +92,7 @@ Never stop at `kubectl apply` exiting `0`. Climb these four rungs in order when 
 <summary>Under the hood (optional): GVK vs GVR, the 6-gate API pipeline, and Apply field tracking</summary>
 
 1. **GVK → GVR REST paths:** YAML declares `apiVersion` + `kind` (**GVK**), which `kubectl` maps to an HTTP **GVR** path: core `v1` objects live under `/api/v1/namespaces/<ns>/<resource>`, while grouped objects like `apps/v1` `Deployment` live under `/apis/apps/v1/namespaces/<ns>/deployments`.
-2. **The 6 gates inside `kube-apiserver`:** Every write passes (1) **Authentication** (`401`), (2) **Authorization / RBAC** (`403`), (3) **Mutating admission** (injects defaults like `dnsPolicy`), (4) **OpenAPI schema validation** (`422`), (5) **Validating admission** (policy checks), and finally (6) **`etcd` persistence** with an updated MVCC `resourceVersion`.
+2. **The 6 gates inside `kube-apiserver`:** Every write passes (1) **Authentication** (`401`), (2) **Authorization / RBAC** (`403`), (3) **Mutating admission** (webhooks and built-in plugins that may change the object; plain field defaults such as `dnsPolicy` are filled in earlier, when the API server decodes the request), (4) **OpenAPI schema validation** (`422`), (5) **Validating admission** (policy checks), and finally (6) **`etcd` persistence** with an updated MVCC `resourceVersion`.
 3. **Client-side Apply vs. Server-Side Apply:** Classic `kubectl apply` stores a `kubectl.kubernetes.io/last-applied-configuration` annotation (capped at ~256 KB—which overflows on huge CRDs like Envoy Gateway in Stage 2). `kubectl apply --server-side` tracks field ownership cleanly in `metadata.managedFields` inside `kube-apiserver`.
 
 </details>

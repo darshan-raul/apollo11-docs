@@ -90,7 +90,14 @@ spec:
     - port: http                                   # Hop 4: MUST match Service.spec.ports[].name ("http", not 8082!)
       path: /metrics
       interval: 30s
+      honorLabels: true                            # keep the app's own `service` label
+  jobLabel: app                                    # job = the Service's `app` label ("booking")
 ```
+
+Two fields in the real monitors decide the labels you query by:
+
+- **`jobLabel: app`:** copies the Service's `app` label into `job`, so the target is `job="booking"`. Without it, `job` would be the Service name.
+- **`honorLabels: true`:** the app already exports a `service` label, and the Operator adds a target label with the same name. When labels clash, the scraped value wins only if `honorLabels` is true. Otherwise Prometheus renames the app's label to `exported_service`.
 
 ### Mandatory `Prometheus/apollo` discovery contract
 
@@ -164,7 +171,7 @@ spec:
 
 Notice why `kubectl apply` gives zero warnings if discovery breaks:
 1. Missing `app.kubernetes.io/part-of: apollo-airlines` or wrong `metadata.namespace` (not `apollo-observability`) → **ignored silently**.
-2. Writing `port: 8082` (integer) instead of **`port: http` (the Service's named port)** → **matches zero endpoints silently**.
+2. Writing `port: "8082"` (a quoted number) instead of **`port: http` (the Service's named port)** → **matches zero endpoints silently**. An *unquoted* `port: 8082` is not silent: the CRD declares `port` as a string, so the API server rejects the object. To select by number, use `targetPort: 8082`, which refers to the Pod's container port.
 3. Using Pod annotations (`prometheus.io/scrape: "true"`) → **ignored completely** by Prometheus Operator unless a `ServiceMonitor` exists.
 
 ## 3. Logs & Traces: Alloy component DAG and OTel Collector pipeline
@@ -199,7 +206,7 @@ kill $PF_PID
 
 ### Debugging missing targets, Operator reloads, and Alloy pipelines
 
-- **Prometheus Web UI (`http://localhost:19090`):** Open **Status → Targets** (`/targets`) to check scrape errors (`lastError`), and **Status → Service Discovery** (`/service-discovery`) to inspect `__meta_kubernetes_*` labels before and after relabeling—if a target appears in Service Discovery as **Dropped**, a selector or relabel rule excluded it.
+- **Prometheus Web UI (`http://localhost:19090`):** Open **Status → Target health** (`/targets`; called *Targets* before Prometheus 3) to check scrape errors (`lastError`), and **Status → Service Discovery** (`/service-discovery`) to inspect `__meta_kubernetes_*` labels before and after relabeling—if a target appears in Service Discovery as **Dropped**, a selector or relabel rule excluded it.
 - **Operator & config-reloader logs:** When a new `ServiceMonitor` or `PrometheusRule` fails validation or doesn't trigger a reload, inspect both controllers:
 
 ```bash
@@ -215,7 +222,11 @@ kubectl -n apollo-observability port-forward ds/alloy 12345:12345
 kubectl logs -n apollo-observability ds/alloy --tail=30
 ```
 
-*(Want to author a `ServiceMonitor` from scratch? Complete the offline `flight` `ServiceMonitor` authoring exercise in `Apollo11/learner-work/stage6/` before running the full Stage 6 walkthrough.)*
+*(Want to author a `ServiceMonitor` from scratch? Complete the offline `flight` exercise in `Apollo11/learner-work/stage6/`, then write a live one for Loki, Tempo, Alertmanager, Grafana and Prometheus in [Operate Prometheus](../../operate/prometheus.md#task-3-scrape-a-service-that-is-not-monitored-yet).)*
+
+### What a production stack adds
+
+Stage 6 builds the Operator setup by hand. Most clusters install **kube-prometheus-stack**, a community Helm chart that bundles the same Operator with kube-state-metrics, node-exporter, kubelet and cAdvisor scraping, an Operator-managed Alertmanager, Grafana, and hundreds of default rules and dashboards. Its Prometheus selects monitors labelled `release: <release-name>` by default. Stage 6 has no cluster metrics, so PromQL cannot see Pod restarts or CPU throttling. [Operate Prometheus](../../operate/prometheus.md#this-stack-compared-with-kube-prometheus-stack-and-cluster-metrics) compares the two setups side by side and shows a plain `scrape_configs` job next to a ServiceMonitor.
 
 ## Check your understanding
 
@@ -233,14 +244,14 @@ kubectl logs -n apollo-observability ds/alloy --tail=30
       explanation: "ServiceMonitor is declarative discovery metadata; the Prometheus Pods execute the scrapes."
     },
     {
-      question: "If a ServiceMonitor sets endpoints[0].port to 8082 instead of 'http', what happens?",
+      question: "If a ServiceMonitor sets endpoints[0].port to the quoted string \"8082\" instead of 'http', what happens?",
       options: [
         "Prometheus scrapes zero targets silently because ServiceMonitor endpoints reference Service.spec.ports[].name, not port numbers.",
         "Prometheus automatically falls back to 8082.",
         "kube-apiserver rejects the YAML."
       ],
       answer: 0,
-      explanation: "Always verify the target Service exposes a matching named port (name: http)."
+      explanation: "port is a Service port NAME. A quoted number matches no name, silently. An unquoted 8082 is rejected by the API server because the CRD types port as a string. Use targetPort to select a container port by number."
     },
     {
       question: "Why does Stage 6 deploy Alloy as a DaemonSet scoped to spec.nodeName instead of a 1-replica Deployment?",

@@ -10,6 +10,7 @@ sidebar_label: "Stage 5: Payload (Delivery)"
 - Repo folder: [`stages/stage5`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root. Needs `helm` on your PATH.
 - Builds on: [Stage 4](./stage-4). The workloads are the same; only the way they are delivered changes. Namespaces: `apollo-airlines-apps`, `apollo-airlines-ui` (Argo CD adds `-dev-`, `-staging-` and `-prod-` pairs).
 - Concepts behind this stage: [Rendering and Helm](./learn/delivery/rendering-and-helm) · [Kustomize and overlays](./learn/delivery/kustomize-comparison) · [CI and image delivery](./learn/delivery/ci-and-image-delivery) · [GitOps and ownership](./learn/delivery/gitops-and-ownership) · [Promotion and rollback](./learn/delivery/promotion-and-rollback)
+- Operate it yourself (tasks, break/fix drills): [Helm](./operate/helm.md) · [Kustomize](./operate/kustomize.md) · [GitHub Actions](./operate/github-actions.md) · [Argo CD](./operate/argocd.md)
 :::
 
 ## Where we left off
@@ -200,7 +201,7 @@ kubectl get pods -n $NS | grep -E 'ImagePull|ErrImage'        # new Pods can't s
 
 # Roll back to the last good revision and run the chart's smoke-test hook
 helm history apollo11 -n $NS
-helm rollback apollo11 1 -n $NS --wait
+helm rollback apollo11 1 -n $NS --wait                        # the last revision that worked (1 on a fresh install; read it from history)
 helm history apollo11 -n $NS                                  # revision 3: "Rollback to 1"
 kubectl rollout status deploy/booking -n $NS
 helm test apollo11 -n $NS --logs                              # templates/tests/smoke-test.yaml
@@ -326,8 +327,7 @@ sleep 2
 argocd login localhost:8080 --username admin --password "$ARGOCD_PASS" --insecure --grpc-web
 
 argocd app list --grpc-web
-argocd app diff apollo11-prod --grpc-web
-argocd app sync apollo11-prod --grpc-web
+argocd app diff apollo11-prod --grpc-web    # prod is manual: review only; see the prod bullet below before syncing
 ```
 
 One `Application` per environment. The checked-in defaults below come from
@@ -365,11 +365,13 @@ kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.repli
 ```
 
 - **What bootstrap sets up:** a shared platform (one GatewayClass, the MetalLB pool, PriorityClasses), six namespaces, the `apollo-airlines` **AppProject** (which repo and namespaces Argo may use; cluster-scoped objects denied), and three Applications: `apollo11-dev`, `-staging`, `-prod`.
-- **What happens on drift:** Argo compares the rendered chart with the live objects. Your `kubectl scale` makes the app `OutOfSync`; self-heal sets replicas back to what `values-dev.yaml` says, within about three minutes at most. Delete a Service and it comes back the same way.
+- **What happens on drift:** Argo compares the rendered chart with the live objects. Your `kubectl scale` makes the app `OutOfSync`; self-heal sets replicas back to what `values-dev.yaml` says, usually within seconds, because the controller watches live objects. The 3-minute interval is how often Argo polls **Git** for new commits. Delete a Service and it comes back the same way.
 - **Where to make a lasting change:** in the remote Git source Argo follows. The pinned self-heal route deliberately stays fixed. On the fork route, push a chart change to the tracked branch; changes to the Application objects themselves also require rerunning bootstrap.
 - **Prod is different on purpose:** `apollo11-prod` has no `automated` block. Argo shows the diff, and a person decides when to sync. It also ignores `/spec/replicas` on Deployments, so an on-call engineer can scale by hand during an incident without Argo undoing it.
+- **Don't sync prod unchanged on kind:** prod renders `image.tag=v1.0.0` with `pullPolicy: Always`, and no `v1.0.0` image exists yet (see [Image gate](#image-gate-and-runtime-versions)). A plain `argocd app sync apollo11-prod` ends `Synced` + `Degraded` with `ImagePullBackOff`. [Operate Argo CD, Task 6](./operate/argocd.md#task-6-sync-the-manual-prod-app) shows the safe local sync.
+- **Which file controls what:** each Application passes `image.repository`, `image.tag`, the namespaces and the platform toggles as Helm **parameters**, and Argo CD gives parameters precedence over `valueFiles`. Replicas, probes and tiers come from `values-<env>.yaml`. The image comes from the Application, so editing `image.tag` in a values file changes nothing under Argo.
 - **Argo is not a Helm release:** `helm list -A` shows nothing. Argo renders the chart itself and applies the result, so Argo's sync history replaces `helm history`.
-- **Images and Git are separate inputs:** defaults request GHCR images; the self-heal route uses preloaded `apollo11/*:latest`. Publishing new bytes behind `latest` does not trigger a rollout. Change the image reference in Git and re-apply the Application before expecting a new Deployment ([CI and image delivery](./learn/delivery/ci-and-image-delivery)).
+- **Images and Git are separate inputs:** defaults request GHCR images; the self-heal route uses preloaded `apollo11/*:latest`. Publishing new bytes behind `latest` does not trigger a rollout. Change the `image.tag` parameter in `argocd/applications/<env>.yaml` and re-run `bootstrap.sh` before expecting a new Deployment: `bootstrap.sh` applies the Applications with `kubectl`, so Argo does not pick up edits to them from Git by itself ([CI and image delivery](./learn/delivery/ci-and-image-delivery)).
 - **Compared with Step 3:** with Helm, the cluster changed when you ran `helm upgrade`. With Argo CD, it changes when Git changes, and changes from anywhere else are reported or undone.
 
 ## Image gate and runtime versions
@@ -397,7 +399,7 @@ Secrets and mutable dev/staging tags remain open hardening work.
 | `values don't meet the specifications of the schema` | A value breaks `values.schema.json` | Read the path in the message; `helm template … --debug` |
 | `no matches for kind "Gateway"` / `"IPAddressPool"` | CRDs not installed before the chart | Rerun `apply.sh`; `kubectl get crd \| grep -E 'gateway\|metallb'` |
 | Helm says `deployed`, Pods in `ImagePullBackOff` | Bad image tag; Helm didn't wait | `helm history apollo11 -n apollo-airlines-apps`, then `helm rollback` to the last good revision |
-| `another operation (install/upgrade/rollback) is in progress` | An earlier Helm command was interrupted | `helm history`, then roll back to the last `deployed` revision |
+| `another operation (install/upgrade/rollback) is in progress` | An earlier Helm command was killed and left a `pending-upgrade` record | `helm history`, then roll back to the revision still marked `deployed` ([Operate Helm, Task 5](./operate/helm.md#task-5-recover-a-release-stuck-in-pending-upgrade)) |
 | `invalid ownership metadata` or objects that change back | Two installers (Helm, Kustomize, Argo) own the same objects | `kubectl get deploy booking -n <ns> --show-labels`; tear one down |
 | `accumulating resources … no such file or directory` | Wrong path or external file in `kustomization.yaml` | `kubectl kustomize --load-restrictor LoadRestrictionsNone <overlay>` (or fix relative path) |
 | `overlays/base/generated.yaml is stale` | Chart edited without regenerating base YAML | `python3 test/generated.py` (requires Helm `v4.3.1`) |
@@ -405,6 +407,8 @@ Secrets and mutable dev/staging tags remain open hardening work.
 | Argo app shows `ComparisonError` / `InvalidSpecError` | Bad `repoURL`/`targetRevision`, `AppProject` denial, or Helm render error | `argocd app get <app> --hard-refresh --grpc-web`; `kubectl logs -n argocd -l app.kubernetes.io/name=argocd-repo-server --tail=50` |
 | Argo `Application` stuck in `Terminating` | `resources-finalizer.argocd.argoproj.io` waiting on missing controller/AppProject | `kubectl patch app <app> -n argocd --type merge -p '{"metadata":{"finalizers":[]}}'` (or `argocd/scripts/teardown.sh --full`) |
 | Argo app `Synced` but `Degraded` | Git applied correctly; the app itself is failing | `kubectl get pods -n apollo-airlines-dev-apps`; check events |
+| Edited `image.tag` in `values-<env>.yaml`, Argo shows no change | The Application's `image.tag` parameter overrides value files | Change the parameter in `argocd/applications/<env>.yaml`, re-run `bootstrap.sh` |
+| `rollback cannot be initiated when auto-sync is enabled` | `argocd app rollback` on dev/staging | `git revert` the bad commit, or pause automation first ([Operate Argo CD](./operate/argocd.md#task-4-roll-back)) |
 | `ImagePullBackOff` only under Argo | GHCR image unavailable, or image repository/tag differs from preloaded names | Inspect the Pod image and events; use the explicit local-image settings in Step 6, then rerun bootstrap |
 
 The [troubleshooting page](./troubleshooting) has more.

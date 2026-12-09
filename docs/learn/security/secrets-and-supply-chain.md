@@ -7,7 +7,7 @@ description: "Why base64 Secrets are not enough, Vault + ESO, Stakater Reloader 
 
 *Command Module · Planned*
 
-:::warning[Planned module — design reference (no runnable lab yet)]
+:::warning[Planned module — design reference (standalone lab available)]
 Only the CI **Trivy** vulnerability gate runs today in `.github/workflows/main.yml`. **HashiCorp Vault**, **External Secrets Operator (ESO)**, **Stakater Reloader (`v1.4.22`)**, **Cosign**, and **Kyverno** image verification are planned Stage 8 additions.
 :::
 
@@ -49,13 +49,32 @@ CI already scans built images with **Trivy** before pushing to GHCR (`trivy` is 
 trivy image --severity HIGH,CRITICAL --ignore-unfixed apollo11/booking:latest
 ```
 
+Expected output (excerpt; counts change as new CVEs are published):
+
+```text
+apollo11/booking:latest (alpine 3.24.2)
+Total: 0 (HIGH: 0, CRITICAL: 0)
+```
+
+A Go binary section follows, listing Go module findings, if any. Add `--exit-code 1` to make the scan fail a script the way CI does.
+
 Stage 8 completes cluster enforcement by signing images with **Cosign**, referencing **immutable `@sha256:...` digests** instead of mutable tags (`:latest`), syncing Vault secrets via ESO, and enforcing a **Kyverno** verification policy (`Audit` first, then `Enforce`) so `kube-apiserver` rejects unsigned or unscanned images:
 
 ```bash
 # Planned / Illustrative — not yet in Apollo11 (requires Vault/ESO and Cosign-signed registry images)
 kubectl get externalsecret -n apollo-airlines-apps
-cosign verify ghcr.io/<org>/apollo11-booking@sha256:<digest>
+# Keyless verification needs the signer identity and OIDC issuer, not just the image:
+cosign verify \
+  --certificate-identity-regexp 'https://github.com/darshan-raul/Apollo11/.github/workflows/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/darshan-raul/apollo11/stage7/booking@sha256:<digest>
+# Today this prints "Error: no signatures found": Apollo CI scans with Trivy but does not sign yet.
 ```
+
+:::tip[Operate it: standalone labs]
+- [Operate: Vault, External Secrets and Reloader](../../operate/secrets-vault-eso): sync a Vault secret with ESO, break and recover the sync, prove that `env` does not rotate, and let Reloader roll the Deployment (throwaway `apollo11-secrets` cluster).
+- [Operate: Kyverno, Cosign and Trivy](../../operate/kyverno-and-cosign): fail and pass a Trivy gate, run Kyverno in Audit then Enforce, sign a digest with Cosign, and make Kyverno reject unsigned images (throwaway `apollo11-policy` cluster).
+:::
 
 <KnowledgeCheck
   title="Check your understanding"

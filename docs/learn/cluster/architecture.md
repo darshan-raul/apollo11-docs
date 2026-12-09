@@ -24,15 +24,14 @@ First, if Launchpad is still running, stop it so its Docker containers do not sh
 cd stages/launchpad && docker compose down && cd ../..
 ```
 
-Now create the `kind-apollo11` cluster from `stages/ignition/`:
+Now create the `kind-apollo11` cluster. Every Ignition command runs from the `Apollo11` repo root:
 
 ```bash
-cd stages/ignition
-kind create cluster --config kind-config.yaml
+kind create cluster --config stages/ignition/kind-config.yaml
 kubectl get nodes -o wide
 ```
 
-*(Low on RAM? You can use `kind-config-single.yaml` for a 1-node `kind-apollo11-dev` cluster instead—just never run both at once, and note that Stages 4 and 7 assume 2 workers.)*
+*(Low on RAM? You can use `stages/ignition/kind-config-single.yaml` for a 1-node `kind-apollo11-dev` cluster instead—just never run both at once, and note that Stages 4 and 7 assume 2 workers.)*
 
 You should see 3 nodes—one control plane and two workers—all `Ready`:
 
@@ -146,7 +145,7 @@ Every Kubernetes component watches `kube-apiserver` (a **pull model**) rather th
 | **`kube-controller-manager`** | Running reconciliation loops (`Deployment`, `ReplicaSet`, `Job`, `EndpointSlice`) | Does **not** pick worker nodes or invoke `containerd` directly |
 | **`kubelet`** (on each node) | Watches Pods assigned to its node, drives `containerd`, runs probes, restarts crashed containers | Does **not** run inside a Pod, pick nodes, or recreate deleted Pods |
 | **`containerd`** (on each node) | Pulls images and runs container processes with namespaces + cgroups | Does **not** read Kubernetes YAML or assign cluster Pod IPs |
-| **`kindnet`** (CNI) | Assigns Pod IPs (`10.244.0.0/16`) and routes Pod-to-Pod traffic across nodes | Does **not** enforce `NetworkPolicy` in `kind` (that waits until Calico in Stage 8) |
+| **`kindnet`** (CNI) | Assigns Pod IPs (`10.244.0.0/16`) and routes Pod-to-Pod traffic across nodes | Is **not** where Apollo enforces policy. Recent kind releases (v0.24+) ship kindnet with NetworkPolicy support; older ones ignore policies — check `kind version`. Apollo's policies arrive in Stage 8 |
 | **`kube-proxy`** (on each node) | Programs kernel NAT rules so `Service` IPs forward to Ready Pod IPs | Does **not** run a userspace proxy per packet in `iptables` mode |
 
 ## Step 3: Which component broke?

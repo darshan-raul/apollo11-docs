@@ -36,7 +36,7 @@ value: -100000
 
 Deployments opt in by setting `priorityClassName:` on their Pod spec (`booking` and `search` use `apollo-airlines-app-critical`; `notification` uses `apollo-airlines-app-low`; other services default to `0`):
 - **What priority changes:** Only **scheduling order and preemption**. If a critical Pod cannot fit anywhere, `kube-scheduler` may evict lower-priority Pods to free room.
-- **What priority does NOT change:** Higher-priority Pods do **not** get extra CPU shares or lower latency once running (that belongs to `resources.requests`/`limits`).
+- **What priority does NOT change:** Higher-priority Pods do **not** get extra CPU shares or lower latency once running (that belongs to `resources.requests`/`limits`). Priority does still matter once running in one place: under node pressure, the kubelet evicts lower-priority Pods before higher-priority ones among Pods above their requests ([Requests, limits and pressure](./requests-limits-and-pressure)).
 
 ## 2. `topologySpreadConstraints`: spreading across worker nodes
 

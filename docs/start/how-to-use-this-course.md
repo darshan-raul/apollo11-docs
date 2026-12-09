@@ -45,6 +45,26 @@ Before bootstrapping a stage's full fleet with `apply.sh`, six stages (`stage1`,
 - **When something looks wrong:** symptom → likely cause → first diagnostic command.
 - **What this stage does not solve yet:** the limits that motivate the next stage.
 
+## Operator handbooks (`docs/operate/`)
+
+- Each tool the course teaches also has a task-based **operator handbook**: practise the day-2 jobs (inspect, change, break, recover, clean up) on Apollo's own stack, or on a throwaway kind cluster for tools that Stages 8–9 only plan.
+- They are linked from each stage's sidebar section (the "Operate: …" categories) and from the [command reference](../command-reference) and [troubleshooting page](../troubleshooting).
+- **All are currently marked Unverified:** written against the pinned code, not yet run end to end on a live cluster. Stage 8–9 handbooks are standalone mechanism labs, not Apollo implementations.
+
+| Stage | Handbooks |
+|---|---|
+| Launchpad | [Docker and Docker Compose](../operate/docker-and-compose.md) |
+| Ignition | [kind clusters](../operate/kind-operations.md) |
+| Stage 1 | [Workloads with kubectl](../operate/kubectl-from-blank.md), [Debug broken workloads](../operate/debugging-workloads.md), [k9s and Headlamp](../operate/k9s-and-headlamp.md) |
+| Stage 2 | [Ingress, Gateway routes and TLS](../operate/ingress-and-gateway.md), [MetalLB, CoreDNS and Services](../operate/load-balancer-dns-and-services.md) |
+| Stage 3 | [PostgreSQL, Redis and PVCs](../operate/postgres-and-pvcs.md) |
+| Stage 4 | [Drains, disruptions and probe failures](../operate/drains-and-disruptions.md) |
+| Stage 5 | [Helm](../operate/helm.md), [Kustomize](../operate/kustomize.md), [GitHub Actions CI](../operate/github-actions.md), [Argo CD](../operate/argocd.md) |
+| Stage 6 | [Prometheus](../operate/prometheus.md), [Alerting](../operate/alerting.md), [Grafana](../operate/grafana.md), [OTel Collector, Loki and Tempo](../operate/otel-loki-tempo.md) |
+| Stage 7 | [HPA and VPA](../operate/hpa-and-vpa.md), [k6 load tests](../operate/k6.md) |
+| Stage 8 (standalone labs) | [RBAC, PSA and kubectl debug](../operate/rbac-and-psa.md), [NetworkPolicy with Calico](../operate/network-policy-calico.md), [Vault, ESO and Reloader](../operate/secrets-vault-eso.md), [Kyverno, Cosign and Trivy](../operate/kyverno-and-cosign.md) |
+| Stage 9 (standalone labs) | [Terraform on a local cluster](../operate/terraform-local.md), [Velero backup and restore](../operate/velero-backup-restore.md), [EKS basics (cost-guarded)](../operate/eks-basics.md) |
+
 ## Routes
 
 | Route | Do | Outcome |
@@ -52,6 +72,7 @@ Before bootstrapping a stage's full fleet with `apply.sh`, six stages (`stage1`,
 | **Hands-on (recommended)** | Briefing → chapters → `learner-work/` exercise → stage walkthrough & drills | You have authored manifests, inspected live kernel/cluster state, broken things, and proved recovery |
 | Reading only | Briefing → chapters → read the walkthrough | You understand the mechanisms, YAML contracts, and trade-offs |
 | Reference | Command reference, troubleshooting, glossary | Quick lookups during drills |
+| Operator practice | [Operator handbooks](#operator-handbooks-docsoperate) for the tools of the stage you finished | Day-2 tasks with break/recover drills (Unverified) |
 
 ## Stage maturity at a glance
 

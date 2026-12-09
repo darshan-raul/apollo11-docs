@@ -58,6 +58,8 @@ httpRequestsTotal.WithLabelValues(service, c.Request.Method, path, status).Inc()
 httpRequestDurationMs.WithLabelValues(service, c.Request.Method, path).Observe(ms)
 ```
 
+The Go services label routes that do not match as `path="unknown"`. The Python `identity` service falls back to the **raw URL** for routes that do not match (`getattr(route, "path", request.url.path)` in `identity/main.py`). Every distinct 404 URL there becomes a new series: a real cardinality leak, which you reproduce and contain in [Operate Prometheus, Task 5](../../operate/prometheus.md#task-5-find-and-contain-a-cardinality-leak).
+
 Notice two crucial engineering choices in those 15 lines:
 1. **`c.FullPath()`, never raw request URLs:** Every distinct combination of Prometheus label values creates a brand-new time series in RAM. Putting booking IDs or user emails into metric labels explodes Prometheus memory (**cardinality explosion**). High-cardinality IDs belong in **logs and traces**, never metric labels.
 2. **Pre-defined histogram buckets (`_bucket`, `_sum`, `_count`):** Recording exact durations into buckets lets Prometheus compute arbitrary percentiles like `p95` across all `booking` Pods cleanly (covered in Chapter 4).

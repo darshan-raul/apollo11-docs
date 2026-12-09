@@ -239,4 +239,6 @@ Remove the temporary `config-lab` files and image:
 docker rmi config-lab:v1 && rm -rf /tmp/config-lab
 ```
 
+To write a multi-stage Dockerfile yourself, watch the build cache, and push an image to a registry, see [Operate Docker and Compose](../../operate/docker-and-compose.md) (Tasks 1–4).
+
 Next, [Networks and clients](./networks-and-clients) shows why `localhost:8081` works from your laptop browser while `booking` must dial `http://flight:8081` inside Docker's network.

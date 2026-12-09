@@ -44,7 +44,15 @@ kubectl delete sts <name> -n apollo-airlines-apps --cascade=orphan
 kubectl apply -f <updated-sts.yaml>
 ```
 
-Because default `persistentVolumeClaimRetentionPolicy` is `Retain` and `--cascade=orphan` leaves existing Pods running, the recreated StatefulSet adopts the existing Pods and PVCs intact (new template settings apply to newly created PVCs).
+Because default `persistentVolumeClaimRetentionPolicy` is `Retain` and `--cascade=orphan` leaves existing Pods running, the recreated StatefulSet adopts the existing Pods and PVCs intact. New template settings apply only to newly created PVCs: changing `storage: 1Gi` to `2Gi` in the template does **not** grow `pg-data-booking-db-0`.
+
+## Resizing and scaling claims
+
+- **Growing an existing claim** means editing the PVC itself, and only works when its StorageClass sets `allowVolumeExpansion: true`. kind's `standard` (local-path) does not, so `kubectl patch pvc` is rejected with `only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize`. On local-path, resizing means backup, new claim, restore.
+- **Shrinking** a claim is never supported.
+- **Scaling down** (`replicas: 2 → 1`) removes the highest ordinal's Pod but keeps its claim (`whenScaled: Retain`). A later scale-up reattaches that stale data unless you delete the claim.
+
+All three are worked through on Apollo's objects in [Operate PostgreSQL, Redis and PVCs, Tasks 6–7](../../operate/postgres-and-pvcs.md#task-6-scale-a-statefulset-up-and-back-down).
 
 ## Two separate deletion rules: PVC retention vs. PV reclaim
 
@@ -83,7 +91,7 @@ Notice each CLI flag and value is its own list item under `command:`. Verify Red
 kubectl exec -n apollo-airlines-apps redis-0 -- ls -la /data/appendonlydir
 ```
 
-*(You will prove Redis key survival across `kubectl delete pod redis-0` in Step 6 of the [Stage 3 walkthrough](../../stage-3).)*
+*(You will prove Redis key survival across `kubectl delete pod redis-0` in Step 5 of the [Stage 3 walkthrough](../../stage-3). Checking `INFO persistence`, taking a `BGSAVE` copy and repairing a damaged AOF are in [Operate PostgreSQL, Redis and PVCs, Task 8](../../operate/postgres-and-pvcs.md#task-8-check-and-copy-redis-persistence).)*
 
 ## Check your understanding
 

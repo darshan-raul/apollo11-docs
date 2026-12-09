@@ -99,6 +99,51 @@ spec:
 
 Once a CRD is established, `kubectl api-resources` lists the new kind and `kubectl explain flightschedule.spec` inspects its OpenAPI schema straight from `kube-apiserver`. Every Stage 11 track is held to the same evidence standard: status, events, logs/metrics, application behaviour, failure recovery, and clean-up.
 
+### Try it: a CRD with no controller (throwaway cluster)
+
+:::caution[Unverified]
+A standalone mechanism check on its own `apollo11-crd` kind cluster with a private kubeconfig. It is not an Apollo implementation and was not run live.
+:::
+
+```bash
+bash
+mkdir -p ~/apollo11-labs/crd && cd ~/apollo11-labs/crd
+export KUBECONFIG="$PWD/.kubeconfig"
+kind create cluster --name apollo11-crd --image kindest/node:v1.34.0 --kubeconfig "$KUBECONFIG" --wait 120s
+# Save the CRD from the excerpt above (first document only) as crd.yaml, then:
+kubectl apply -f crd.yaml
+kubectl wait --for=condition=Established crd/flightschedules.apollo.example.com --timeout=30s
+kubectl api-resources --api-group=apollo.example.com
+kubectl create -f - <<'YAML'
+apiVersion: apollo.example.com/v1alpha1
+kind: FlightSchedule
+metadata: {name: bad, namespace: default}
+spec: {flightNumber: "AA102", seats: 0}
+YAML
+kubectl create -f - <<'YAML'
+apiVersion: apollo.example.com/v1alpha1
+kind: FlightSchedule
+metadata: {name: aa101, namespace: default}
+spec: {flightNumber: "AA101", seats: 180}
+YAML
+kubectl get flightschedule aa101 -o jsonpath='{.status}'; echo "<- empty status"
+kind delete cluster --name apollo11-crd --kubeconfig "$KUBECONFIG"; exit
+```
+
+Expected output (excerpt):
+
+```text
+customresourcedefinition.apiextensions.k8s.io/flightschedules.apollo.example.com condition met
+NAME              SHORTNAMES   APIVERSION                    NAMESPACED   KIND
+flightschedules                apollo.example.com/v1alpha1   true         FlightSchedule
+The FlightSchedule "bad" is invalid: spec.seats: Invalid value: 0: spec.seats in body should be greater than or equal to 1
+flightschedule.apollo.example.com/aa101 created
+<- empty status
+```
+
+- The API server validates the object against the schema and stores it.
+- Nothing ever fills `.status` or creates a child object, because no controller is watching. That is the split the table above describes.
+
 ## Check the repo's status
 
 ```bash

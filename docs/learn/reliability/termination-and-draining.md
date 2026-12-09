@@ -39,7 +39,7 @@ Stage 4 fixes this in two steps:
                 command: ["/bin/sh", "-c", "sleep 5"]
 ```
 
-**Key timing rule:** `preStop` runs **inside** `terminationGracePeriodSeconds`—it does *not* add 5 extra seconds! If a container hasn't exited when the 30s clock runs out, `kubelet` sends `SIGKILL` (`Exit 137`). Databases (`booking-db`, `redis`) use `60s` with no `preStop` so Postgres/Redis can flush cleanly to disk.
+**Key timing rule:** `preStop` runs **inside** `terminationGracePeriodSeconds`—it does *not* add 5 extra seconds! Apollo's apps set their own drain timeout to 30 s (`srv.Shutdown` context, `timeout_graceful_shutdown=30`), which is longer than the ~25 s left after `preStop`. A drain still running at that point is cut off by `SIGKILL`; keep the app timeout at or below grace period minus `preStop`. If a container hasn't exited when the 30s clock runs out, `kubelet` sends `SIGKILL` (`Exit 137`). Databases (`booking-db`, `redis`) use `60s` with no `preStop` so Postgres/Redis can flush cleanly to disk.
 
 :::warning[The PID 1 shell-form trap]
 Using shell form (`CMD my-app` → `/bin/sh -c my-app`) in a Dockerfile makes `/bin/sh` PID 1, which often swallows `SIGTERM` so your app never drains and gets `SIGKILL`ed 30s later. Always use exec form (`CMD ["/app/booking-service"]`, `CMD ["python", "main.py"]`).

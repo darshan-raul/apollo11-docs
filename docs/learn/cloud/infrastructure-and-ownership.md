@@ -7,7 +7,7 @@ description: "Separating Terraform cloud ownership from Kubernetes/Helm ownershi
 
 *Lunar Orbit · Planned*
 
-:::warning[Planned module — design reference (no runnable cloud lab yet)]
+:::warning[Planned module — design reference ($0 Terraform lab available)]
 Stage 9 is planned (see [EKS boundary](../../eks)). This chapter explains the ownership split needed before creating real billable cloud resources.
 :::
 
@@ -23,28 +23,30 @@ On a local `kind` cluster, one person owns everything and cleanup is one command
 ### Why separating them prevents teardown failures
 
 Notice the dependency trap: Kubernetes controllers (**not** Terraform) create AWS NLBs (for `Service/LoadBalancer`) and EBS volumes (for `PVC`s) inside Terraform's VPC subnets and security groups.
-- If you run `terraform destroy` while Helm releases or `LoadBalancer` Services still exist, the AWS Load Balancer Controller holds network interfaces (`ENI`s) inside the VPC — so `terraform destroy` **blocks and fails**, leaving orphaned billable NAT Gateways, NLBs, and EBS disks behind.
+- If you run `terraform destroy` while Helm releases or `LoadBalancer` Services still exist, the controller-created load balancer still holds network interfaces (`ENI`s) and security-group references in the VPC. Terraform cannot delete the subnets or VPC, so `destroy` **stalls and then fails partway**. Whatever it had not yet deleted keeps billing (for example NAT gateways), alongside the NLBs and EBS volumes it never knew about.
 - **Rule:** Delete Kubernetes-owned Services/PVCs (via Helm uninstall / teardown script) **before** destroying Terraform-owned VPC infrastructure.
 
 ### Read-only Terraform inspection (`stages/eks/terraform/`)
 
-Even without running `terraform apply` on the prototype, you can inspect formatting, module validity, and (against an initialized state) tracked resources and outputs read-only:
+You can run the formatting check and validation without creating cloud resources (`init` downloads providers):
 
 ```bash
 # Prototype inspection only — do not run apply/up.sh as a learner lifecycle
 terraform -chdir=stages/eks/terraform fmt -check -recursive
 terraform -chdir=stages/eks/terraform init -backend=false
 terraform -chdir=stages/eks/terraform validate
-
-# Read-only state/output inspection when a Terraform state exists:
-terraform -chdir=stages/eks/terraform state list
-terraform -chdir=stages/eks/terraform output
 ```
+
+Expected `validate` result: `Error: Reference to undeclared module ... No module call named "eks" is declared in the root module.` The prototype's root `outputs.tf` and `providers.tf` use `module.eks` and `module.vpc`, but nothing in the root calls the `cluster/` or `network/` directories ([EKS boundary](../../eks), defect 6). The failure teaches a real rule: **Terraform reads only the `.tf` files in its working directory**, plus the modules those files call explicitly.
+
+:::tip[Operate it: standalone lab, $0]
+[Operate: Terraform on a local cluster](../../operate/terraform-local) runs the full workflow against a throwaway kind cluster with the `hashicorp/kubernetes` provider: `init`, saved `plan`, `apply`, `state list`/`show`, in-place vs replacement, drift, `import`, lost state and `destroy`. Its Task 6 reproduces this page's ownership trap: an object Terraform did not create is invisible to `plan` and `destroy`.
+:::
 
 ## Workload & Human Identity on EKS
 
 - **Human/CI API access:** Managed through **EKS Access Entries** (mapping IAM users/roles cleanly to Kubernetes RBAC groups) instead of static `system:masters` certificates.
-- **Pod-to-AWS access:** Managed through **EKS Pod Identity** (mapping a Kubernetes `ServiceAccount` directly to a scoped IAM role, with `automountServiceAccountToken` only enabled where needed).
+- **Pod-to-AWS access:** Managed through **EKS Pod Identity**, which maps a Kubernetes `ServiceAccount` to a scoped IAM role through an EKS API association. **IRSA** (an OIDC provider plus a ServiceAccount annotation) is the supported alternative and is required on Fargate. [Operate: EKS basics](../../operate/eks-basics) compares the two side by side.
 
 <KnowledgeCheck
   title="Check your understanding"

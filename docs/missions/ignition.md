@@ -146,4 +146,6 @@ In the walkthrough you will:
 - **Inspect** the troubleshooting ladder: `kubectl get`, `kubectl describe`, cluster events, container logs, and a real HTTP response.
 - **Break & recover** both an in-place container crash and a bare Pod deletion, then pass `scripts/verify.sh` (14 checks).
 
+After Stage 1, [Operate kind clusters](../operate/kind-operations.md) has you write a kind config and load images yourself, and [Debug broken workloads](../operate/debugging-workloads.md) applies Ignition's one-column rule to faults you are not told about.
+
 **Start reading:** [Why Kubernetes?](../learn/cluster/why-orchestration).

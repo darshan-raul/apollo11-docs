@@ -57,7 +57,12 @@ kubectl get pods -n apollo-airlines -l app=booking -o wide
 
 Notice two crucial things:
 1. **The `ClusterIP` stays fixed** for the lifetime of the Service, while Pod IPs change whenever a Pod is replaced.
-2. **Only Ready Pods enter the `EndpointSlice`:** If one `booking` Pod fails its `/readyz` check (`0/1 Ready`), Kubernetes pulls its IP out of the `EndpointSlice` immediately so callers only hit healthy replicas.
+2. **Only Ready endpoints receive traffic:** If one `booking` Pod fails its `/readyz` check (`0/1 Ready`), the EndpointSlice controller keeps its address in the slice but marks it `conditions.ready: false`. kube-proxy only forwards to ready endpoints, so callers only hit healthy replicas. Read the flag, not just the address list:
+
+```bash
+kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=booking \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
+```
 
 ## Step 3: Break a Service selector safely (silent failure!)
 
@@ -89,11 +94,58 @@ Clean up the temporary test Service:
 kubectl delete svc booking-broken-demo -n apollo-airlines
 ```
 
+## Step 4: Watch readiness take a Pod out of rotation
+
+`booking`'s `/readyz` returns `200` only when its database **and** `identity`, `flight` and `notification` all answer their own `/readyz` (`stages/stage1/code/booking/main.go`). Take `notification` away and watch what that does to `booking`:
+
+```bash
+kubectl -n apollo-airlines scale deploy/notification --replicas=0
+sleep 20
+kubectl -n apollo-airlines get pods -l app=booking                  # Running, 0/1, RESTARTS 0
+kubectl -n apollo-airlines describe pod -l app=booking | grep -m1 'Readiness probe failed'
+kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=booking \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
+
+BOOKING_POD=$(kubectl -n apollo-airlines get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
+kubectl -n apollo-airlines port-forward pod/"$BOOKING_POD" 18082:8082 >/dev/null 2>&1 & PF=$!; sleep 2
+curl -s localhost:18082/readyz; echo
+kill $PF
+
+kubectl -n apollo-airlines scale deploy/notification --replicas=2
+kubectl -n apollo-airlines rollout status deploy/notification
+sleep 10
+kubectl -n apollo-airlines get pods -l app=booking                  # back to 1/1
+```
+
+Expected while `notification` is down:
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE
+booking-6c9f7d8b5c-2xk4q   0/1     Running   0          20m
+booking-6c9f7d8b5c-9lm7p   0/1     Running   0          20m
+  Warning  Unhealthy  ...  Readiness probe failed: HTTP probe failed with statuscode: 503
+10.244.1.12 ready=false
+10.244.2.19 ready=false
+{"detail":"notification readiness request failed: ...","status":"error"}
+```
+
+- **No restarts.** A failing readiness probe only removes the Pod from Service traffic. Only a failing *liveness* probe makes the kubelet restart the container.
+- **The endpoints are still listed**, with `ready=false`. A plain `kubectl get endpointslice` can look healthy here; the `ready` flag is what kube-proxy reads.
+- **Port-forward to the Pod still works.** `port-forward pod/…` tunnels to that Pod regardless of readiness, which is how you ask a not-Ready Pod why it is not ready.
+- **The symptom is on `booking`, the cause is on `notification`.** Readiness that checks dependencies spreads one outage across every caller. Stage 4 splits `/healthz/ready` so booking only checks its own database.
+
+:::caution[Unverified]
+The output above is derived from booking's `/readyz` handler and the Stage 1 probe settings; it has not been captured from a live run.
+:::
+
+To diagnose failures like this without being told the cause, use the hidden-fault drill in [Debug broken workloads](../../operate/debugging-workloads.md).
+
 ## Quick troubleshooting & common traps
 
 | Symptom | Likely cause | First command to run |
 |---|---|---|
-| Service exists, `ENDPOINTS` is `<unset>` | Typo in `spec.selector` or Pods are not passing `readinessProbe` | `kubectl get pods -n apollo-airlines --show-labels` |
+| Service exists, `ENDPOINTS` is `<unset>` | Typo in `spec.selector` (no Pod matches) | `kubectl get pods -n apollo-airlines --show-labels` |
+| Endpoints listed, but every one is `ready=false` | Pods are not passing `readinessProbe` | `kubectl describe pod <pod> -n apollo-airlines` → `Readiness probe failed` |
 | `ENDPOINTS` has Pod IPs, connection refused | `targetPort` doesn't match what the container listens on (or app bound `127.0.0.1`) | `kubectl describe svc <name> -n apollo-airlines` |
 | Service DNS works inside cluster, unreachable from laptop | `type: ClusterIP` is internal-only (`10.96.x.x` virtual IP) | Use `kubectl port-forward` (Stage 1) or Ingress/Gateway (Stage 2) |
 
@@ -125,11 +177,11 @@ A `ClusterIP` (`10.96.0.0/16`) is a virtual IP—there is no single router or pr
       question: "A flight Pod is Running (0/1 Ready) because flight-db is down. Does Service/flight send it traffic?",
       options: [
         "Yes—as long as the container hasn't exited, the Service routes to it.",
-        "No—when readinessProbe (/readyz) fails, Kubernetes removes that Pod's IP from the EndpointSlice.",
+        "No—when readinessProbe (/readyz) fails, the EndpointSlice marks that Pod's endpoint ready=false and kube-proxy stops sending it traffic.",
         "Only on port 8081."
       ],
       answer: 1,
-      explanation: "EndpointSlice membership tracks Pods that match the selector AND pass readinessProbe."
+      explanation: "The EndpointSlice lists every Pod that matches the selector, with conditions.ready reflecting the readinessProbe; only ready endpoints receive Service traffic."
     },
     {
       question: "You deploy a Service with a typo in spec.selector. What happens on kubectl apply?",

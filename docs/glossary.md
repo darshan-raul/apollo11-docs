@@ -15,11 +15,23 @@ One-line definitions of the terms used across Apollo11, with the stage that intr
 #### Alertmanager
 A Prometheus component that deduplicates alerts by exact label fingerprint, evaluates hierarchical `route` trees (`continue: false`/`true`), applies `group_wait`/`group_interval`/`repeat_interval` timers, `inhibit_rules`, and active silences, and routes notifications to receivers (`alert-receiver` in Apollo). Supports multi-replica HA coordination via a `--cluster.listen-address` gossip mesh. *(Introduced in [Stage 6](./stage-6))*
 
+#### `allowEmptyServices` (Traefik)
+Traefik Ingress provider flag, `false` by default. With `false`, an Ingress whose Service has no ready endpoints is dropped, and clients get `404`. With `true`, they get `503`. Stage 2's Traefik leaves it at the default. *(Introduced in [Stage 2](./stage-2))*
+
 #### Alloy (Grafana Alloy)
 An OpenTelemetry Collector distribution and telemetry pipeline agent running as a `DaemonSet` on every node. Collects container logs directly via the Kubernetes API (`loki.source.kubernetes` / `pods/log`)—not host-filesystem log mounts—maps Pod label `app` to `service` via `discovery.relabel`, and ships structured JSON logs to Loki. *(Introduced in [Stage 6](./stage-6))*
 
+#### Application (Argo CD)
+Argo CD object naming one source (repo, revision, path, Helm values/parameters) and one destination, plus a sync policy. Apollo has `apollo11-dev`, `-staging`, `-prod`. *(Introduced in [Stage 5](./stage-5))*
+
+#### AppProject
+Argo CD object that limits which repos an Application may read from, which cluster/namespaces it may deploy to, and which kinds it may create. Apollo's `apollo-airlines` allows six tenant namespaces and denies all cluster-scoped kinds. *(Introduced in [Stage 5](./stage-5))*
+
 #### Argo CD
 A declarative GitOps continuous-delivery controller (`argocd-server`, `argocd-repo-server`, `argocd-application-controller`) that reconciles `Application` and `AppProject` resources against Git. Separates **Sync** status (`Synced` vs. `OutOfSync`) from **Health** (`Healthy` vs. `Degraded`), supports `selfHeal` drift correction and `ServerSideApply`, and renders Helm charts via `helm template` without Helm release Secrets. *(Introduced in [Stage 5](./stage-5))*
+
+#### Arrival-rate executor (k6)
+A k6 executor (`constant-arrival-rate`, `ramping-arrival-rate`) that starts iterations at a fixed rate whatever the response time (open model), so a slow server shows up as latency and `dropped_iterations` instead of fewer requests. See [Operate k6](./operate/k6.md). *(Introduced in [Stage 7](./stage-7))*
 
 ---
 
@@ -28,9 +40,18 @@ A declarative GitOps continuous-delivery controller (`argocd-server`, `argocd-re
 #### Blackbox Exporter
 A stateless multi-target synthetic probe exporter that runs HTTP, HTTPS (verifying TLS chains, SNI, and `Host` headers), TCP, or DNS checks on demand when Prometheus scrapes `?target=...&module=...` from `Probe` CRDs (`monitoring.coreos.com/v1`). *(Introduced in [Stage 6](./stage-6))*
 
+#### Build context
+The directory sent to the image builder with `docker build`; `.dockerignore` filters it. *(Introduced in [Launchpad](./launchpad))*
+
 ---
 
 ### C
+
+#### Cardinality
+The number of distinct label combinations of a metric, which is the number of series (or, in Loki, streams). Unbounded label values such as raw URL paths make it explode. *(Introduced in [Stage 6](./stage-6))*
+
+#### Chart (Helm)
+A directory or `.tgz` of templates, `values.yaml`, optional `values.schema.json` and `Chart.yaml`. Apollo's is `stages/stage5/helm/apollo11`. *(Introduced in [Stage 5](./stage-5))*
 
 #### CloudNativePG (CNPG)
 A Kubernetes-native PostgreSQL operator that manages primary and standby instances directly via `Cluster` CRDs (without external Pacemaker/Patroni), automating asynchronous WAL streaming, automated primary failover (`status.currentPrimary`), and object-store backups/restores. *(Introduced in [Stage 10](./stage-10))*
@@ -40,6 +61,9 @@ A set of physical or virtual worker machines (nodes) that run containerized appl
 
 #### ClusterIP
 The default Kubernetes Service type. Allocates an internal, virtual IP address reachable only from within the cluster. *(Introduced in [Stage 1](./stage-1), expanded in [Stage 2](./stage-2))*
+
+#### Component (Kustomize)
+A `kind: Component` kustomization that overlays opt into with `components:`; a reusable bundle of resources and patches. *(Introduced in [Stage 5](./stage-5))*
 
 #### ConfigMap
 An API object used to store non-confidential configuration data in key-value pairs. Pods can consume ConfigMaps as environment variables, command-line arguments, or mounted configuration files. *(Introduced in [Stage 1](./stage-1))*
@@ -62,6 +86,9 @@ The internal DNS server running in the cluster that automatically resolves Servi
 #### CRD (Custom Resource Definition)
 An extension mechanism that lets developers define custom API resource types in Kubernetes beyond built-in objects like Pods and Deployments. *(Introduced in [Stage 6](./stage-6) with ServiceMonitors; expanded in [Stage 11](./stage-11))*
 
+#### CreateContainerConfigError
+Waiting reason when a referenced ConfigMap/Secret/key is missing; the container never starts, so there are no logs. Diagnose with `kubectl events --for pod/<pod>`. *(Introduced in [Stage 1](./stage-1))*
+
 #### CSI (`VolumeAttachment` & Reclaim States)
 The Container Storage Interface standard decoupling storage drivers from Kubernetes. Handles volume provisioning (`CreateVolume`), block attachment to nodes via **`VolumeAttachment`** objects (`attachdetach-controller`), node staging/mounting (`NodeStageVolume` → `NodePublishVolume`), and PV reclaim lifecycle states (`Available` → `Bound` → `Released` under `Retain` vs. removal under `Delete`). *(Introduced in [Stage 3](./stage-3), expanded in [Stage 9](./stage-9))*
 
@@ -78,6 +105,12 @@ A declarative controller that manages the creation, scaling, and rolling updates
 #### Desired State vs. Observed State
 The core philosophy of Kubernetes: You declare your **desired state** in YAML (e.g. "run 3 replicas of booking"). The controller continuously monitors the **observed state** (e.g. "only 2 are running") and executes actions to align observed state with desired state (**Reconciliation**). *(Introduced in [Ignition](./ignition))*
 
+#### Digest
+The `sha256` hash of an image manifest (`image@sha256:...`); immutable, unlike a tag. See also [OCI Digests, SBOM & Cosign](#oci-digests-sbom--cosign). *(Introduced in [Launchpad](./launchpad))*
+
+#### `dropped_iterations` (k6)
+k6 counter of iterations an arrival-rate executor could not start because it ran out of VUs. Non-zero means the load generator, not only the server, fell behind; read it with `jq '(.metrics.dropped_iterations.count // 0)'` on a summary export. *(Introduced in [Stage 7](./stage-7))*
+
 ---
 
 ### E
@@ -86,7 +119,7 @@ The core philosophy of Kubernetes: You declare your **desired state** in YAML (e
 An ephemeral volume created when a Pod is assigned to a node and deleted when the Pod terminates. Useful for scratch space and temporary buffers, but unsuitable for database persistence. *(Introduced in [Stage 1](./stage-1))*
 
 #### Endpoints & EndpointSlice
-Kubernetes objects dynamically generated by the EndpointSlice controller that track the real, live IP addresses and ports of healthy Pods matching a Service's label selector. *(Introduced in [Stage 2](./stage-2))*
+Kubernetes objects dynamically generated by the EndpointSlice controller that track the IP addresses and ports of Pods matching a Service's label selector. Each endpoint carries `conditions.ready`; not-ready Pods stay listed with `ready: false` (legacy `Endpoints`, deprecated in 1.33, lists them under `notReadyAddresses`). kube-proxy routes only to ready ones. *(Introduced in [Stage 2](./stage-2))*
 
 #### Envoy Gateway
 An open-source Gateway API implementation powered by the Envoy proxy. In the
@@ -97,14 +130,23 @@ does not alone make the local cluster production-ready. *(Introduced in [Stage 2
 - **`xDS`:** Envoy's gRPC discovery protocol family (`LDS` listeners, `RDS` routes, `CDS` clusters, `EDS` endpoints) streamed dynamically into Envoy's memory so route and EndpointSlice changes take effect without restarting proxy Pods.
 - **SNI (Server Name Indication):** The unencrypted TLS `ClientHello` hostname extension inspected before HTTP decryption so Envoy selects the matching certificate and listener. *(Introduced in [Stage 2](./stage-2))*
 
+#### Ephemeral container
+A temporary container added to a running Pod by `kubectl debug`. Under the `restricted` Pod Security level it also needs a non-root UID. *(Introduced in [Stage 1](./stage-1))*
+
 #### `etcd`
 The consistent, distributed key-value store used as Kubernetes' backing database for all cluster state and metadata. *(Introduced in [Ignition](./ignition))*
 
 #### Eviction API
 An API endpoint used by administrators or controllers (`kubectl drain`, Karpenter) to voluntarily terminate Pods in an orderly fashion while respecting `PodDisruptionBudgets`. *(Introduced in [Stage 4](./stage-4))*
 
+#### Exec form / shell form
+`CMD ["bin"]` (exec form) runs the binary as PID 1, so it receives `SIGTERM`; `CMD bin` (shell form) runs `/bin/sh -c bin`. *(Introduced in [Launchpad](./launchpad))*
+
 #### Exemplars
 Optional trace-ID references attached directly to Prometheus Histogram samples so dashboards can jump from a metric bucket spike straight to a sample trace. Not wired in Stage 6 (Apollo joins metrics, traces, and logs via `trace_id` in Loki JSON logs instead). *(Discussed in [Stage 6](./stage-6))*
+
+#### ExternalSecret / SecretStore (ESO)
+External Secrets Operator objects: a `SecretStore`/`ClusterSecretStore` says how to reach a secret backend (for example Vault); an `ExternalSecret` says which keys to copy into a Kubernetes Secret and how often. See [Operate Secrets, Vault and ESO](./operate/secrets-vault-eso.md). *(Planned in [Stage 8](./stage-8))*
 
 ---
 
@@ -120,8 +162,17 @@ A cloud-native runtime security `DaemonSet` that reads Linux kernel syscall trac
 #### Gateway API
 The modern official Kubernetes networking standard that replaces the legacy Ingress API. Separates routing into `GatewayClass` (infrastructure implementation), `Gateway` (listener configuration), `HTTPRoute` (routing rules), and `ReferenceGrant` (cross-namespace security). *(Introduced in [Stage 2](./stage-2))*
 
+#### GHCR (GitHub Container Registry)
+`ghcr.io`, where Apollo's CI publishes `ghcr.io/darshan-raul/apollo11/stage{5,6,7}/<service>`. *(Introduced in [Stage 5](./stage-5))*
+
+#### GitHub Actions workflow
+A YAML file under `.github/workflows/` with triggers (`on:`), jobs (fresh runner each), steps and optional matrices; Apollo's is `main.yml`. *(Introduced in [Stage 5](./stage-5))*
+
 #### GitOps
 An operational pattern where Git repositories serve as the single source of truth for declared infrastructure and application configuration, automated by tools like Argo CD. *(Introduced in [Stage 5](./stage-5))*
+
+#### Grafana
+Query and visualization front end; stores dashboards and datasources, but no telemetry itself (it queries Prometheus, Loki and Tempo). *(Introduced in [Stage 6](./stage-6))*
 
 #### Guaranteed QoS
 The highest Quality of Service class in Kubernetes, achieved when a container sets **`requests == limits`** for both CPU and memory. Guaranteed Pods are given the highest eviction resistance under node memory starvation. *(Introduced in [Stage 4](./stage-4))*
@@ -134,10 +185,10 @@ The highest Quality of Service class in Kubernetes, achieved when a container se
 A Service with `clusterIP: None`. Instead of returning a single load-balanced virtual IP, CoreDNS returns direct DNS A-records for backing Pods. Required by StatefulSets for predictable per-pod network identity. *(Introduced in [Stage 3](./stage-3))*
 
 #### Helm
-The package manager for Kubernetes. Packages Go templates into versioned **Charts**, validates inputs with `values.schema.json`, stores release revision history in cluster Secrets (`sh.helm.release.v1.*`), and supports dry rendering (`helm template`), `--atomic` upgrades, `helm rollback`, and `helm test` smoke hooks. *(Introduced in [Stage 5](./stage-5))*
+The package manager for Kubernetes. Packages Go templates into versioned **Charts**, validates inputs with `values.schema.json`, stores release revision history in cluster Secrets (`sh.helm.release.v1.*`), and supports dry rendering (`helm template`), `--rollback-on-failure` upgrades (`--atomic` in Helm 3), `helm rollback`, and `helm test` smoke hooks. *(Introduced in [Stage 5](./stage-5))*
 
 #### Horizontal Pod Autoscaler (HPA)
-A controller that automatically scales the replica count of a Deployment based on observed CPU utilization, memory, or custom metrics. *(Introduced in [Stage 7](./stage-7))*
+A controller that automatically scales the replica count of a Deployment based on observed CPU utilization, memory, or custom metrics. Custom metrics need an adapter serving `custom.metrics.k8s.io`, which Apollo does not install; `search-hpa` scales on CPU. See [Operate HPA and VPA](./operate/hpa-and-vpa.md). *(Introduced in [Stage 7](./stage-7))*
 
 #### HTTPRoute
 A Gateway API resource that specifies routing rules (hostnames, path prefixes, headers) and forwards traffic to backend Kubernetes Services. *(Introduced in [Stage 2](./stage-2))*
@@ -148,6 +199,9 @@ A Gateway API resource that specifies routing rules (hostnames, path prefixes, h
 
 #### Ingress
 A legacy Kubernetes API object that manages external HTTP/HTTPS access to cluster services, typically using host and path-based routing rules. *(Introduced in [Stage 2](./stage-2))*
+
+#### IRSA vs EKS Pod Identity
+Two supported ways to give a Pod's ServiceAccount AWS IAM credentials on EKS: IRSA (OIDC-federated role trust) and EKS Pod Identity (agent plus `PodIdentityAssociation`). Pod Identity does not make IRSA legacy, and IRSA is required on Fargate. See [Operate EKS basics](./operate/eks-basics.md). *(Planned in [Stage 9](./stage-9))*
 
 ---
 
@@ -160,11 +214,17 @@ A controller that runs a finite task to completion (e.g. database schema migrati
 
 ### K
 
+#### k6 threshold
+A pass/fail rule on a k6 metric (for example `http_req_duration: ['p(95)<300']`); a breached threshold makes `k6 run` exit with code `99`. See [Operate k6](./operate/k6.md). *(Introduced in [Stage 7](./stage-7))*
+
 #### kind (Kubernetes in Docker)
 A tool for running local multi-node Kubernetes clusters where each cluster node is simulated by a Docker container. *(Introduced in [Ignition](./ignition))*
 
 #### kubelet
 The primary agent that runs on every node in the cluster. It receives Pod specifications from the API server, ensures containers are running via the container runtime, executes health probes, and restarts failed processes. *(Introduced in [Ignition](./ignition))*
+
+#### kube-prometheus-stack
+Community Helm chart bundling the Prometheus Operator, kube-state-metrics, node-exporter, Grafana and default rules. Apollo does not use it; Stage 6 ships its own smaller stack. *(Introduced in [Stage 6](./stage-6))*
 
 #### kube-proxy
 A network daemon running on each node that configures host packet filtering rules (`iptables` or `IPVS`) to implement virtual Service routing. *(Introduced in [Ignition](./ignition))*
@@ -175,6 +235,9 @@ A template-free declarative configuration tool built into `kubectl` (`kubectl ap
 ---
 
 ### L
+
+#### L2Advertisement
+MetalLB object that tells the speaker Pods to answer ARP/NDP for the IPs of the listed `IPAddressPool`s. Without it, Services still get an `EXTERNAL-IP` but nothing on the network can reach it. Apollo's is `apollo-l2` in `metallb-system`. *(Introduced in [Stage 2](./stage-2))*
 
 #### Labels and Selectors
 Key-value pairs attached to objects (`labels`) and queried by controllers and Services (`selectors`) to establish dynamic ownership and routing contracts. *(Introduced in [Stage 1](./stage-1))*
@@ -197,6 +260,12 @@ A horizontally scalable log aggregation store that indexes only low-cardinality 
 #### MetalLB
 A bare-metal load-balancer implementation for `type: LoadBalancer` Services that splits IP allocation (`controller` managing `IPAddressPool` ranges) from network advertisement (`speaker` DaemonSet). Supports **L2 mode** (single-leader ARP/NDP failover; non-routable from macOS/Windows Docker Desktop hosts) and **BGP mode** (multi-node ECMP peering). *(Introduced in [Stage 2](./stage-2))*
 
+#### metrics-server
+Cluster add-on that scrapes CPU/memory from each kubelet and serves them as the `metrics.k8s.io` API used by `kubectl top` and resource-based HPAs. It keeps no history. *(Introduced in [Stage 7](./stage-7))*
+
+#### Multi-stage build
+Several `FROM` stages in one Dockerfile; only the last stage ships, so compilers and build caches stay out of the final image. *(Introduced in [Launchpad](./launchpad))*
+
 ---
 
 ### N
@@ -204,11 +273,14 @@ A bare-metal load-balancer implementation for `type: LoadBalancer` Services that
 #### Namespace
 A virtual cluster mechanism used to organize, group, and isolate resources, quotas, and access control policies within a single physical cluster. *(Introduced in [Stage 1](./stage-1))*
 
+#### Native sidecar
+An init container with `restartPolicy: Always`. It starts before the app containers and stops after they finish, including in Jobs. *(Planned in [Stage 8](./stage-8))*
+
 #### `ndots:5`
 The default Kubernetes `/etc/resolv.conf` setting (`options ndots:5`) that causes Pod DNS resolvers to append every `search` domain (`<ns>.svc.cluster.local`, `svc.cluster.local`, `cluster.local`) before querying external hostnames with fewer than five dots—multiplying DNS lookups unless external FQDNs end with a trailing dot or override `dnsConfig`. *(Introduced in [Stage 2](./stage-2))*
 
 #### NetworkPolicy
-An API specification that acts as an in-cluster firewall, controlling ingress and egress network traffic between Pods based on label selectors and CIDRs. Requires a policy-enforcing CNI such as Calico. *(Planned in [Stage 8](./stage-8); deferred from Stage 2 because kindnet does not enforce policies)*
+An API specification that acts as an in-cluster firewall, controlling ingress and egress network traffic between Pods based on label selectors and CIDRs. Requires a policy-enforcing network plugin: kind v0.24.0+ ships kindnet with NetworkPolicy support, older kind releases ignore policies (check `kind version`). The course does not rely on kind's built-in support; Stage 8 installs Calico. See [NetworkPolicy on kind](./learn/networking/pod-network-and-cni.md#networkpolicy-on-kind). *(Planned in [Stage 8](./stage-8))*
 
 #### NodePort
 A Service type that exposes an application on a high port (`30000–32767`) across every node in the cluster. *(Introduced in [Stage 1](./stage-1), expanded in [Stage 2](./stage-2))*
@@ -229,6 +301,12 @@ An event where the Linux kernel Out-Of-Memory killer abruptly terminates a conta
 #### OpenTelemetry (OTel)
 A vendor-neutral observability framework providing standardized APIs, SDKs (`BatchSpanProcessor`, `TraceContext` propagation), OTLP gRPC (`:4317`)/HTTP (`:4318`) transport, and the **OTel Collector** pipeline (receivers → `memory_limiter`/`batch` processors → exporters) decoupling instrumented Pods from backends such as Tempo. *(Introduced in [Stage 6](./stage-6))*
 
+#### OTLP
+OpenTelemetry's wire protocol for traces, metrics and logs (gRPC on `4317`, HTTP on `4318`). *(Introduced in [Stage 6](./stage-6))*
+
+#### Overlay / base / patch (Kustomize)
+A base is plain YAML; an overlay references it and changes it with transformers (`images`, `replicas`, `labels`) and patches (strategic-merge or JSON 6902). *(Introduced in [Stage 5](./stage-5))*
+
 ---
 
 ### P
@@ -243,6 +321,9 @@ The atomic scheduling unit in Kubernetes consisting of one or more co-located co
 #### PodDisruptionBudget (PDB)
 A policy that limits the number of replicas of a workload that can be simultaneously unavailable during voluntary disruptions (e.g. node drains or cluster upgrades). *(Introduced in [Stage 4](./stage-4))*
 
+#### Pod Security Admission (PSA)
+Built-in admission check, configured per namespace with `pod-security.kubernetes.io/{enforce,warn,audit}` labels at levels `privileged`, `baseline` or `restricted`. It only checks Pods at admission; running Pods are not evicted. See [Operate RBAC and PSA](./operate/rbac-and-psa.md). *(Planned in [Stage 8](./stage-8))*
+
 #### `preStop` Hook
 A lifecycle command executed by the kubelet inside a container before sending
 the `SIGTERM` termination signal. Apollo11 uses a short delay to give endpoint
@@ -255,6 +336,18 @@ A cluster-scoped object that defines numerical scheduling priorities. High-prior
 #### Prometheus (TSDB, Summary vs. Histogram, Relabeling)
 A pull-based time-series monitoring engine storing `(metric_name, labels)` series in a local WAL + block **TSDB**. Scrapes Counters, Gauges, **Histograms** (cumulative `le` buckets that sum cleanly across replicas for server-side `histogram_quantile()`), and **Summaries** (client-side quantiles that cannot be aggregated across Pods), applying two-stage **relabeling** (`relabel_configs` pre-scrape, `metric_relabel_configs` post-scrape). *(Introduced in [Stage 6](./stage-6))*
 
+#### Prometheus Operator
+Controller that turns `Prometheus`, `ServiceMonitor`, `PodMonitor`, `Probe` and `PrometheusRule` resources into Prometheus configuration. *(Introduced in [Stage 6](./stage-6))*
+
+#### PrometheusRule
+Prometheus Operator CRD holding groups of recording and alerting rules. *(Introduced in [Stage 6](./stage-6))*
+
+#### PromQL
+Prometheus's query language: instant and range vectors, functions such as `rate` and `histogram_quantile`, and aggregation (`sum by (service)`). *(Introduced in [Stage 6](./stage-6))*
+
+#### Prune (Argo CD)
+Deleting live objects that are no longer in the rendered Git source (`syncPolicy.automated.prune: true`). *(Introduced in [Stage 5](./stage-5))*
+
 ---
 
 ### R
@@ -262,14 +355,26 @@ A pull-based time-series monitoring engine storing `(metric_name, labels)` serie
 #### Readiness Probe
 A health check probe run periodically by the kubelet. If it fails, Kubernetes **removes the Pod from Service endpoints**, stopping traffic without killing the process. *(Introduced in [Launchpad](./launchpad) conceptually, Kubernetes in [Stage 4](./stage-4))*
 
+#### Recording rule
+A PromQL expression evaluated on a schedule and stored as a new series (for example `apollo:booking_error_ratio:5m`). *(Introduced in [Stage 6](./stage-6))*
+
 #### Redis (Eviction Policies, RDB vs. AOF)
 An in-memory key-value store backing Apollo's async notification queue and `search` cache-aside (`300s` TTL). Persists state via **RDB** (periodic snapshots) and **AOF** (append-only command log, `--appendfsync everysec` in Stage 3); under `maxmemory`, eviction policies (`allkeys-lru` vs. `volatile-lru` vs. `noeviction`) determine whether un-TTLed queue keys can be evicted. *(Persistence in [Stage 3](./stage-3), cache-aside in [Stage 7](./stage-7))*
 
 #### ReferenceGrant
 A Gateway API security resource in a target namespace that explicitly authorizes routes from another namespace to bind to its Services. *(Introduced in [Stage 2](./stage-2))*
 
+#### Release / revision (Helm)
+One installed copy of a chart (`apollo11`) and each numbered install/upgrade/rollback of it, stored as Secret `sh.helm.release.v1.apollo11.vN`. Status is `deployed`, `superseded`, `failed` or `pending-*`. *(Introduced in [Stage 5](./stage-5))*
+
 #### ReplicaSet
 A controller that maintains a stable number of identical running Pods matching a label selector at all times. *(Introduced in [Stage 1](./stage-1))*
+
+#### Response flags (Envoy)
+Short codes in Envoy's access log explaining a response: `NR` no route matched, `UH` no healthy upstream, `UF` upstream connection failure. Envoy Gateway logs them as `response_flags` in JSON on the proxy's stdout. *(Introduced in [Stage 2](./stage-2))*
+
+#### Restart policy
+Docker daemon rule (`restart: always`) that restarts *exited* containers, not removed ones. (In Kubernetes, `restartPolicy` is a Pod field enforced by the kubelet.) *(Introduced in [Launchpad](./launchpad))*
 
 #### Rolling Update
 A Deployment strategy that incrementally replaces old Pod instances with new
@@ -277,12 +382,18 @@ Pod instances, subject to `maxSurge`, `maxUnavailable`, readiness, and available
 capacity. It can reduce disruption but is not an unconditional no-downtime
 guarantee. *(Introduced in [Stage 1](./stage-1))*
 
+#### RPO / RTO
+Recovery point objective (how much data a restore can lose, for example everything since the last `pg-backup` dump) and recovery time objective (how long recovery takes). *(Introduced in [Stage 3](./learn/storage/recovery-boundaries.md))*
+
 ---
 
 ### S
 
 #### Secret
 A Kubernetes API object designed to store sensitive data (passwords, tokens, keys). Base64-encoded by default. *(Introduced in [Stage 1](./stage-1))*
+
+#### Self-heal (Argo CD)
+Re-applying Git when live objects drift (`selfHeal: true`); triggered by watching live objects, not by the 3-minute Git poll. *(Introduced in [Stage 5](./stage-5))*
 
 #### Service
 An abstract API object that defines a logical set of Pods and a policy by which to access them (via a stable virtual IP and DNS name). *(Introduced in [Stage 1](./stage-1))*
@@ -293,6 +404,15 @@ An identity attached to a Pod providing authentication credentials for interacti
 #### ServiceMonitor
 A Custom Resource Definition (CRD) installed by the Prometheus Operator that declaratively specifies how groups of Kubernetes Services should be discovered and scraped by Prometheus. *(Introduced in [Stage 6](./stage-6))*
 
+#### Silence and Inhibition (Alertmanager)
+A **silence** is a time-boxed manual mute matching alert labels; an **inhibition** is a config rule that mutes symptom alerts while a cause alert fires. *(Introduced in [Stage 6](./stage-6))*
+
+#### SLI / SLO / error budget / burn rate
+An SLI measures service health (Apollo: booking request success ratio); an SLO is its target (99.5%); the error budget is what the SLO allows to fail (0.005); burn rate is how fast that budget is being spent (Apollo pages at 14.4×, which exhausts a 30-day budget in about 2 days). *(Introduced in [Stage 6](./stage-6))*
+
+#### Span
+One timed operation in a trace, with trace and parent IDs, attributes, events and status. *(Introduced in [Stage 6](./stage-6))*
+
 #### Startup Probe
 A probe that checks whether an application has finished its initial boot process. Suspends liveness and readiness checks until it passes. *(Introduced in [Stage 4](./stage-4))*
 
@@ -301,6 +421,12 @@ A controller designed for stateful applications (databases, clustered stores) re
 
 #### StorageClass
 A Kubernetes object describing the provisioner, parameters, and volume binding mode (`WaitForFirstConsumer`) used to dynamically create PersistentVolumes. *(Introduced in [Stage 3](./stage-3))*
+
+#### Sync status vs health status (Argo CD)
+Sync = does live equal Git (`Synced`/`OutOfSync`); Health = is it working (`Healthy`, `Progressing`, `Degraded`, `Suspended`, `Missing`). *(Introduced in [Stage 5](./stage-5))*
+
+#### Sync wave / hook (Argo CD)
+`argocd.argoproj.io/sync-wave` orders resources within a sync phase; `argocd.argoproj.io/hook` runs resources in `PreSync`/`Sync`/`PostSync`/`SyncFail`. Helm `pre-*`/`post-*` hooks are mapped onto these. *(Introduced in [Stage 5](./stage-5))*
 
 ---
 
@@ -320,11 +446,17 @@ A Pod specification field (`topologySpreadConstraints`) that directs the schedul
 
 ### V
 
+#### Velero BackupStorageLocation / file-system backup
+A `BackupStorageLocation` tells Velero where to write backups (an object-store bucket). File-system backup (Kopia) copies volume contents from inside the node instead of taking CSI snapshots. See [Operate Velero](./operate/velero-backup-restore.md). *(Planned in [Stage 9](./stage-9))*
+
 #### Vertical Pod Autoscaler (VPA)
-A controller split into `recommender`, `updater`, and `admission-controller` that analyzes Pod CPU/memory history and recommends or applies updated requests/limits (`updateMode: Off` vs. `Auto`/`Recreate`/`Initial`). Apollo runs `search-vpa` in **`Off` mode** outside dev so advisory recommendations never fight `search-hpa`'s CPU scaling loop. *(Introduced in [Stage 7](./stage-7))*
+A controller split into `recommender`, `updater`, and `admission-controller` that analyzes Pod CPU/memory history and recommends or applies updated requests/limits (`updateMode: Off` vs. `Auto`/`Recreate`/`Initial`). Apollo runs `search-vpa` in **`Off` mode** outside dev so advisory recommendations never fight `search-hpa`'s CPU scaling loop. See [Operate HPA and VPA](./operate/hpa-and-vpa.md). *(Introduced in [Stage 7](./stage-7))*
 
 #### VolumeClaimTemplate
 A template embedded in a StatefulSet manifest that automatically generates a unique, persistent PVC for each ordinal replica. *(Introduced in [Stage 3](./stage-3))*
+
+#### Volume node affinity
+A PV's `spec.nodeAffinity`, which restricts it to the node that holds its data. local-path PVs always have it, so their Pods can only run on that node. *(Introduced in [Stage 3](./stage-3))*
 
 ---
 

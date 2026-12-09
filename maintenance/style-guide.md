@@ -68,6 +68,29 @@ Stage pages are **walkthroughs, not labs**. There are no exercises, predictions,
 - Keep the journey table's row names consistent across stages.
 - Mark anything not verified on a live cluster with `:::caution[Unverified]`.
 
+## Operator handbook template (`docs/operate/`)
+
+Chapters teach concepts and walkthroughs show a stage running; neither proves a
+learner can *operate* a tool alone. Operator handbooks close that gap: one page
+per tool (or tight tool family), made of tasks the learner performs by hand on
+the running Apollo stack or a throwaway `apollo11-<lab>` kind cluster.
+
+```md
+# Operate <tool>
+**You will be able to:** <3-6 operator outcomes, each a verb a learner can be checked on>
+:::info[Prerequisites]   (stage that must be running, tools, versions)
+## Task N: <operator action>   (commands; expected output; what it proves)
+                               (| If you see | Cause | Fix | table for the task's failure modes)
+## Break and fix               (faults the learner injects or is given, with collapsed hints/answers)
+## Check yourself              (question -> collapsed answer)
+```
+
+Rules:
+- Every command uses the real names from the pinned Apollo11 revision, or creates its own named lab objects.
+- Each task ends in an observable result, not "the resource exists".
+- Unverified tasks carry `:::caution[Unverified]`, as elsewhere.
+- Handbooks are the one place guided exercises and hidden-fault drills live; stage walkthroughs stay walkthroughs.
+
 ## Evidence ladder (shared vocabulary)
 
 1. Snapshot (`get -o wide`) → 2. Events → 3. Spec and conditions (`describe`) → 4. Logs → 5. Live endpoint (`curl`, `port-forward`).

@@ -17,7 +17,7 @@ sidebar_label: "Stage 8: Security (Planned)"
 
 Stage 7 runs, scales, and emits observability signals, and Stages 5–7 Dockerfiles already build images with numeric non-root runtime users (`USER 10001:10001` for Go/Python backends, `USER 101:101` for the NGINX `frontend`). However, Kubernetes itself still enforces very few runtime or network boundaries:
 
-- **Any Pod can talk to any Pod.** `kind` runs `kindnet`, which ignores `NetworkPolicy` objects. The `frontend` Pod can open a TCP socket directly to `booking-db`.
+- **Any Pod can talk to any Pod.** Stages 1–7 define no `NetworkPolicy` objects, so the `frontend` Pod can open a TCP socket directly to `booking-db`. kind v0.24.0+ ships `kindnet` with NetworkPolicy support (older releases ignore policies; check `kind version`), but the course does not rely on kind's built-in policy support: Stage 8 installs Calico. See [NetworkPolicy on kind](./learn/networking/pod-network-and-cni#networkpolicy-on-kind).
 - **Kubernetes does not enforce non-root, read-only rootfs, or capability drops.** `stages/stage7/helm/apollo11/templates/{apps,ui}/` omits Pod and container `securityContext` fields and applies no Pod Security Admission (PSA) namespace label (`restricted`). Without Pod-spec enforcement, Kubernetes cannot reject an image swap back to `root`, block privilege escalation, drop Linux capabilities, or prevent writes to the container root filesystem.
 - **Secrets are plain Kubernetes Secrets in the chart.** They're base64, rendered from values, and readable by anyone who can read Secrets in the namespace.
 - **Any image can run.** Nothing checks where an image came from, or whether it has known vulnerabilities.
@@ -30,7 +30,7 @@ Stage 7 runs, scales, and emits observability signals, and Stages 5–7 Dockerfi
 | Who may call the Kubernetes API | No tokens mounted; no Roles | **RBAC** Roles and RoleBindings, only where a workload needs API access | Least privilege you can prove with `kubectl auth can-i` |
 | What a container may do | Image `USER 10001`/`101` only; no K8s `securityContext` or PSA | Namespace PSA `restricted` + `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile.type: RuntimeDefault` | `kube-apiserver` rejects unhardened specs; `kubelet`/CRI drops capabilities and locks rootfs |
 | Debugging & sidecars | `kubectl exec` into mutable containers | **`kubectl debug`** ephemeral containers + **native sidecars** (`initContainers` with `restartPolicy: Always`) | Inspect read-only, shell-less Pods without weakening runtime images |
-| Pod-to-Pod traffic | All allowed (`kindnet` doesn't enforce policy) | **Calico** CNI + default-deny **NetworkPolicies** with explicit allows | Calico Felix enforces L3/L4 rules so only `booking` reaches `booking-db` |
+| Pod-to-Pod traffic | All allowed (no policies; kind's built-in `kindnet` policy support, v0.24.0+, is not relied on) | **Calico** CNI + default-deny **NetworkPolicies** with explicit allows | Calico Felix enforces L3/L4 rules so only `booking` reaches `booking-db` |
 | Secrets | Kubernetes Secret from Helm values | **Vault** + **External Secrets Operator** | The source of truth is outside Git and can be rotated |
 | Rotated secret reaches the app | Never: Pods keep the `env` value from start-up | **Stakater Reloader `v1.4.22`** (`--auto-reload-all=false`, opt-in `secret.reloader.stakater.com/reload`) | A rotation takes effect without a manual `rollout restart` |
 | What may be deployed | Anything | **Kyverno** admission policies (audit first, then enforce) | Bad manifests are rejected at the API server |
@@ -52,8 +52,8 @@ Stage 7 runs, scales, and emits observability signals, and Stages 5–7 Dockerfi
 | Control | What it enforces | What it does NOT do |
 |---|---|---|
 | **PSA `restricted` + `securityContext`** | Blocks privileged specs at admission; enforces non-root UID, dropped capabilities, seccomp, read-only rootfs | Does not scan image CVEs, filter Pod-to-Pod packets, or fix app-layer authorization bugs |
-| **Calico `NetworkPolicy`** | Filters L3/L4 ingress/egress IP and port flows across Pod selectors/namespaces | Does not inspect HTTP paths or JWTs (L7), encrypt traffic (mTLS), or enforce anything under `kindnet` |
-| **Stakater Reloader** | Watches opted-in Deployments and rolls them when a referenced Secret's `resourceVersion` changes | Does not rotate Vault secrets, update PostgreSQL internal passwords, or keep pre-rotation JWTs valid |
+| **Calico `NetworkPolicy`** | Filters L3/L4 ingress/egress IP and port flows across Pod selectors/namespaces | Does not inspect HTTP paths or JWTs (L7), encrypt traffic (mTLS), or enforce anything without a policy-enforcing CNI |
+| **Stakater Reloader** | Watches opted-in Deployments and patches their Pod template when a referenced Secret's **data hash** changes, which triggers a normal rolling update | Does not rotate Vault secrets, update PostgreSQL internal passwords, or keep pre-rotation JWTs valid |
 | **Kyverno + Cosign** | Verifies manifest rules and cryptographic image signatures before `etcd` persistence | Does not detect runtime syscalls or file tampering after startup (see [Falco](./labs/falco) for runtime detection) |
 
 ## Secret rotation policy: Stakater Reloader `v1.4.22` and `checksum/*`
@@ -67,7 +67,7 @@ Stage 8 follows one rule for choosing who triggers a rollout when config or secr
 
 - **Opt-in only (`--auto-reload-all=false`):** Explicitly annotate workloads with `secret.reloader.stakater.com/reload: "<secret>"` (for example `apollo-airlines-secrets`) instead of auto-reloading every workload in the cluster.
 - **Exclude the 3 PostgreSQL StatefulSets (`identity-db`, `flight-db`, `booking-db`):** `POSTGRES_PASSWORD` applies only at `initdb` on an empty volume. Restarting a database Pod with a new `Secret` does **not** change PostgreSQL's internal role password and breaks existing clients.
-- **`JWT_SECRET` blast radius and overlap window:** All five backend Deployments (`identity`, `flight`, `booking`, `search`, `notification`) read `apollo-airlines-secrets`. Rotating `JWT_SECRET` rolls five Deployments at once; Stage 4 `PodDisruptionBudget`s plus `deployment.reloader.stakater.com/pause-period` prevent a simultaneous restart storm. During the rollout, `identity` signs with the new key while remaining old Pods still hold the old key—demonstrating the mixed-key overlap window and why production systems use overlapping key IDs.
+- **`JWT_SECRET` blast radius and overlap window:** All five backend Deployments (`identity`, `flight`, `booking`, `search`, `notification`) read `apollo-airlines-secrets`. Rotating `JWT_SECRET` triggers five Deployment rollouts at once. Each rollout is paced by its own RollingUpdate strategy (`maxSurge`, `maxUnavailable`) and readiness probes. PodDisruptionBudgets do **not** apply, because they only gate evictions, not Deployment rollouts. `deployment.reloader.stakater.com/pause-period` pauses a Deployment after a reload so further Secret changes batch into one rollout; it does not stagger different Deployments. During the rollout, `identity` signs with the new key while remaining old Pods still hold the old key—demonstrating the mixed-key overlap window and why production systems use overlapping key IDs.
 
 ## Illustrative target manifests & CLI inspection
 
@@ -117,8 +117,9 @@ kubectl auth can-i get secrets -n apollo-airlines-apps \
 kubectl auth can-i --list -n apollo-airlines-apps \
   --as=system:serviceaccount:apollo-airlines-apps:booking
 BOOKING_POD=$(kubectl get pod -n apollo-airlines-apps -l app=booking -o jsonpath='{.items[0].metadata.name}')
+echo '{"securityContext":{"runAsUser":65534}}' > debug-nonroot.json   # restricted profile requires non-root
 kubectl debug -it "$BOOKING_POD" -n apollo-airlines-apps \
-  --image=busybox:1.37.0 --target=booking --profile=restricted -- sh
+  --image=busybox:1.37.0 --target=booking --profile=restricted --custom=debug-nonroot.json -- sh
 ```
 
 ## What the stage must prove before it counts
@@ -131,6 +132,18 @@ kubectl debug -it "$BOOKING_POD" -n apollo-airlines-apps \
 | External secrets | Bootstrap, sync, rotation, a failure, and recovery |
 | Reloader | With `secret.reloader.stakater.com/reload` removed, a rotated Secret leaves the old value inside a running Pod. With it restored, a new ReplicaSet rolls out and old tokens are rejected |
 | Admission + signing | An unsigned image is rejected by Kyverno/Cosign, and a signed one is admitted |
+
+## Operate the mechanisms now: standalone labs
+
+Stage 8 itself is not implemented, but each control can be practised on a **throwaway kind cluster** that never touches `kind-apollo11`. These labs teach the mechanism. They are not Apollo implementations and do not count as Stage 8 evidence.
+
+| Control | Standalone lab | Shows the evidence row above as a mechanism |
+|---|---|---|
+| RBAC, PSA `restricted`, `kubectl debug`, native sidecars | [Operate: RBAC, PSA and kubectl debug](./operate/rbac-and-psa) | `can-i` yes/no plus a real 403; `id` = non-root; `touch /x` fails; debugging a shell-less Pod |
+| Calico NetworkPolicy | [Operate: NetworkPolicy with Calico](./operate/network-policy-calico) | One allowed path works, one blocked path fails |
+| Vault + ESO + Reloader | [Operate: Vault, External Secrets and Reloader](./operate/secrets-vault-eso) | Sync, failure, recovery, rotation; env stale without Reloader, new ReplicaSet with it |
+| Kyverno + Cosign + Trivy | [Operate: Kyverno, Cosign and Trivy](./operate/kyverno-and-cosign) | An unsigned image is rejected and a signed one is admitted; Audit vs Enforce |
+| Runtime detection (optional) | [Falco](./labs/falco) | A syscall event detected without blocking |
 
 ## See where Stage 7 stands today
 
@@ -156,7 +169,7 @@ stages/stage7/code/frontend/Dockerfile:37:USER 101:101
 
 - Automount is off: that control carried forward from Stage 1, and Stage 7 Dockerfiles already set non-root numeric UIDs (`10001`/`101`).
 - The Pod-spec hardening `grep` finds nothing: Kubernetes-enforced `securityContext` and PSA `restricted` do not exist yet.
-- With a cluster up, `kubectl get pods -n kube-system` shows `kindnet` and no Calico, so no `NetworkPolicy` would be enforced.
+- With a cluster up, `kubectl get pods -n kube-system` shows `kindnet` and no Calico. Whether `kindnet` would enforce a `NetworkPolicy` depends on your kind release (v0.24.0+ does; check `kind version`); the course's enforcement path is Calico.
 
 ## The journey so far
 

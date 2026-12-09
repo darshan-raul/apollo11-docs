@@ -32,8 +32,9 @@ resources:
 | **Memory** (`128Mi`, `256Mi`) | Reserves node RAM on placement | Hard RAM cap | **Killed immediately (`OOMKilled` / `Exit 137`)** |
 
 **Why QoS classes matter (`Guaranteed` vs `Burstable` vs `BestEffort`):**
-- Setting **`requests == limits`** on both CPU and memory (Stage 4's policy for all 10 workloads) gives the Pod **`Guaranteed`** QoS—protecting it from memory overcommit and making it last in line for node-pressure eviction.
-- `requests < limits` = `Burstable`; neither set = `BestEffort` (first evicted under node memory pressure).
+- Setting **`requests == limits`** on both CPU and memory (Stage 4's policy for all 10 workloads) gives the Pod **`Guaranteed`** QoS—protecting it from memory overcommit and, in practice, putting it last in line for node-pressure eviction.
+- `requests < limits` = `Burstable`; neither set = `BestEffort`.
+- **How the kubelet actually ranks eviction:** first, Pods whose usage is above their requests; then by Pod priority; then by how far usage exceeds requests. QoS is not the sort key. `BestEffort` Pods have zero requests, so any usage puts them first. `Guaranteed` Pods cannot use more than their requests, so they come last.
 
 ## Inspect QoS, node allocations, `LimitRange`, and `ResourceQuota`
 
@@ -64,7 +65,7 @@ kubectl describe limitrange,resourcequota -n apollo-airlines-apps
 <summary>Under the hood (optional): Linux cgroup CPU bandwidth throttling and node-pressure eviction</summary>
 
 1. **CPU throttling (`cpu.max`):** Linux enforces CPU limits over 100ms CFS periods (`200m` = `20ms` of CPU time every `100ms`). Once a container uses its `20ms` slice early, the kernel pauses it until the next `100ms` window—causing tail-latency spikes even on lightly loaded nodes. (Stage 7 benchmarks real load before tuning these numbers.)
-2. **Kubelet eviction order:** Under node `MemoryPressure`, `kubelet` evicts `BestEffort` Pods first, then `Burstable` exceeding requests, and `Guaranteed` last (further ordered by priority and relative memory overage).
+2. **Kubelet eviction order:** Under node `MemoryPressure`, `kubelet` ranks Pods by (1) whether usage exceeds requests, (2) Pod priority, (3) usage minus requests. The result usually reads as `BestEffort` first, `Burstable` over its requests next, `Guaranteed` last. To read an `Evicted` Pod's reason, see [Operate drains, disruptions and probe failures, Task 5](../../operate/drains-and-disruptions.md#task-5-triage-an-evicted-or-preempted-pod).
 
 </details>
 

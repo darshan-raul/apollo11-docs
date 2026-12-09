@@ -144,6 +144,7 @@ In this module you will:
 - **Author-Before-Bootstrap:** Convert `booking-db` to a `StatefulSet` + `PVC` + headless `Service` in `Apollo11/learner-work/stage3/` and validate with `bash learner-work/stage3/check.sh`.
 - **Build & deploy** the 4 StatefulSets (`identity-db`, `flight-db`, `booking-db`, `redis`), 1Gi PVCs, headless Services, `booking`'s `wait-for-booking-db` `initContainer`, idempotent seed Jobs, and the `pg-backup` `CronJob`.
 - **Inspect, break & recover** by booking a flight, deleting `booking-db-0` (watching it return with a new Pod UID mounted to the same claim), and verifying `scripts/verify.sh` (`85` checks on multi-worker `kind-apollo11`).
+- **Operate** the data tier beyond the happy path: restore a lost database in place from `pg-backups`, debug a `Pending` or stuck `Terminating` claim, scale a StatefulSet, resize a volume and back up Redis, in [Operate PostgreSQL, Redis and PVCs](../operate/postgres-and-pvcs.md).
 
 :::warning[Local `kind` persistence boundary]
 On `kind`, the `standard` `StorageClass` (`rancher.io/local-path` provisioner) creates a directory inside a single worker node container. It survives Pod deletion while the claim and node exist, but it does **not** provide replication, multi-node failover, or recovery if the node container or PVC is destroyed.

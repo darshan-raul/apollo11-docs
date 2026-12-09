@@ -164,7 +164,7 @@ error_log /dev/stderr notice;
 |---|---|---|
 | NGINX crashes with `Permission denied` on `/var/run/nginx.pid` | `read_only: true` + `USER nginx` without `/tmp` paths | Move `pid` and `*_temp_path` into `/tmp` in `nginx.conf` and mount `tmpfs: [/tmp]` |
 | App cannot read `/app` files after switching to `USER apollo` | Files were copied as `root` with restrictive permissions | Use `COPY --chown=apollo:apollo` in the `Dockerfile` |
-| `Operation not permitted` binding port `80` or `443` | `cap_drop: ALL` removed `CAP_NET_BIND_SERVICE` | Listen on an unprivileged port (`>= 1024`, like `3000` or `8080–8084`) |
+| `Permission denied` binding port `80` or `443` (Kubernetes, host networking, or some runtimes) | Ports below 1024 need `CAP_NET_BIND_SERVICE`, which `cap_drop: ALL` removes. Docker Engine 20.10+ sets `net.ipv4.ip_unprivileged_port_start=0` in each container's network namespace, so plain Docker usually allows it anyway | Listen on an unprivileged port (`>= 1024`, like `3000` or `8080–8084`) so the image behaves the same everywhere |
 | Assuming these 5 flags stop SQL injection or stolen env vars | Container flags restrict OS privileges, not valid app network calls | Secure application code, DB permissions, and secret management |
 
 ## Under the hood (optional)
@@ -174,7 +174,7 @@ error_log /dev/stderr notice;
 
 1. **Kernel mechanisms:** `read_only: true` sets `MS_RDONLY` on the container's OverlayFS root (`EROFS`); `cap_drop: ALL` zeroes `CapEff`/`CapPrm`/`CapBnd` (`0000000000000000` in `/proc/1/status`); `no-new-privileges: true` sets `PR_SET_NO_NEW_PRIVS` (`NoNewPrivs: 1`) on `task_struct` across `execve()`; and standard Docker Engine does not remap UIDs with `user` namespaces by default, meaning container UID `0` equals host UID `0`.
 2. **Numeric UIDs in Stages 5–7:** Later Apollo Dockerfiles switch from `USER apollo` to `USER 10001:10001` (`101:101` for `frontend`) so Kubernetes `runAsNonRoot: true` can verify non-root identity directly without needing `/etc/passwd` lookups.
-3. **Kubernetes `securityContext` (Stage 8 planned):** In Kubernetes, these exact same five flags become `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and `seccompProfile: RuntimeDefault`, enforced cluster-wide via Pod Security Admission (`restricted`).
+3. **Kubernetes `securityContext` (Stage 8 planned):** In Kubernetes, four of the five controls become `securityContext` fields: `runAsNonRoot: true` (with a numeric `runAsUser`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false` and `capabilities.drop: ["ALL"]`. The fifth, the `/tmp` `tmpfs`, becomes an `emptyDir` volume (`medium: Memory`) mounted at `/tmp`. Pod Security Admission's `restricted` level also requires `seccompProfile: RuntimeDefault`, which has no Launchpad equivalent; Docker applies its default seccomp profile automatically.
 
 </details>
 

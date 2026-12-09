@@ -176,6 +176,7 @@ When you run Step 7 of the [Launchpad walkthrough](../../launchpad) and stop `fl
 | `booking /readyz` returns `503` while container is `Up` | A downstream DB or service is down | Read `"detail"` in `curl -s http://localhost:8082/readyz` and check that service's logs |
 | Database rows vanish after `docker compose down` | Used `-v` or forgot to mount a named volume | Check `docker inspect -f '{{json .Mounts}}' <c>`; avoid `down -v` unless resetting |
 | `flight` stays `unhealthy` forever in Compose | Compose records health status but never restarts `unhealthy` containers | Fix the underlying dependency (`flight-db`); Kubernetes automates recovery in Stage 4 |
+| Need to see *why* a container is `unhealthy` | The healthcheck output is stored on the container | `docker inspect -f '{{json .State.Health}}' launchpad-flight-1 \| jq '.Log[-1]'` |
 
 ## Check your understanding
 
@@ -222,5 +223,7 @@ Remove the temporary `demo-data` test volume:
 ```bash
 docker volume rm demo-data
 ```
+
+To back up and restore a database volume, and to prune disk without deleting named volumes, see [Operate Docker and Compose](../../operate/docker-and-compose.md) (Tasks 11–12).
 
 Next, [Least privilege for containers](./least-privilege) wraps up single-host containers by showing how Apollo strips root permissions and locks down the root filesystem—and where those settings still aren't enough.

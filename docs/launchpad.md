@@ -158,6 +158,7 @@ RUN apk --no-cache add ca-certificates \
     && adduser -S -G apollo apollo      # an unprivileged user
 WORKDIR /app
 COPY --from=builder --chown=apollo:apollo /booking-service /app/booking-service
+ENV DATABASE_URL=postgresql://postgres:postgres@booking-db:5432/booking   # local default; Compose overrides it
 EXPOSE 8082
 USER apollo                             # the process does not run as root
 CMD ["/app/booking-service"]
@@ -196,6 +197,7 @@ booking:
 - **Why two build stages:** the compiler is needed to build, not to run. The final image holds only the binary and a small Alpine base.
 - **Why `go.mod` is copied first:** Docker caches each step. If only source code changes, `go mod download` is reused and the build is fast.
 - **Why service names:** `http://flight:8081` works because Docker runs a DNS server for containers on the same network. Every Kubernetes stage keeps this exact URL, only the thing behind the name changes.
+- **Why the `ENV DATABASE_URL` default is harmless here, and still a smell:** Compose's `environment:` value replaces it at run time. But anyone can read it with `docker history` or `docker inspect`. Stage 5's Dockerfiles drop it.
 - **Why `${VAR:?…}`:** Compose refuses to start if the variable is missing (the `…` is the message `Copy .env.example to .env`), instead of starting with an empty password.
 - The [Images and configuration](./learn/containers/images-and-configuration) chapter covers layers, build args and runtime config in depth.
 
@@ -345,7 +347,7 @@ until [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8082/readyz)" = 200 
 
 ```bash
 ID=$(docker compose ps -q booking)
-docker kill "$ID"; sleep 5
+docker compose exec booking kill 1 || true; sleep 5      # the process exits; the container is not removed
 docker inspect -f 'restarts={{.RestartCount}} running={{.State.Running}}' "$ID"   # same ID, back up
 
 docker rm -f "$ID"; sleep 5
@@ -353,7 +355,11 @@ docker compose ps booking            # empty: it stays gone
 docker compose up -d --wait booking  # a person has to bring it back
 ```
 
-- **Killed process:** same container ID, `RestartCount` goes up. The Docker daemon applied the restart policy.
+- **Exited process:** same container ID, `RestartCount` goes up. The Docker daemon applied the restart policy.
+
+:::caution[Unverified]
+Whether `kill 1` from inside the container ends the Go process depends on how the Go runtime treats `SIGTERM` as PID 1. Do not use `docker kill` here: Docker treats it as a deliberate stop, like `docker stop`, and may not restart the container. For a crash loop you can rely on, inject the `identity` bad-password fault in [Operate Docker and Compose, Task 7](./operate/docker-and-compose.md#task-7-fault--a-container-that-exits-immediately).
+:::
 - **Removed container:** nothing watches for a *missing* container. It stays missing until someone runs `up`.
 - **An intended stop is respected too:** `docker compose stop` is not treated as a crash.
 - **Why this matters:** this is the gap orchestration fills. In Ignition the kubelet plays the daemon's role for one Pod. In Stage 1 a controller plays *your* role and replaces what is missing.
@@ -380,12 +386,13 @@ docker inspect -f 'readonly={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.Ca
 |---|---|---|
 | `variable not set` on `up` | No `.env` file | `cp .env.example .env` |
 | Container `unhealthy`, process running | A dependency is down; `/readyz` fails | `curl -s localhost:<port>/readyz` |
-| Container keeps restarting | App exits on start (bad URL, DB unreachable) | `docker compose logs --tail=80 <service>` |
+| `identity` keeps restarting (`Restarting (3)`) | It cannot connect to `identity-db` at startup (wrong URL or password), so uvicorn exits | `docker compose logs --tail=80 identity` |
+| A Go service is `Up (unhealthy)`, `/readyz` 503 | Its database or a peer is unreachable. Go services retry, then keep running instead of exiting | `curl -s localhost:<port>/readyz`, then `docker compose logs --tail=80 <service>` |
 | Database password rejected after editing `.env` | Postgres kept the old credentials in its volume | `docker compose down --volumes`, then `up` (deletes data) |
 | `Connection refused` from inside a container to `localhost` | `localhost` is that container | Use the service name: `http://flight:8081` |
-| Port already allocated | Something else on the host uses 3000 or 808x | `docker compose ps --all`, then stop the other process |
+| `port is already allocated` / `address already in use` | Another container or a host process holds 3000 or 808x | `docker ps --filter publish=<port>`; on the host `ss -ltnp 'sport = :<port>'` (Linux) or `lsof -nP -iTCP:<port> -sTCP:LISTEN` (macOS) |
 
-The [troubleshooting page](./troubleshooting) has more.
+The [troubleshooting page](./troubleshooting) has more. To practise these failures, rebuild one service, or containerise a service yourself, use [Operate Docker and Compose](./operate/docker-and-compose.md).
 
 ## What this stage does not solve yet
 

@@ -77,12 +77,20 @@ Secret names and namespaces depend on the ingress/gateway controller and packagi
 
 ### Generating certificates (`generate-certs.sh` or optional `mkcert`)
 
-Every HTTPS stage provides a context-guarded certificate script (`kind-apollo11` or `kind-apollo11-dev`):
+Every HTTPS stage provides a context-guarded certificate script (`kind-apollo11` or `kind-apollo11-dev`). Its path differs in Stage 2:
+
+| Stage | Script (from the `Apollo11` root) | Secret it writes |
+|---|---|---|
+| Stage 2 | `stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh` | `apollo-tls-secret` in `apollo-airlines-apps` **and** `apollo-airlines-ui` |
+| Stages 3–4 | `stages/stage<N>/scripts/generate-certs.sh` | `apollo-tls-secret` |
+| Stages 5–7 | `stages/stage<N>/scripts/generate-certs.sh` | `apollo-edge-tls` |
 
 ```bash
 export KUBE_CONTEXT=kind-apollo11
-bash scripts/generate-certs.sh          # keeps existing Secret unless --rotate is passed
+bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh   # Stage 2; keeps existing Secrets unless --rotate is passed
 ```
+
+- **Stage 2 partial-state caveat:** the script checks each namespace separately. If only one namespace lost its Secret, it writes a **new** certificate there and keeps the old one in the other. The two copies then differ. Use `--rotate` to put the same certificate in both.
 
 If you prefer a locally trusted CA (`mkcert`) so browsers trust `*.apollo.local` without manual authority imports:
 
@@ -90,13 +98,14 @@ If you prefer a locally trusted CA (`mkcert`) so browsers trust `*.apollo.local`
 mkcert -install
 mkcert -cert-file /tmp/apollo-mkcert.crt -key-file /tmp/apollo-mkcert.key '*.apollo.local' apollo.local
 
-# Use apollo-tls-secret (Stages 2–4) or apollo-edge-tls (Stages 5–7):
-kubectl --context "$KUBE_CONTEXT" -n apollo-airlines-apps create secret tls apollo-edge-tls \
+TLS_SECRET=apollo-tls-secret    # Stages 2–4; use apollo-edge-tls for Stages 5–7
+kubectl --context "$KUBE_CONTEXT" -n apollo-airlines-apps create secret tls "$TLS_SECRET" \
   --cert=/tmp/apollo-mkcert.crt --key=/tmp/apollo-mkcert.key --dry-run=client -o yaml | \
   kubectl --context "$KUBE_CONTEXT" apply -f -
 ```
 
-For Stage 2 Substage 3 (Traefik), apply `apollo-tls-secret` into `apollo-airlines-ui` as well. Never commit `.key` files to Git.
+- For Stage 2 Substage 3 (Traefik), apply the same Secret into `apollo-airlines-ui` as well. Never commit `.key` files to Git.
+- **Verification changes with mkcert.** The Secret's `tls.crt` is now a leaf signed by the mkcert CA, not a self-signed certificate. Passing it as `--cacert` (as below) fails with curl exit `60`. Use `CA_FILE="$(mkcert -CAROOT)/rootCA.pem"` instead of extracting `tls.crt`.
 
 ## HTTPS through a local port-forward
 

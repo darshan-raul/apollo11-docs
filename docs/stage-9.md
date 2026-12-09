@@ -44,7 +44,7 @@ sidebar_label: "Stage 9: Cloud (Planned)"
 
 ## Control-plane mechanics and negative boundaries
 
-- **EKS Pod Identity (`pods.eks.amazonaws.com`):** Associates `(cluster, namespace, ServiceAccount)` with an IAM role at the EKS API layer and delivers temporary credentials via the node-local `eks-pod-identity-agent` DaemonSet—replacing legacy IRSA OIDC issuer/annotation plumbing.
+- **EKS Pod Identity (`pods.eks.amazonaws.com`):** Associates `(cluster, namespace, ServiceAccount)` with an IAM role at the EKS API layer and delivers temporary credentials via the node-local `eks-pod-identity-agent` DaemonSet. It is an alternative to IRSA (which remains supported and is required on Fargate) that removes the per-cluster OIDC issuer and ServiceAccount annotation plumbing.
 - **`Pending` → Cluster Autoscaler → Zonal EBS CSI:** `kube-scheduler` marks a Pod `Pending` when node CPU/memory is exhausted; **Cluster Autoscaler** scales the matching EC2 Auto Scaling Group; once the new EC2 node registers `Ready`, `kube-scheduler` places the Pod in one AZ and `ebs.csi.aws.com` (`WaitForFirstConsumer`) creates and attaches the EBS volume in that same AZ.
 - **Ownership-scoped teardown:** Never sweep a region by cluster substring; require Terraform state plus dual ownership tags (cluster name and Apollo namespace/resource tags).
 
@@ -101,16 +101,32 @@ velero backup get
 velero backup describe apollo11-pre-upgrade --details
 velero restore create --from-backup apollo11-pre-upgrade --wait
 
-# Step 9 — Read-only AWS billing-residue audit (from stages/eks/README.md)
-aws ec2 describe-nat-gateways --region us-east-1 --filter Name=state,Values=available \
-  --query 'NatGateways[].NatGatewayId' --output text
-aws elbv2 describe-load-balancers --region us-east-1 \
-  --query 'LoadBalancers[?contains(LoadBalancerName, `apollo11-dev`)].LoadBalancerArn' --output text
-aws ec2 describe-volumes --region us-east-1 --filters Name=status,Values=available \
+# Step 9 — Read-only AWS billing-residue audit, scoped by ownership tag (cluster apollo11-dev)
+aws resourcegroupstaggingapi get-resources --region us-east-1 \
+  --tag-filters Key=elbv2.k8s.aws/cluster,Values=apollo11-dev \
+  --query 'ResourceTagMappingList[].ResourceARN' --output text      # LBC-created load balancers
+aws ec2 describe-volumes --region us-east-1 \
+  --filters Name=tag:kubernetes.io/cluster/apollo11-dev,Values=owned Name=status,Values=available \
   --query 'Volumes[].VolumeId' --output text
 aws ec2 describe-addresses --region us-east-1 \
-  --query 'Addresses[?AssociationId==null].AllocationId' --output text
+  --filters Name=tag-key,Values=kubernetes.io/cluster/apollo11-dev \
+  --query 'Addresses[].AllocationId' --output text
 ```
+
+- Expected after a clean teardown: all three print nothing.
+- The tag keys depend on controller configuration. The AWS Load Balancer Controller tags with `elbv2.k8s.aws/cluster`. The EBS CSI driver adds `kubernetes.io/cluster/<name>` only when it is given a cluster ID. Confirm the keys on a live resource before relying on them.
+- `stages/eks/README.md` uses name-substring and account-wide filters (`contains(LoadBalancerName, 'apollo11-dev')`, every `available` volume). These can match other people's resources. That is tolerable as a read-only hint, but never as a deletion filter.
+
+## Operate the mechanisms now: standalone labs
+
+The cloud stage is not implemented, but most of its mechanisms can be practised without an AWS bill. These are standalone labs, not the Stage 9 lifecycle, and are marked *Unverified* until run live.
+
+| Mechanism | Lab | Cost |
+|---|---|---|
+| Terraform init/plan/apply/state/drift/import/destroy, modules | [Operate: Terraform on a local cluster](./operate/terraform-local) | $0 (kind + `hashicorp/kubernetes`) |
+| Velero backup, deletion, restore, clean-namespace rehearsal, failed BSL | [Operate: Velero backup and restore](./operate/velero-backup-restore) | $0 (kind + in-cluster MinIO) |
+| Drain, PDB headroom, `Pending` Pods (Cluster Autoscaler's trigger) | [Topology, scaling and upgrades](./learn/cloud/topology-scaling-and-upgrades) | $0 (`kind-apollo11`) |
+| EKS, Pod Identity, EBS CSI, NLB, tag-scoped teardown | [Operate: EKS basics](./operate/eks-basics) | **Billable**, about $0.30–0.40/h; optional |
 
 ## You should now be able to explain
 

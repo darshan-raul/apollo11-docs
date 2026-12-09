@@ -147,6 +147,7 @@ kubectl get deploy booking -n apollo-airlines-apps -o yaml | grep -E 'runAsNonRo
 | Admission policy | ❌ absent | — | Stage 8 (planned) |
 | Automated off-cluster backup and verified restore | ❌ absent (Stage 3 `pg-backup` `CronJob` not in Stage 7 chart) | — | [Stage 9](./stage-9) (planned) |
 
+- **Practise the missing controls now:** each ❌ row has a standalone throwaway-cluster lab that teaches the mechanism without claiming it for Apollo: [RBAC and PSA](./operate/rbac-and-psa), [NetworkPolicy with Calico](./operate/network-policy-calico), [Vault/ESO/Reloader](./operate/secrets-vault-eso), [Kyverno/Cosign](./operate/kyverno-and-cosign), [Velero](./operate/velero-backup-restore). They do not change the "Today" column, which describes Apollo.
 - **Why this matters:** a control from one stage only exists later if the later stage carries it forward—for example, Stage 4's `LimitRange`/`ResourceQuota` and Stage 3's `pg-backup` `CronJob` are not in the Stage 7 chart, while Stage 4's `PriorityClass`es and `search` scheduling policy are. A plan is not a control.
 
 ## The journey, end to end

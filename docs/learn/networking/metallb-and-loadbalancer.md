@@ -135,7 +135,7 @@ Events:
   Normal  IPAllocated  1m    metallb-controller  Assigned IP ["172.18.0.50"]
 ```
 
-When an IP cannot be assigned (for example, after deleting `apollo-pool` or requesting an out-of-range `loadBalancerIP`), `kubectl describe svc` reports `AllocationFailed` and `EXTERNAL-IP` stays `<pending>`.
+When an IP cannot be assigned (for example, after deleting `apollo-pool`, or requesting an address outside it with the `metallb.universe.tf/loadBalancerIPs` annotation), `kubectl describe svc` reports `AllocationFailed` and `EXTERNAL-IP` stays `<pending>`.
 
 On Linux (where the `kind` Docker network `172.18.0.0/16` is directly routable), test port `80` and `443` directly:
 
@@ -177,7 +177,7 @@ spec:
 | Field | Resource | Purpose |
 |---|---|---|
 | `spec.addresses` (CIDR or range) | `IPAddressPool` | Accepts ranges (`172.18.0.50-172.18.0.100`) or CIDR notation (`172.18.0.64/27`) |
-| `spec.autoAssign: false` | `IPAddressPool` | Reserves a pool so only Services specifying `spec.loadBalancerIP` can claim it |
+| `spec.autoAssign: false` | `IPAddressPool` | Reserves a pool so only Services that ask for it explicitly can claim it: by address (`metallb.universe.tf/loadBalancerIPs: 172.18.0.60` annotation) or by pool (`metallb.universe.tf/address-pool: <pool>`). `Service.spec.loadBalancerIP` still works in MetalLB v0.14 but is deprecated in Kubernetes |
 | `spec.nodeSelectors` | `L2Advertisement` | Restricts which nodes can answer L2 ARP for that pool |
 
 Verify what happens when no pool exists, then restore `apollo-pool`:
@@ -195,6 +195,7 @@ kubectl get svc traefik -n kube-system                                 # EXTERNA
 - **No Layer 7 routing or TLS:** `type: LoadBalancer` only delivers TCP packets on an IP—you still need Traefik or Envoy Gateway for hostnames and HTTPS.
 - **One leader node per IP in L2 mode:** One elected `speaker` node receives all ARP traffic for `172.18.0.50` (failing over via gratuitous ARP if that node dies). Multi-node bandwidth spreading requires BGP mode or a cloud load balancer.
 - **No free IP = `<pending>`:** If you delete or exhaust `IPAddressPool`, new `LoadBalancer` Services stay `<pending>` indefinitely.
+- **An assigned IP is not proof of reachability:** the controller writes the IP even when no `L2Advertisement` covers the pool. Then no speaker answers ARP, and clients **time out**. Practise both cases in [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services#task-1-ip-assigned-but-unreachable-missing-l2advertisement).
 
 ## Under the hood (optional)
 

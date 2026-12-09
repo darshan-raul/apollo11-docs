@@ -1,14 +1,14 @@
 ---
 title: "NetworkPolicy"
-description: "Why kindnet ignores NetworkPolicy, Calico enforcement, default-deny patterns, and the DNS egress trap."
+description: "Why Stages 1-7 are wide open, which CNIs enforce NetworkPolicy, Calico, default-deny patterns, and the DNS egress trap."
 ---
 
 # NetworkPolicy
 
 *Command Module · Planned*
 
-:::warning[Planned module — design reference (no runnable lab yet)]
-`Apollo11` Stages 1–7 run **`kindnet`**, which **does not implement `NetworkPolicy`** (`NetworkPolicy` objects exist in the API, but no packet filtering runs on the nodes). Planned Stage 8 switches the CNI to **Calico** so isolation is genuinely enforced.
+:::warning[Planned module — design reference (standalone lab available)]
+`Apollo11` Stages 1–7 ship **no `NetworkPolicy` objects**, so every Pod can reach every other Pod. Whether a policy you add is *enforced* depends on the CNI: kind v0.24.0+ ships `kindnet` with basic NetworkPolicy support, older kind releases ignore policies (check `kind version`). Planned Stage 8 switches the CNI to **Calico** for consistent enforcement, policy logging and cluster-wide policies, independent of the kind release.
 :::
 
 By default, Kubernetes gives every Pod a flat network: any Pod in any namespace can open a TCP connection to any other Pod. Putting `frontend` in `apollo-airlines-ui` and `booking-db` in `apollo-airlines-apps` organizes API objects and RBAC—it **does not block network traffic**. In Stage 7, a compromised `frontend` Pod can reach `booking-db:5432` directly.
@@ -34,7 +34,7 @@ First check which CNI runs on your Stage 7 cluster today:
 
 ```bash
 kubectl --context kind-apollo11 get pods -n kube-system
-# Stage 7 kind runs kindnet-* (no NetworkPolicy enforcement); Stage 8 plans calico-node-* instead
+# Stage 7 kind runs kindnet-* (enforces NetworkPolicy only on kind v0.24.0+); Stage 8 plans calico-node-* instead
 ```
 
 Planned Stage 8 baseline policies (default-deny ingress + egress, followed by CoreDNS port `53` egress):
@@ -73,7 +73,7 @@ spec:
           port: 53
 ```
 
-To verify TCP isolation empirically from a container (or via `kubectl debug` when production images strip shells): today under `kindnet` both succeed; under Stage 8 Calico, `frontend → booking-db:5432` times out while `booking → flight:8081` succeeds:
+To verify TCP isolation empirically from a container (or via `kubectl debug` when production images strip shells): today both succeed because no policy selects these Pods; under Stage 8 Calico, `frontend → booking-db:5432` times out while `booking → flight:8081` succeeds:
 
 ```bash
 # Test TCP reachability to booking-db:5432 (nc from BusyBox/Alpine or a debug container)
@@ -83,6 +83,19 @@ kubectl --context kind-apollo11 exec -n apollo-airlines-apps deploy/booking -- \
   wget -qO- http://flight:8081/healthz/ready
 # Or from a curl debug/ephemeral Pod: curl -fsS http://flight:8081/healthz/ready
 ```
+
+Expected output on Stage 7 (no NetworkPolicy objects), excerpt:
+
+```text
+booking-db.apollo-airlines-apps.svc.cluster.local (10.96.x.x:5432) open
+{"status":"ready"}
+```
+
+Both paths are open. The `frontend → booking-db` line is the lateral-movement path that Stage 8 must close.
+
+:::tip[Operate it: standalone lab]
+To see enforcement, build a Calico cluster and run default-deny, the DNS trap, a single allowed path and the AND/OR mistake: [Operate: NetworkPolicy with Calico](../../operate/network-policy-calico) (throwaway `apollo11-netpol` cluster).
+:::
 
 Watch the classic YAML trap inside `ingress:` / `egress:` rules:
 - Two fields inside **one** array item (`- podSelector: ...` **AND** `namespaceSelector: ...` under the same `-`) means **AND** (must match both).
@@ -94,10 +107,10 @@ And always remember **what L3/L4 `NetworkPolicy` does not cover**: it filters IP
   title="Check your understanding"
   questions={[
     {
-      question: "Why does applying a default-deny NetworkPolicy on default kind (kindnet) still allow frontend to curl booking-db:5432?",
+      question: "On an older kind release (before v0.24.0), why does a default-deny NetworkPolicy still allow frontend to reach booking-db:5432?",
       options: [
         "NetworkPolicy only works on NodePort Services.",
-        "kindnet does not enforce NetworkPolicy rules; a policy-enforcing CNI like Calico is required.",
+        "That kindnet version does not enforce NetworkPolicy rules; a policy-enforcing CNI (kind v0.24.0+ kindnet, or Calico) is required.",
         "Database traffic uses UDP."
       ],
       answer: 1,

@@ -48,6 +48,8 @@ Ignition does not move Apollo yet. It builds a **cluster** (a group of machines,
 
 ### Step 1: Create the cluster
 
+If you already created it in the [Architecture](./learn/cluster/architecture) chapter, `kind get clusters` lists `apollo11`. Skip the `kind create cluster` line; running it again fails with `node(s) already exist for a cluster with the name "apollo11"`.
+
 Read [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/kind-config.yaml) first:
 
 ```yaml
@@ -99,7 +101,7 @@ kubectl -n kube-system get daemonsets
 | `kube-controller-manager` | control plane | Runs controllers that compare desired vs actual (Deployments, Jobs, …) | Does not talk to `etcd` directly; does nothing for a bare Pod | Creates and deletes objects |
 | `kubelet` | every node | Runs the Pods bound to its node, reports their status | Does not replace a deleted bare Pod or reschedule across nodes | `Pulling`, `Pulled`, `Created`, `Started`, `BackOff` events |
 | `containerd` | every node | The container runtime the kubelet calls | Does not read Kubernetes objects or YAML | Real containers (`crictl ps`) |
-| `kube-proxy`, `kindnet` | every node (DaemonSet) | Service forwarding; Pod networking (the CNI) | `kindnet` does not enforce `NetworkPolicy` | Used from Stage 1 |
+| `kube-proxy`, `kindnet` | every node (DaemonSet) | Service forwarding; Pod networking (the CNI) | NetworkPolicy support depends on the kind version (see below) | Used from Stage 1 |
 | CoreDNS | Deployment in `kube-system` | In-cluster DNS names | Does not route traffic packets itself | Used from Stage 1 |
 
 ```text
@@ -115,7 +117,7 @@ API server <--> etcd
 
 - **Control-plane Pods** (`etcd-…`, `kube-apiserver-…`, `kube-scheduler-…`, `kube-controller-manager-…`) exist only on `apollo11-control-plane`. Their names end in the node name because they are **static Pods**: the node's kubelet runs them from files on disk. The API shows a read-only copy owned by the `Node`.
 - **DaemonSets** (`kube-proxy`, `kindnet`) run one Pod per node, so you see three of each.
-- **NetworkPolicy:** kindnet does not enforce it. That is deferred to Stage 8.
+- **NetworkPolicy:** recent kind releases (v0.24+) ship kindnet with NetworkPolicy support; older ones ignore policies — check `kind version`. Apollo defines no policies until Stage 8.
 - **Compared with Launchpad:** Compose was one program doing everything. Kubernetes splits the job into components that only talk through the API server. The [Architecture and the basic flow](./learn/cluster/architecture) chapter explains why.
 
 ### Step 3: Create the first Pod with a command
@@ -369,7 +371,7 @@ kubectl get pod apollo-shell      # NotFound
 | `CrashLoopBackOff` | The process exits on start | `kubectl logs <pod> --previous` |
 | `Running` but `curl` fails | App not listening, or port-forward stopped | `kubectl logs <pod>`; rerun `port-forward` |
 
-The [troubleshooting page](./troubleshooting) has more.
+The [troubleshooting page](./troubleshooting) has more. After Stage 1, [Debug broken workloads](./operate/debugging-workloads.md) gives you faults to diagnose without being told the cause.
 
 ## What this stage does not solve yet
 

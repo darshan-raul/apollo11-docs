@@ -16,7 +16,7 @@ sidebar_label: "Mission briefing"
 
 A passenger reports *"booking is slow."* With six microservices and four datastores running across namespaces, tailing one Pod's stdout with `kubectl logs` cannot tell you whether latency spiked across all bookings, whether `booking` itself is CPU-starved, or whether a single downstream call to `identity` or `flight` stalled.
 
-Stage 6 instruments all five backend services without changing their public API: they emit real Prometheus counters and histograms at `/metrics`, propagate W3C `traceparent` headers across service boundaries, export OTLP spans to an OpenTelemetry Collector, and embed `request_id`, `trace_id`, and `span_id` into structured JSON logs. Grafana unifies metrics, logs, and traces behind `grafana.apollo.local` so you can jump directly from a latency spike to the exact slow span and log line.
+Stage 6 instruments all five backend services without changing their public API: they emit real Prometheus counters and histograms at `/metrics`, propagate W3C `traceparent` headers across service boundaries, export OTLP spans to an OpenTelemetry Collector, and embed `request_id`, `trace_id`, and `span_id` into structured JSON logs. Grafana unifies metrics, logs, and traces behind `grafana.apollo.local` so you can move from a latency spike to the traces in the same time window, and from a trace to its log lines. Exemplars, which would link a metric point straight to one trace, are not enabled.
 
 ## What changes in this module
 
@@ -111,7 +111,7 @@ Stage 6 instruments all five backend services without changing their public API:
 | **Metrics** | Prometheus Operator v0.93.0 + Prometheus + Alertmanager + Blackbox Exporter | Scrapes 5 `ServiceMonitor`s, evaluates alert rules, and probes internal + Envoy HTTPS endpoints |
 | **Traces** | OpenTelemetry Collector (`:4317`) + Grafana Tempo | Captures end-to-end distributed traces spanning `booking` → `identity`, `flight`, and `notification` |
 | **Logs** | Grafana Alloy DaemonSet + Grafana Loki | Streams structured JSON logs via `loki.source.kubernetes` (`pods/log` API) carrying `request_id`, `trace_id`, and `span_id` |
-| **Correlation UI** | Grafana (`grafana.apollo.local` via Envoy Gateway) | 5 provisioned dashboards linking PromQL panels directly to Tempo traces and Loki logs (`1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki in `values.yaml`) |
+| **Correlation UI** | Grafana (`grafana.apollo.local` via Envoy Gateway) | 5 provisioned PromQL/Tempo dashboards. Trace ↔ log links live in the Loki and Tempo datasources (`derivedFields`, `tracesToLogsV2`), not in dashboard panels (`1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki in `values.yaml`) |
 
 ## Chapter roadmap
 
@@ -145,5 +145,7 @@ In the walkthrough you will:
 - **Author-Before-Bootstrap:** Write a `ServiceMonitor` and `PrometheusRule` in `Apollo11/learner-work/stage6/` and validate them with `promtool test rules` and `bash learner-work/stage6/check.sh`.
 - **Build & deploy** the instrumented Apollo services plus `apollo-observability` (Prometheus Operator, Prometheus, Alertmanager, Blackbox Exporter, Grafana, OTel Collector, Tempo, Loki, and Alloy) via Helm (212 checks) or Kustomize (201 checks).
 - **Inspect, break & recover** live signal pipelines step by step (`scripts/signals-lab.sh`) and tackle the 4 blind drills in `scripts/fault-drill.sh` (`servicemonitor-namespace-selector`, `notification-bad-redis-url`, `prometheusrule-label`, `otel-collector-endpoint`).
+
+**Operate it yourself:** after the walkthrough, the runbooks [Operate Prometheus](../operate/prometheus.md), [Operate alerting](../operate/alerting.md), [Operate Grafana](../operate/grafana.md) and [Operate the Collector, Loki and Tempo](../operate/otel-loki-tempo.md) have you add a scrape target, write and silence an alert, build the Booking SLO dashboard, and change the Collector pipeline.
 
 **Start reading:** [Signals and metrics](../learn/observability/signals-and-metrics).

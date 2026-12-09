@@ -23,6 +23,10 @@ Most of Apollo Airlines' Kubernetes manifests (`Deployment`, `Service`, `Statefu
 | **Persistent Volumes** | `local-path` directory on 1 laptop SSD | EBS CSI (`gp3`), pinned to 1 Availability Zone | An EBS volume in `us-east-1a` cannot attach to a worker in `us-east-1b`. |
 | **Workload AWS Auth** | None (`$0` local containers) | **EKS Pod Identity** (`ServiceAccount` → IAM role) | Grants Pods scoped AWS API permissions without static access keys. |
 
+:::tip[Operate it]
+[Operate: EKS basics](../../operate/eks-basics) walks through each row of this table on a minimal, **billable** EKS cluster: account guard, Pod Identity, a zonal EBS volume, an NLB-backed Service, and a tag-scoped teardown audit. Every step has its expected output, so you can read it without spending.
+:::
+
 ## What "portable" really means
 
 Helm charts and container images move easily (`Artifact` and `API` portability), but **behavior and operations are environment-specific**:

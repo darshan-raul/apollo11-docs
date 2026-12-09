@@ -176,7 +176,19 @@ Keep the two failure states straight:
 - **`Accepted=False` (`NotAllowedByListeners`):** The Gateway's `allowedRoutes` blocked this `HTTPRoute` from attaching.
 - **`ResolvedRefs=False` (`RefNotPermitted`):** The `HTTPRoute` attached, **but** it points to a Service in another namespace without a `ReferenceGrant` (or points to a non-existent Service/port, returning HTTP `500` from Envoy).
 
-*(To practice breaking and diagnosing `wrong-selector`, `bad-route-port`, `missing-tls-secret`, and `missing-refgrant` blind, run `scripts/fault-drill.sh` in the [Stage 2 walkthrough](../../stage-2).)*
+- **No status at all:** if `kubectl get httproute <name> -o jsonpath='{.status}'` is empty, no controller claimed the route. The usual cause is a `parentRefs` typo, or a missing `namespace` on a parent in another namespace.
+- **`Accepted=False` (`NoMatchingListenerHostname`):** the listener has a `hostname` that the route's `hostnames` do not overlap.
+
+### What each Envoy status code means
+
+| Client sees | Envoy access-log `response_flags` | Meaning | Fix in |
+|---|---|---|---|
+| `404` | `NR` | No route matches host and path | `HTTPRoute` hostnames/paths, or attachment (conditions above) |
+| `500` | none | Route attached, backend ref unresolved: wrong port, missing Service, `RefNotPermitted` | Route `ResolvedRefs` |
+| `503` | `UH` | Route OK, backend has no ready endpoints | Service selector, Pod readiness |
+| TLS handshake error | n/a | HTTPS listener `ResolvedRefs=False` (`InvalidCertificateRef`) | Gateway listener certificate |
+
+*(To practice breaking and diagnosing `wrong-selector`, `bad-route-port`, `missing-tls-secret`, and `missing-refgrant` blind, run `scripts/fault-drill.sh` in the [Stage 2 walkthrough](../../stage-2). To write a new route, reproduce each attachment failure, and read Envoy's access log and `config_dump`, see [Operate the edge](../../operate/ingress-and-gateway).)*
 
 ### Common `HTTPRoute` authoring patterns
 

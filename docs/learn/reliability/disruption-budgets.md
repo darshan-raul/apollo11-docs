@@ -87,6 +87,8 @@ kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data
 kubectl uncordon "$NODE"
 ```
 
+Before draining, list what lives on the node: `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide`. Any of `identity-db-0`, `flight-db-0` or `redis-0` on `$NODE` is evicted immediately (no PDB) and stays `Pending` until `kubectl uncordon`, because its local-path volume cannot leave the node. "Safe" here means safe for `booking` and `frontend`, not for the single-replica databases.
+
 Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED DISRUPTIONS: 1` before and after draining (`--ignore-daemonsets` skips node agents like `kindnet`/`kube-proxy`, and `--delete-emptydir-data` permits evicting Pods with ephemeral `emptyDir` scratch volumes).
 
 ## Diagnosing a hung `kubectl drain`
@@ -95,6 +97,9 @@ Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED 
 2. **Inspect the blocking PDB's selector and status:** `kubectl describe pdb <name> -n <ns>` (check `Current healthy` vs `Desired healthy` and `Expected pods`).
 3. **Find why replacements are unready or unschedulable:** `kubectl get pods -n <ns> -l <selector> -o wide` and `kubectl describe pod <unready-pod> -n <ns>` (common causes: `Insufficient cpu/memory` on remaining nodes, `topologySpreadConstraints`, or a failing `readinessProbe`).
 4. **Fix the underlying readiness/capacity block** rather than blindly deleting the PDB—deleting the PDB removes the safety guard and lets `drain` take the service offline.
+5. **Bound the wait:** `kubectl drain <node> --timeout=120s` exits non-zero instead of retrying forever. `--dry-run=server` previews the evictions first.
+
+A worked break-and-fix version (scale `booking` to 1, watch the drain retry, read `describe pdb`, restore) is in [Operate drains, disruptions and probe failures, Task 3](../../operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget).
 
 *(You will trigger a live HTTP `429` eviction block and tackle all 5 blind faults in `scripts/fault-drill.sh` in Steps 7–8 of the [Stage 4 walkthrough](../../stage-4).)*
 

@@ -43,7 +43,7 @@ GET https://127.0.0.1:6443/api/v1/namespaces/apollo-airlines/pods?limit=500 200 
 | `kubectl apply -f ...` | Persists desired spec to `etcd` via `kube-apiserver` | Does **not** wait for Pods to become `Ready` (use `kubectl rollout status` or `kubectl wait`) |
 | `--dry-run=client` | Parses YAML and runs client-side schema checks locally | Does **not** contact `kube-apiserver`, test RBAC, or run admission webhooks |
 | `--dry-run=server` | Runs `kube-apiserver` validation, defaulting, and admission | Does **not** persist the object to `etcd` or trigger controllers |
-| `kubectl port-forward svc/...` | Resolves one Ready endpoint Pod and tunnels directly via `kubelet` | Does **not** load-balance across multiple Pods via `kube-proxy` |
+| `kubectl port-forward svc/...` | Picks one Pod that matches the Service's **selector** (preferring running Pods), maps the Service port to its `targetPort`, and tunnels directly via `kubelet` | Does **not** load-balance via `kube-proxy`, and does **not** check readiness or EndpointSlices |
 | `kubectl get all` | Queries a built-in subset (`pods`, `svc`, `deploy`, `rs`, `jobs`, ...) | Does **not** list `ConfigMap`, `Secret`, `ServiceAccount`, `EndpointSlice`, `Ingress`, or `HTTPRoute` |
 
 ## 2. Command grammar
@@ -152,7 +152,7 @@ spec:
         resources: {}
 ```
 
-To practice writing Stage 1's `booking` `ConfigMap`, `Deployment`, and `ClusterIP` `Service` from starter skeletons using `kubectl explain` and `--dry-run=client`, see `Apollo11/learner-work/stage1/` (`bash learner-work/stage1/check.sh`).
+To practise writing objects from empty files with `kubectl explain` and `--dry-run=client`, see [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) and the `booking-lab` exercise in `Apollo11/learner-work/stage1/`.
 - **`get all` is not all.** It covers a fixed set (`Pod`, `Service`, `Deployment`, `ReplicaSet`, `Job`, ...). `ConfigMap`, `Secret`, `ServiceAccount`, and `EndpointSlice` are not in it.
 
 ## 4. Read: get, describe, and shaping output
@@ -270,8 +270,8 @@ curl -s localhost:18082/readyz
 
 - **`deploy/booking` instead of a Pod name:** `logs`, `exec` and `port-forward` accept a workload and pick one of its Pods. You stop copy-pasting hash suffixes.
 - **`exec … env`** is the last word on configuration: the Deployment says what *should* be injected, the process environment says what *was*.
-- **`port-forward svc/…`** goes to one Pod behind the Service, chosen once. It is a check, not load balancing.
-- **Need a shell or network tool that isn't in the image?** Stage 1 containers (`alpine:3.19` for the Go services, `python:3.12-slim` for `identity`, `nginx:alpine` for `frontend`) include `sh`, but omit tools such as `curl`, `nslookup`, and `ss`—and later hardened or distroless images omit even `sh`. Attach an ephemeral container that shares the target container's process namespace without restarting the Pod:
+- **`port-forward svc/…`** goes to one Pod chosen once by the Service's selector, even a not-Ready one. It is a check, not load balancing, and it does not prove the Service routes traffic.
+- **Need a shell or network tool that isn't in the image?** Stage 1 containers (`alpine:3.19` for the Go services, `python:3.12-slim` for `identity`, `nginx:alpine` for `frontend`) include `sh`. The Alpine-based ones have BusyBox `wget`, `nslookup` and `netstat` but no `curl` or `ss`; `python:3.12-slim` has none of these network tools. Later hardened or distroless images omit even `sh`. Attach an ephemeral container that shares the target container's process namespace without restarting the Pod:
 
 ```bash
 BOOKING_POD=$(kubectl get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
@@ -308,7 +308,7 @@ selfsubjectrulesreviews.authorization.k8s.io    []                              
 - **`--dry-run=server`** runs the request through validation, defaults and admission, then throws it away. `--dry-run=client` only checks the YAML locally.
 - **`auth can-i`** asks the API server whether a request would be allowed. With `--as` you can ask on behalf of a ServiceAccount, as in Stage 1's ServiceAccount check (Stage 1 defines zero `Role` or `RoleBinding` objects, so `booking` has only Kubernetes' built-in self-subject and discovery endpoints).
 
-The commands that *do* change things, for reference. You have used all of them already; practise them on the [sandbox cluster](./contexts-and-clusters), not on Apollo.
+The commands that *do* change things, for reference. Practise them in a scratch namespace or on the [sandbox cluster](./contexts-and-clusters), not on Apollo: [Write and change workloads with kubectl, Task 4](../operate/kubectl-from-blank.md#task-4-every-mutating-verb-and-which-ones-start-a-rollout) runs each one with expected output.
 
 | Command | What it changes |
 |---|---|
@@ -414,15 +414,21 @@ kubectl -n kubectl-lab get svc web-lab
 kubectl -n kubectl-lab get endpointslice -l kubernetes.io/service-name=web-lab
 kubectl -n kubectl-lab describe svc web-lab | grep -E 'Selector|Endpoints'
 kubectl -n kubectl-lab get pods --show-labels
-kubectl -n kubectl-lab port-forward svc/web-lab 18080:80
+kubectl -n kubectl-lab port-forward svc/web-lab 18080:80 --pod-running-timeout=10s
 ```
 
 ```text
 # Diagnosis: Pods are Running with app=web-lab, but the Service selects app=wrong-label
 Selector:          app=wrong-label
 Endpoints:         <none>
-error: cannot attach to *v1.Pod: Service "web-lab" does not have any active Endpoint
+error: timed out waiting for the condition
 ```
+
+- `port-forward svc/…` looks for a Pod matching the Service's selector. None matches, so it waits for `--pod-running-timeout` (default 1 minute) and gives up. The exact error text varies between kubectl versions.
+
+:::caution[Unverified]
+The `port-forward` error line has not been captured from a live run of the pinned kubectl.
+:::
 
 **3. Recover, prove HTTP behavior, and clean up:**
 

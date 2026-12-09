@@ -33,7 +33,7 @@ Together, **timestamp** links Metrics to Traces, and shared **`trace_id`** (plus
   - **Data Sources:** Query adapters (`prometheus`, `loki`, `tempo`) configured with cross-signal correlation metadata.
   - **Dashboards:** Curated, recurring views for steady-state health and SLO burn tracking.
   - **Explore:** Ad-hoc, unscripted workspace for pivoting between PromQL, TraceQL, and LogQL during an outage without editing saved dashboards.
-- **Provisioning-as-Code vs. ClickOps UI drift:** Stage 6 mounts dashboards and datasources declaratively from Git via ConfigMaps (`grafana/datasources.yaml`, `grafana/dashboards.yaml`). Making ad-hoc edits in the Grafana UI ("ClickOps") diverges from Git and gets overwritten on the next Helm upgrade or Pod restart.
+- **Provisioning-as-Code vs. ClickOps UI drift:** Stage 6 mounts dashboards and datasources declaratively from Git via ConfigMaps (`grafana/datasources.yaml`, `grafana/dashboards.yaml`). The file provider does not set `allowUiUpdates`, so Grafana refuses to save UI edits to a provisioned dashboard and offers **Save as** a copy instead. Copies are stored in Grafana's database on the `grafana-data` PVC, outside Git ("ClickOps" drift). To change a provisioned dashboard, change its ConfigMap. [Operate Grafana](../../operate/grafana.md) walks through building a dashboard and loading it as a ConfigMap.
 
 ### What Prometheus exemplars are (and how Stage 6 pivots instead)
 

@@ -168,6 +168,8 @@ kill "$PF_PID"
 {"status":"ok"}
 ```
 
+To use Headlamp's Scale, Restart, Edit, Terminal and port-forward actions on a sandbox, and to diagnose a hidden Stage 1 fault from the Map and Pod pages, see [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md).
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |

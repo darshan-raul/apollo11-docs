@@ -27,7 +27,7 @@ Loki takes the opposite design: **index only stream labels, and compress raw log
 |---|---|---|
 | **What gets indexed** | Every tokenized word in every log body | Only the stream label set (`namespace`, `service`, `pod`, `container`) |
 | **Storage layout** | Lucene inverted index + document store | **`TSDB v13`** label index (24h periods) + **compressed chunk blocks** (`1Gi` PVC) |
-| **Write path** | Parse, tokenize, and index on ingest | Buffer in **ingester memory** → flush immutable compressed chunks to block storage → **compactor** enforces retention |
+| **Write path** | Parse, tokenize, and index on ingest | Buffer in **ingester memory** → flush immutable compressed chunks to block storage → the **compactor** enforces retention when `compactor.retention_enabled` is set (Stage 6 does not set it, so nothing is deleted) |
 | **How search works** | Index lookup on any term | Label index narrows down matching streams → query-time parallel scan over compressed chunk bytes (`\|= "..."`) |
 
 **Why `namespace`, `service`, `pod`, and `container` stay labels while `trace_id` stays in JSON:** Because those four labels form a small, bounded set, Loki's `TSDB v13` index stays tiny and quickly narrows queries to the right chunks. Meanwhile, `trace_id`, `request_id`, and `message` stay inside the JSON line body where `|= "..."` scans compressed bytes at query time and `| json` extracts fields only for matching lines.
@@ -57,7 +57,7 @@ Once line filters narrow the stream, extract fields and turn logs into numbers:
 
 | Pattern | Example | When to use |
 |---|---|---|
-| **`\| json`** | `{namespace="apollo-airlines-apps", service="booking"} \| json \| level="ERROR"` | Apollo's 5 backends emit single-line JSON (`timestamp`, `level`, `service`, `request_id`, `trace_id`, `span_id`, `message`) |
+| **`\| json`** | `{namespace="apollo-airlines-apps", service="booking"} \| json \| level="ERROR"` | Apollo's 5 backends emit single-line JSON (`timestamp`, `level`, `service`, `request_id`, `trace_id`, `span_id`, `message`). The body's `service` (`booking-service`) clashes with the stream label `service` (`booking`), so Loki exposes it as `service_extracted` |
 | **`\| logfmt`** | `{namespace="kube-system"} \| logfmt \| level="error"` | Containers emitting `key=value` text instead of JSON |
 | **`count_over_time()`** | `sum by (service) (count_over_time({namespace="apollo-airlines-apps"} \|= "ERROR" [5m]))` | Count matching log lines per service over 5 minutes |
 | **`rate()` on logs** | `sum by (service) (rate({namespace="apollo-airlines-apps"} \|= "ERROR" [5m]))` | Error-log lines per second per service |
@@ -74,7 +74,8 @@ sleep 2
 
 # Confirm which service labels Loki actually has
 curl -s localhost:13100/loki/api/v1/label/service/values | jq -r '.data[]'
-# Expected: booking, flight, frontend, identity, notification, search
+# Expected: booking, booking-db, flight, flight-db, frontend, identity, identity-db, notification, redis, search
+# (plus seed-*-db while seed Job Pods exist: every Pod with an `app` label in the apps/ui namespaces is collected)
 
 # Fetch recent booking log lines (omitting start/end defaults to [now-1h, now])
 curl -sG localhost:13100/loki/api/v1/query_range \
@@ -108,6 +109,8 @@ If a query returns zero streams, check the four collection stages in order:
    # Open http://localhost:12345 to inspect loki.source.kubernetes and loki.write health
    ```
 4. **`pods/log` RBAC:** Alloy tails logs via the Kubernetes API (`loki.source.kubernetes`). Verify `ClusterRole/apollo-observability` grants `get, list, watch` on `pods` and `pods/log` for `ServiceAccount/observability-stack`.
+
+*(Retention caveat: `values.yaml` sets Loki `retention: 168h`, but the Stage 6 Loki config does not turn on compactor retention, so chunks are never deleted and the `1Gi` claim fills over time. Check with `kubectl exec -n apollo-observability deploy/loki -- df -h /var/loki`. A LogQL workout and a live-collection marker test are in [Operate the Collector, Loki and Tempo](../../operate/otel-loki-tempo.md#task-3-logql-workout).)*
 
 *(You will inspect live correlated JSON log entries across `booking`, `identity`, `flight`, and `notification` in Grafana and via `scripts/trace-test.sh` in the [Stage 6 walkthrough](../../stage-6).)*
 

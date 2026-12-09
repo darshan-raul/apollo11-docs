@@ -242,6 +242,7 @@ RUN apk --no-cache add ca-certificates \
     && adduser -S -G apollo apollo
 WORKDIR /app
 COPY --from=builder --chown=apollo:apollo /booking-service /app/booking-service
+ENV DATABASE_URL=postgresql://postgres:postgres@booking-db:5432/booking
 EXPOSE 8082
 USER apollo
 CMD ["/app/booking-service"]
@@ -255,7 +256,8 @@ CMD ["/app/booking-service"]
 | Symptom | Likely cause | First command to run | Fix |
 |---|---|---|---|
 | `Exited (137)` (`OOMKilled=true`) | Process exceeded its cgroup memory cap | `docker inspect -f '{{.State.OOMKilled}} {{.State.ExitCode}}' <c>` | Raise memory limit or fix the memory spike |
-| `Exited (1)` or `Restarting` | App crashed on startup (bad config/missing DB) | `docker compose logs --tail=50 <service>` | Fix the config or dependency error printed in logs |
+| `Exited (1)`, `Exited (3)` or `Restarting` | App crashed on startup (bad config, or a DB it must reach at boot, as with `identity`) | `docker compose logs --tail=50 <service>` | Fix the config or dependency error printed in logs |
+| `Up (unhealthy)` | Process alive but `/readyz` failing (Apollo's Go services keep running when their DB is down) | `docker inspect -f '{{json .State.Health}}' <c>` | Fix the dependency the health log names |
 | Code change missing after `docker build` | Old container is still pinned to the previous image | `docker inspect -f '{{.Image}}' <c>` | Recreate the container (`docker compose up -d --build <service>`) |
 | Data vanished after `docker compose down` | Files were saved to the container's writable layer | `docker inspect -f '{{json .Mounts}}' <c>` | Store persistent data in a named volume |
 
@@ -266,7 +268,7 @@ CMD ["/app/booking-service"]
 
 If you want to know how Docker and `containerd` implement what you just observed:
 
-1. **Inside an OCI image:** An image is made of (a) compressed read-only **layer tarballs** (one per `FROM`/`RUN`/`COPY` instruction, each content-addressed by `sha256`), (b) a **config JSON** storing defaults (`Cmd`, `Entrypoint`, `Env`, `User`, `WorkingDir`) and layer `diff_ids`, and (c) an **image manifest** binding them under one immutable digest.
+1. **Inside an OCI image:** An image is made of (a) compressed read-only **layer tarballs** (the base image's layers, plus one per `RUN`/`COPY`/`ADD` instruction; `ENV`, `CMD`, `USER` and `EXPOSE` change only the config; each layer is content-addressed by `sha256`), (b) a **config JSON** storing defaults (`Cmd`, `Entrypoint`, `Env`, `User`, `WorkingDir`) and layer `diff_ids`, and (c) an **image manifest** binding them under one immutable digest.
 2. **How OverlayFS shares image layers:** Rather than copying image files for every container, the kernel mounts an **OverlayFS** union filesystem combining:
    - `lowerdir`: the stacked, read-only image layers (stored once on disk and shared across 1 or 100 containers).
    - `upperdir`: one private writable directory per container. Modifying an image file copies it up into `upperdir` (*copy-on-write*); deleting an image file writes a zero-byte *whiteout* marker.
@@ -321,5 +323,7 @@ Remove the temporary `hello-apollo` test container and folder when you are done:
 ```bash
 docker rm -f apollo-1 && rm -rf /tmp/hello-apollo
 ```
+
+To practise stop signals, exit codes and the container debugging ladder, see [Operate Docker and Compose](../../operate/docker-and-compose.md) (Tasks 5–7).
 
 Next, [Images and runtime configuration](./images-and-configuration) shows how Apollo builds multi-stage Go, Python, and React images—and how to keep secrets and environment URLs out of baked images. Then [State and dependencies](./state-and-dependencies) and [Least privilege for containers](./least-privilege) cover persistent volumes and container hardening.

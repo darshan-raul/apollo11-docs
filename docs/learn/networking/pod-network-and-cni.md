@@ -11,7 +11,7 @@ description: "Under the hood of Stage 2: how kindnet gives every Pod a routable 
 - How Kubernetes' flat, NAT-free Pod network (`10.244.0.0/16`) connects `booking` on worker 1 to `flight` on worker 2.
 - Why node-level agents (`kindnet`, `kube-proxy`, MetalLB `speaker`) run as **`DaemonSet`**s (one Pod per node) instead of Deployments.
 - Inspect live node `podCIDR` slices and kernel routes on `kind-apollo11`.
-- Know why `kindnet` ignores `NetworkPolicy` objects until Stage 8.
+- Know why Stage 2 relies on no `NetworkPolicy`, and why enforcement on kind depends on the kind release.
 :::
 
 Now that you have routed external traffic through Envoy Gateway down to Apollo Services, look one layer deeper: how does `booking` on `apollo11-worker` actually send an IP packet to `flight` on `apollo11-worker2`?
@@ -114,8 +114,14 @@ docker exec apollo11-worker ls -la /etc/cni/net.d/
 
 Missing `/etc/cni/net.d/` config, a crashing `kindnet` Pod on that node, or an exhausted node `podCIDR` block sandbox creation.
 
-:::warning[kindnet does NOT enforce NetworkPolicy]
-`kube-apiserver` will happily accept a `NetworkPolicy` YAML on `kind`, yet **`kindnet` ignores `NetworkPolicy` completely** and leaves all traffic open. (Stage 2 has no `k8s/networkpolicies/` folder; real `NetworkPolicy` enforcement arrives with Calico in Stage 8.)
+## NetworkPolicy on kind
+
+- A `NetworkPolicy` is only an API object. The **CNI** (or a policy agent beside it) decides whether it is enforced. The API server accepts the YAML either way.
+- Older kind releases did not enforce `NetworkPolicy`. Since **kind v0.24.0**, kind ships "out-of-the-box support for network policy via `sigs.k8s.io/kube-network-policies`" (kind release notes). On a current kind cluster, a deny-all policy **may block traffic**.
+- Stage 2 has no `k8s/networkpolicies/` folder, so nothing is restricted here. Apollo's verified policy path is Stage 8, which installs Calico.
+
+:::caution[Unverified]
+The course has not recorded whether `kind-apollo11` on its tested kind version enforces a deny-all policy. Check yours with `kind version`. Do not leave test policies in the Apollo namespaces.
 :::
 
 ## Under the hood (optional)
@@ -145,14 +151,14 @@ Missing `/etc/cni/net.d/` config, a crashing `kindnet` Pod on that node, or an e
       explanation: "Node-level networking agents must run once per node rather than being packed onto whichever worker has free CPU."
     },
     {
-      question: "You apply a strict deny-all NetworkPolicy on a default kind cluster using kindnet. What happens to cross-Pod traffic?",
+      question: "Who decides whether a NetworkPolicy you apply on kind is actually enforced?",
       options: [
-        "Traffic is blocked immediately.",
-        "Nothing—kube-apiserver stores the NetworkPolicy, but kindnet ignores it and all traffic continues flowing.",
-        "CoreDNS shuts down."
+        "kube-apiserver, when it validates the YAML.",
+        "The network-policy agent on each node. kind v0.24.0 and later ship one (kube-network-policies); older releases did not enforce policy.",
+        "CoreDNS, by refusing to resolve blocked Services."
       ],
       answer: 1,
-      explanation: "NetworkPolicy enforcement depends on the CNI plugin; kindnet does not implement NetworkPolicy (Calico/Cilium do)."
+      explanation: "The API server only stores the object. Enforcement depends on the node agent: kube-network-policies in recent kind releases, Calico in Apollo's Stage 8."
     },
     {
       question: "When booking (10.244.1.5) connects to flight (10.244.2.4) on another worker node, what source IP does flight see?",

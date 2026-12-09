@@ -15,22 +15,28 @@ description: "Promote convention-pinned sha-<commit> tags and cryptographically 
 
 ## Promotion in Apollo
 
-Promotion means **building and Trivy-scanning a container image once**, proving it in `dev` and `staging`, and then opening a small Git pull request updating only the **image pointer** in `values-prod.yaml` (or `stages/stage5/overlays/prod/kustomization.yaml`).
+Promotion means **building and Trivy-scanning a container image once**, proving it in `dev` and `staging`, and then opening a small Git pull request that changes only the **image pointer** for the next environment. Where that pointer lives depends on the delivery path:
 
-Look at how clean an environment promotion diff looks in Git:
+| Delivery path | File that holds prod's image tag | Why |
+|---|---|---|
+| Plain Helm (`apply.sh --mode helm --env prod`) | `stages/stage5/helm/apollo11/values-prod.yaml` (`image.tag`), or `apply.sh --tag` | Helm reads the values file directly |
+| Kustomize (`apply.sh --mode kustomize --env prod`) | `stages/stage5/overlays/prod/kustomization.yaml` (`images[].newTag`) | The `images:` transformer rewrites every matching image |
+| **Argo CD** (`apollo11-prod`) | `stages/stage5/argocd/applications/prod.yaml` (`helm.parameters` → `image.tag`) | Argo CD gives Helm parameters precedence over `valueFiles`, so the `image.tag: v1.0.0` parameter overrides whatever `values-prod.yaml` says |
+
+The Argo CD promotion diff therefore looks like this:
 
 ```diff
-# Promoting a tested GHCR sha-<commit> tag from staging -> prod (never rebuilding a separate binary)
- # stages/stage5/helm/apollo11/values-prod.yaml
- image:
-   repository: ghcr.io/darshan-raul/apollo11/stage5
--  tag: sha-111aaaa
-+  tag: sha-18c887e    # Exact image tag already verified in dev & staging
-   pullPolicy: Always
- apps:
-   booking:
-     replicas: 3       # Environment knobs (replicas, PDBs) stay separate from the artifact
+# Promoting a tested GHCR sha-<commit> tag to prod under Argo CD (never rebuilding a separate binary)
+ # stages/stage5/argocd/applications/prod.yaml
+       parameters:
+         - name: image.repository
+           value: ghcr.io/darshan-raul/apollo11/stage5
+         - name: image.tag
+-          value: v1.0.0
++          value: sha-18c887e   # exact tag already verified in dev & staging
 ```
+
+Environment knobs such as replicas and PDBs stay in `values-prod.yaml`, separate from the artifact. `scripts/bootstrap.sh` applies the Application objects with `kubectl`; Argo CD does not watch them in Git. After the PR merges, re-run `bootstrap.sh` (with the same `--repo-url`/`--revision` flags you bootstrapped with) so the live `apollo11-prod` picks up the new parameter.
 
 Tags such as `sha-<commit>` and `v1.0.0` are **convention-pinned**—CI never re-pushes them, though all OCI tags remain mutable registry pointers by protocol. When strict **cryptographic immutability** is required (guaranteeing identical manifest bytes even if someone overwrote a tag), pin an `@sha256:...` digest directly in the manifest or Kustomize `images:` block:
 
@@ -44,7 +50,7 @@ images:
 
 *(Reminder for Argo CD fork workflows: Argo CD only sees commits **pushed to your remote branch** matching `targetRevision`. Unpushed edits on your laptop never reach the cluster; see Step 6 of the [Stage 5 walkthrough](../../stage-5#step-6-argo-cd-git-applies-the-change).)*
 
-Because `apollo11-prod` uses manual sync, after merging the promotion PR you review the diff and approve the rollout with the `argocd` CLI:
+Because `apollo11-prod` uses manual sync, after merging the promotion PR and re-running `bootstrap.sh` you review the diff and approve the rollout with the `argocd` CLI. The tag must already exist in GHCR. The default `v1.0.0` has not been published, so syncing prod unchanged ends `Degraded` with `ImagePullBackOff`:
 
 ```bash
 argocd app diff apollo11-prod --grpc-web        # Verify only the promoted image tag/digest changed
@@ -54,13 +60,13 @@ argocd app wait apollo11-prod --health --sync --grpc-web
 
 ## Choosing the right rollback mechanism
 
-Using the wrong undo command under the wrong tool creates instant confusion—for example, running `helm rollback` directly while Argo CD's `selfHeal: true` is watching will immediately revert your rollback back to the broken Git commit!
+Using the wrong undo command under the wrong tool creates instant confusion. For example, `helm rollback` does nothing useful under Argo CD: Argo applies rendered YAML itself, so there is no Helm release (`Error: release: not found`). A `kubectl rollout undo` on a `selfHeal: true` app is reverted to Git within seconds.
 
 | Active deployment tool | Command to roll back | Scope restored | Watch out for |
 |---|---|---|---|
 | **Raw `kubectl` (Stage 1–4)** | `kubectl rollout undo deploy/booking -n apollo-airlines-apps` | **One Deployment only** (`booking`) | Leaves other Deployments, ConfigMaps, and HTTPRoutes untouched |
 | **Plain Helm (`apply.sh --mode helm`)** | `helm rollback apollo11 1 -n apollo-airlines-apps --wait` | **Entire release** as new revision `N+1` | Your local `values-*.yaml` in Git still holds the bad tag until you fix Git too |
-| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync), or `argocd app rollback apollo11-prod <id>` | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift; on `auto-sync` apps (`dev`/`staging`), `argocd app rollback` is overwritten unless Git is reverted too |
+| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync), or `argocd app rollback apollo11-prod <id>` | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift; on `auto-sync` apps (`dev`/`staging`), `argocd app rollback` is refused (`rollback cannot be initiated when auto-sync is enabled`): revert Git, or pause automation first |
 
 For manual-sync production (`apollo11-prod`), inspect sync revisions and roll back via Argo CD CLI (then open a `git revert` PR so Git matches):
 
@@ -81,6 +87,8 @@ Kubernetes, Helm, and Argo CD only restore **API object specs** (image tags, rep
 **Rule for database changes (expand-and-contract):** Always split breaking schema changes across two releases:
 1. Release 1 adds new columns/tables in a backward-compatible way while both old and new code still work.
 2. Release 2 drops deprecated columns only **after** you are confident no rollback will ever return to Release 1's image.
+
+[Operate Argo CD](../../operate/argocd.md) (Tasks 3–4) runs a Git change, the values-file trap, `git revert` and history rollback with automation paused. [Operate Helm](../../operate/helm.md) (Tasks 4–5) covers Helm rollback and a stuck `pending-upgrade`.
 
 *(Run the live bad-upgrade → `helm rollback` → `helm test` sequence via `bash stages/stage5/scripts/release-lab.sh` in Step 4 of the [Stage 5 walkthrough](../../stage-5).)*
 

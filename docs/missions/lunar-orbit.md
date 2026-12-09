@@ -112,6 +112,16 @@ In the cloud, a `LoadBalancer` Service provisions a billable cloud Network Load 
 | 3 | [Topology, scaling and upgrades](../learn/cloud/topology-scaling-and-upgrades) | Multi-AZ failure domains, AZ-pinned block volumes, Cluster Autoscaler node scaling, and zero-downtime control-plane/node upgrades | 35 min |
 | 4 | [Backup, restore and teardown](../learn/cloud/backup-restore-and-teardown) | Velero backup vs rehearsed restore verification, RPO/RTO validation, auditing cloud billing residue, and EKS-to-GKE portability analysis | 35 min |
 
+## Standalone labs: operate the tools
+
+| Lab | Tools you operate | Cost |
+|---|---|---|
+| [Terraform on a local cluster](../operate/terraform-local) | `init`, `plan -out`, `apply`, `state`, drift, `import`, `destroy`, modules | $0 |
+| [Velero backup and restore](../operate/velero-backup-restore) | Velero + MinIO, file-system backup, restore, `--namespace-mappings`, failed BSL | $0 |
+| [EKS basics (cost-guarded)](../operate/eks-basics) | eksctl, Pod Identity, EBS CSI, AWS Load Balancer Controller, tag-scoped audit | Billable, optional |
+
+Each $0 lab builds its own `apollo11-<lab>` kind cluster with a private kubeconfig. None is the Stage 9 implementation.
+
 ## Ground rules & prototype boundaries
 
 - **A backup only counts after a restore is rehearsed and the application is verified.** An object-storage snapshot that has never been restored into a fresh namespace and queried through `booking` is an untested assumption.

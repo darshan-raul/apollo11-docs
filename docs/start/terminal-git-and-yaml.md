@@ -129,7 +129,7 @@ pyyaml ok
 
 Three quick YAML traps to avoid:
 - **Never use Tab characters:** Tabs cause immediate YAML parse errors; configure your editor to insert spaces.
-- **Quote port/ID strings and booleans:** Unquoted `yes`, `no`, `on`, `off`, or `8082` can be parsed as booleans or integers instead of strings—quote `"8082"` when a field (such as `PORT` in `environment:`) expects text.
+- **Quote port/ID strings and booleans:** Unquoted `yes`, `no`, `on`, `off`, or `8082` can be parsed as booleans or integers instead of strings. Docker Compose converts a number in `environment:` to text for you, but Kubernetes rejects a non-string `env[].value`. Quote `"8082"` so the same habit works in both.
 - **Key order usually does not matter**, except inside lists (`- item`), where order is preserved.
 
 *(You will learn `kubectl` and Kubernetes manifest discovery once your first cluster is running in Ignition.)*
@@ -152,12 +152,12 @@ Three quick YAML traps to avoid:
     {
       question: "Why does `PORT: \"8082\"` wrap `8082` in quotes?",
       options: [
-        "Environment variable values must be strings, and unquoted `8082` is parsed as an integer.",
+        "Unquoted `8082` is parsed as an integer; Kubernetes requires env values to be strings, and quoting keeps Compose and Kubernetes consistent.",
         "Docker Compose strips ports without quotes.",
         "YAML only allows numbers inside lists."
       ],
       answer: 0,
-      explanation: "Quoting `\"8082\"` ensures YAML passes a string instead of a number to the container environment."
+      explanation: "YAML reads unquoted 8082 as a number. Compose tolerates that in environment:, but Kubernetes rejects a number in env[].value, so quote it everywhere."
     },
     {
       question: "Where should you save your hands-on exercise files so `git status --short` stays clean?",

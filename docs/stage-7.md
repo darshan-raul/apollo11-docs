@@ -10,6 +10,7 @@ sidebar_label: "Stage 7: Orbital (Scaling)"
 - Repo folder: [`stages/stage7`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the Stage 6 chart, including its observability stack, on the `kind-apollo11` cluster (two workers needed for Step 6). Tear down Stage 6 first. Namespace for this stage's changes: `apollo-airlines-apps`. Step 3 needs [k6](https://grafana.com/docs/k6/latest/) installed.
 - Concepts behind this stage: [Measurement before optimization](./learn/scaling/measurement-baseline) · [Cache-aside](./learn/scaling/cache-aside) · [Horizontal Pod Autoscaling](./learn/scaling/hpa) · [VPA and capacity planning](./learn/scaling/vpa-and-capacity) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling)
+- Operating these tools yourself (break/fix, a new HPA, acting on VPA advice, writing k6 scripts): [Operate: HPA and VPA](./operate/hpa-and-vpa.md) · [Operate: k6 load tests](./operate/k6.md)
 :::
 
 ## Where we left off
@@ -173,9 +174,11 @@ PF_PID=$!; sleep 2
 BASE_URL=http://localhost:18083 EXPECT_CACHE=on \
   k6 run --summary-export optimized-summary.json stages/stage7/k6/search.js
 kill "$PF_PID" 2>/dev/null || true
-jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: .dropped_iterations.count}' \
+jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
   baseline-summary.json optimized-summary.json
 ```
+
+- **Why `// 0`:** k6 only records `dropped_iterations` when it drops something. On a clean run the key is missing, and without the default jq prints `null`.
 
 Then look at one key directly:
 
@@ -237,7 +240,7 @@ kubectl get deploy search -n $NS -o jsonpath='{.spec.template.spec.containers[0]
 - **Why it needs Stage 4's probes too:** new replicas get traffic only once their readiness probe passes. Without that, scaling out would send requests to Pods still starting.
 - **Why it comes after Stage 6:** you can't tune a target you can't see. The Stage 6 dashboards show whether more replicas actually lowered latency, or whether the bottleneck is elsewhere (flight, the database).
 - **Why scale up fast and down slow:** a spike hurts passengers now; extra Pods for five minutes only cost a little. Removing Pods on every dip would cause churn.
-- **Compared with Stage 5:** `apps.search.replicas` in values is now just the starting point. The HPA owns the replica count at runtime.
+- **Compared with Stage 5:** `apps.search.replicas` in values is now the floor the HPA starts from, and the HPA changes the count at runtime. But [`templates/apps/search.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/helm/apollo11/templates/apps/search.yaml) still renders `replicas:`, so every `helm upgrade` (including `apply.sh --skip-build`) puts search back to that floor until the HPA scales it up again. Argo CD avoids this with `ignoreDifferences: /spec/replicas` on `search`. See [Operate: HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset).
 
 ### Step 6: Watch it scale under real load, and where the new Pods land
 
@@ -253,7 +256,7 @@ bash stages/stage7/scripts/scaling-lab.sh run
 1. Verifies at least two `node-role=worker` nodes exist (needed by Stage 4's `DoNotSchedule` topology spread) and that `metrics-server` is returning data.
 2. Saves `search-hpa`'s original target/window in annotations and patches it temporarily to `10%` CPU target and a `30s` scale-down window so a laptop run demonstrates scaling quickly.
 3. Deploys `search-load` (`4` replicas running `wget` loops against `http://search:8083/api/search`) to generate real HTTP load.
-4. Waits for `search` replicas to rise above `minReplicas`, verifying scale-out across workers.
+4. Waits for `search`'s ready replicas to rise above `minReplicas`, then prints the Pods with `-o wide`. It does not assert placement: check the `NODE` column yourself.
 5. Deletes `search-load` and waits for scale-in back to `minReplicas`.
 6. On exit (`cleanup`), restores `search-hpa` and deletes `search-load` (and defensively clears any leftover manual `workload=search:NoSchedule` taint or `apollo11.io/search-pool` label). If killed mid-run: `bash stages/stage7/scripts/scaling-lab.sh cleanup`.
 
@@ -292,6 +295,10 @@ helm template apollo11 $C -f $C/values-staging.yaml --show-only templates/autosc
 # Optional: enable search-vpa directly on dev without reinstalling staging
 bash stages/stage7/scripts/apply.sh --env dev --skip-build --with-vpa
 kubectl get deploy,pods -n kube-system | grep vpa   # vpa-recommender + vpa-updater only
+
+# When finished: remove search-vpa again, or verify.sh --env dev fails
+# "vpa/search-vpa exists in dev (expected disabled)"
+bash stages/stage7/scripts/apply.sh --env dev --skip-build
 ```
 
 ```yaml
@@ -311,7 +318,8 @@ spec:
 
 - **Where the advice appears (staging/prod):** `kubectl describe vpa search-vpa -n apollo-airlines-apps` → `Recommendation` with `Target`, `Lower Bound`, `Upper Bound`. It stays empty until the recommender has collected samples.
 - **Why `Off`:** the HPA scales on *usage ÷ request*. If the VPA also changed the request, every change would move the HPA's ratio, the HPA would add or remove Pods, which changes per-Pod usage, and the two controllers would chase each other.
-- **How advice is used:** a person reads the recommendation and edits the tier in `values.yaml`, then rolls it out through Helm or Argo CD (Stage 5). The change stays reviewed and in Git.
+- **How advice is used:** a person reads the recommendation and changes search's requests in `values.yaml`, then rolls it out through Helm or Argo CD (Stage 5). The change stays reviewed and in Git.
+- **Watch out:** search's requests come from the shared `default` tier, which `flight` also uses, and the values schema only accepts the existing tier names. Editing `tiers.default` resizes both services. [Operate: HPA and VPA, Task 9](./operate/hpa-and-vpa.md#task-9-read-a-vpa-recommendation-and-act-on-it) shows how to test a recommendation on search alone.
 - **Why no admission webhook:** in `Off` mode the VPA never changes Pods, so the bundle installs only the recommender and updater.
 - **Why off in dev:** its controllers cost resources, and a short-lived local cluster has too little history for useful advice.
 - **Compared with Stage 4:** the 100m / 128Mi tiers were chosen by reasoning. The VPA is the first thing in the course that checks them against real usage.
@@ -403,10 +411,12 @@ no distributed request coalescing guarantee.
 | Always `X-Cache: MISS` | `CACHE_ENABLED=false` left over, or Redis unreachable | `kubectl exec -n apollo-airlines-apps deploy/search -- wget -qO- http://127.0.0.1:8083/healthz/ready` |
 | Search shows old seat counts | Cached answer within its 300 s TTL | `kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli ttl search:<from>:<to>:<date>` |
 | k6 setup: no seeded results | `SEARCH_DATE` outside the seeded range | Set `SEARCH_DATE` to a date within the next 30 days |
-| `kubectl get vpa` finds nothing | Dev disables VPA | Use `values-staging.yaml`, or render with `helm template` |
+| `kubectl get vpa` errors with `the server doesn't have a resource type "vpa"` | Dev does not install the VPA CRD | `apply.sh --env dev --skip-build --with-vpa`, or render with `helm template -f values-staging.yaml` |
+| `verify.sh --env dev` fails `vpa/search-vpa exists in dev` | `--with-vpa` left the VPA in place | `bash stages/stage7/scripts/apply.sh --env dev --skip-build` |
+| search drops to the floor after a deploy, then climbs back | `helm upgrade` re-applies `replicas:` from values | Expected with Helm; see [Operate: HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset) |
 | `search-load` or a `workload=search` taint left behind | `scaling-lab.sh` was killed | `bash stages/stage7/scripts/scaling-lab.sh cleanup` |
 
-The [troubleshooting page](./troubleshooting) has more.
+The [troubleshooting page](./troubleshooting) has more. To practise these failures on purpose, see [Operate: HPA and VPA](./operate/hpa-and-vpa.md).
 
 ## What this stage does not solve yet
 

@@ -109,7 +109,15 @@ psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE
 
 **The honest limit of Stage 3 backups:** Notice `pg-backups` lives in the **exact same `apollo-airlines-apps` namespace** and on a `kind` worker node using `local-path`! If someone runs `kubectl delete ns apollo-airlines-apps` or loses that worker node, **both the databases and the `pg-backups` PVC are wiped together.** True disaster recovery requires shipping backups off-cluster (covered in Stage 9's cloud design) and regularly rehearsing a real restore into a clean database.
 
-*(You will trigger a manual `pg-backup` Job and run the full `booking-db-0` data-survival proof in Steps 5–7 of the [Stage 3 walkthrough](../../stage-3).)*
+**A scratch restore is not a disaster restore.** Replaying into `identity_restore_test` proves the dump is readable. Replacing a **lost** live database adds three things:
+
+- Stop the writers.
+- Drop and recreate the database. A new volume runs `init.sql`, so a plain replay fails at `relation "…" already exists`.
+- Measure the rows written after the dump. Those rows are your real RPO.
+
+The full procedure on `booking-db` is [Operate PostgreSQL, Redis and PVCs, Task 3](../../operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place).
+
+*(You will trigger a manual `pg-backup` Job in the Postgres operations section, and run the `identity-db-0` data-survival proof in Step 5, of the [Stage 3 walkthrough](../../stage-3). `verify.sh` runs the same proof on `booking-db-0`.)*
 
 ## Check your understanding
 
