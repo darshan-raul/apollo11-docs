@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage7` — Helm/dev 227/227, Kustomize/dev 216/216)
 - **Prerequisites:** [Stage 6 · Mission Operations](./mission-operations) (Prometheus metrics, Grafana dashboards, OpenTelemetry traces)
-- **Estimated study time:** 3–4 hours (4 chapters + Stage 7 walkthrough)
+- **Estimated study time:** 3.5–4.5 hours (5 chapters + Stage 7 walkthrough)
 - **Architectural shift:** Static 1-replica `search` proxying every query to `flight` → measured load baseline, Redis cache-aside (`X-Cache: HIT/MISS`, 5-minute TTL, graceful degradation), CPU-driven `HorizontalPodAutoscaler` (`search-hpa` backed by `metrics-server`), recommendation-only `VerticalPodAutoscaler` (`search-vpa`, `updateMode: Off`), and live exercise of Stage 4's scheduling placement constraints (`nodeTaintsPolicy: Honor`) during scale-out
 :::
 
@@ -120,6 +120,7 @@ Stage 7 teaches disciplined, measurement-first elasticity: record a load baselin
 | 2 | [Cache-aside](../learn/scaling/cache-aside) | Redis `search:{origin}:{destination}:{date}` keys, 5-minute TTL, `X-Cache` headers, OTel spans, and fail-open degradation | 35 min |
 | 3 | [Horizontal Pod Autoscaling](../learn/scaling/hpa) | `metrics-server`, desired-replica ratio math, `minReplicas`/`maxReplicas`, and stabilization windows | 35 min |
 | 4 | [VPA and capacity](../learn/scaling/vpa-and-capacity) | Why VPA runs in `Off` mode beside CPU HPA, right-sizing requests, and capacity planning across worker nodes | 35 min |
+| 5 | [Node autoscaling and Kubernetes FinOps](../learn/scaling/node-autoscaling-and-finops) | Cluster Autoscaler vs. Karpenter, request-driven cloud waste, CEL `ValidatingAdmissionPolicy`, and expand-and-contract migrations | 25 min |
 
 ## Hands-on walkthrough & lab track
 

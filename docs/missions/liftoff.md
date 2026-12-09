@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage1`, 197/197 verify checks)
 - **Prerequisites:** [Ignition](./ignition) — builds directly on [ReplicaSets](../learn/cluster/replicasets) and [Deployments](../learn/cluster/deployments)
-- **Estimated study time:** 3.5–4.5 hours for the 6 chapters and the Stage 1 walkthrough, plus 3–5 hours for the flight deck tools and break-fix challenges
+- **Estimated study time:** 4–5 hours for the 7 chapters and the Stage 1 walkthrough, plus 3–5 hours for the flight deck tools and break-fix challenges
 - **Architectural shift:** One bare BusyBox Pod → all 10 Apollo Airlines workloads running in the `apollo-airlines` namespace as Deployments, ClusterIP Services, ConfigMaps, Secrets, ServiceAccounts, and bounded init Jobs
 :::
 
@@ -115,8 +115,9 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 | 2 | [ConfigMaps and Secrets](../learn/workloads/configmaps-and-secrets) | Separate runtime URLs from credentials, `$(VAR)` order, and why Pods need a restart | 20 min |
 | 3 | [Namespaces and workload identity](../learn/workloads/workload-identity-and-namespaces) | Namespace boundaries and why Apollo disables default API tokens on all 13 ServiceAccounts | 15 min |
 | 4 | [Jobs and initialization](../learn/workloads/jobs-and-initialization) | Run finite DB seeding once (`ON_ERROR_STOP=1`) and trigger a bounded Job failure | 20 min |
-| 5 | [Rollouts and rollback](../learn/workloads/rollouts-and-rollback) | What triggers a rollout vs. what does not, history, and `kubectl rollout undo` | 20 min |
-| 6 | [Ephemeral state](../learn/workloads/ephemeral-state) | Delete `booking-db` and watch `emptyDir` wipe all tables even as it shows `1/1 Running` | 20 min |
+| 5 | [DaemonSets, CronJobs, and native sidecars](../learn/workloads/daemonsets-cronjobs-and-sidecars) | Node-per-Pod agents, scheduled Jobs (`concurrencyPolicy`), and `initContainers` with `restartPolicy: Always` | 25 min |
+| 6 | [Rollouts and rollback](../learn/workloads/rollouts-and-rollback) | What triggers a rollout vs. what does not, history, and `kubectl rollout undo` | 20 min |
+| 7 | [Ephemeral state](../learn/workloads/ephemeral-state) | Delete `booking-db` and watch `emptyDir` wipe all tables even as it shows `1/1 Running` | 20 min |
 
 ## Hands-on walkthrough & lab track
 

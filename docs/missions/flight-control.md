@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage4`; `verify.sh` has 165 checks, last recorded live run 149/149 before checks were added, see [status](../status))
 - **Prerequisites:** [Stage 3 · Mission Data](./mission-data) (StatefulSets, PVCs, Envoy Gateway + MetalLB stack)
-- **Estimated study time:** 4–5 hours (6 chapters + Stage 4 walkthrough)
+- **Estimated study time:** 4.5–5.5 hours (7 chapters + Stage 4 walkthrough)
 - **Architectural shift:** Best-effort Pods with abrupt `SIGTERM` termination → production-hardened workloads with startup/liveness/readiness probes, `preStop` drains, Guaranteed QoS (`requests == limits`), `LimitRange`/`ResourceQuota`, `PriorityClass`, placement rules, and `PodDisruptionBudget`s
 :::
 
@@ -115,6 +115,7 @@ Worse, without resource bounds or placement policy, a noisy workload can starve 
 | 4 | [Scheduling](../learn/reliability/scheduling) | How `kube-scheduler` filters & scores, node taints/tolerations, and `nodeAffinity` | 20 min |
 | 5 | [Priority and spreading](../learn/reliability/priority-and-spreading) | `PriorityClass` preemption and spreading replicas across workers (`topologySpreadConstraints`) | 20 min |
 | 6 | [Disruption budgets](../learn/reliability/disruption-budgets) | Protect `booking` and `frontend` during `kubectl drain` with `PodDisruptionBudget`s | 15 min |
+| 7 | [Debugging distroless containers and nodes](../learn/reliability/distroless-debugging) | Inspect shell-less production Pods and crashing workloads with `kubectl debug` (`--target`, `--copy-to`, `node/`) | 25 min |
 
 ## Hands-on walkthrough & lab track
 

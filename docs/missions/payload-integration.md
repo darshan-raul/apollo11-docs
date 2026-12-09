@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage5` — Helm/dev 174/174, Kustomize/dev 163/163, optional Argo CD 74/74)
 - **Prerequisites:** [Stage 4 · Flight Control](./flight-control) (probes, QoS, PDBs, StatefulSets, Envoy Gateway)
-- **Estimated study time:** 3.5–4.5 hours (5 chapters + Stage 5 walkthrough)
+- **Estimated study time:** 4–5 hours (6 chapters + Stage 5 walkthrough)
 - **Architectural shift:** Hand-applied raw YAML directories → a versioned Helm chart (`values-dev/staging/prod.yaml`), Kustomize `overlays/base/` + environment overlays, GitHub Actions CI publishing non-root images to GHCR, and optional Argo CD continuous GitOps reconciliation
 :::
 
@@ -122,7 +122,8 @@ Stage 5 does not change Apollo Airlines' application behavior. Instead, it wraps
 | 2 | [Kustomize comparison](../learn/delivery/kustomize-comparison) | Patch-driven `overlays/base/` + `overlays/{dev,staging,prod}/` without Go templates, and `compare-lab.sh` | 30 min |
 | 3 | [CI and image delivery](../learn/delivery/ci-and-image-delivery) | CI validation, Trivy scanning, numeric non-root UIDs, and immutable `sha-<commit>` GHCR tags | 20 min |
 | 4 | [GitOps and ownership](../learn/delivery/gitops-and-ownership) | Pull-based reconciliation with Argo CD (`OutOfSync` vs. `Degraded`) and self-healing manual `kubectl` drift | 20 min |
-| 5 | [Promotion and rollback](../learn/delivery/promotion-and-rollback) | Promote immutable tags across `dev` → `staging` → `prod`, `helm rollback`, and database rollback limits | 20 min |
+| 5 | [CRDs, operators, and finalizers](../learn/delivery/crds-operators-and-finalizers) | How CRDs extend the API, `ownerReferences`, and safely diagnosing stuck `Terminating` namespaces | 25 min |
+| 6 | [Promotion and rollback](../learn/delivery/promotion-and-rollback) | Promote immutable tags across `dev` → `staging` → `prod`, `helm rollback`, and database rollback limits | 20 min |
 
 ## Hands-on walkthrough & lab track
 

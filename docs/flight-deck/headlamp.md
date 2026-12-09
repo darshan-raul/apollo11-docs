@@ -265,4 +265,4 @@ Whichever `current-context` is set in `~/.kube/config` (`kind-apollo11`), becaus
 
 </details>
 
-**Next:** test yourself on hidden faults in [Debug broken workloads](../operate/debugging-workloads.md), then return to [Stage 1: Clean up](../stage-1#clean-up) and continue to [Stage 2: Guidance](../stage-2).
+**Next:** test yourself on hidden faults in [Debug broken workloads](../operate/debugging-workloads.md), then return to [Stage 1: Clean up](../stage-1#clean-up) and continue to [Stage 2: Guidance briefing](../missions/guidance).

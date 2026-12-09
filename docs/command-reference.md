@@ -871,4 +871,14 @@ kubectl cordon <node>; kubectl uncordon <node>
 
 # Gateway API conditions
 kubectl get httproute <name> -n <ns> -o jsonpath='{range .status.parents[0].conditions[*]}{.type}={.status}({.reason}) {end}{"\n"}'
+
+# Diagnose a namespace stuck in Terminating (inspect conditions & remaining CRs before touching finalizers)
+kubectl get ns <ns> -o jsonpath='{.status.conditions}{"\n"}'
+kubectl api-resources --verbs=list --namespaced -o name | xargs -n 1 kubectl get --show-kind --ignore-not-found -n <ns>
+
+# Control plane, etcd snapshots, and pre-upgrade deprecated API audit
+docker exec <control-plane-node> kubeadm certs check-expiration
+kubectl -n kube-system exec <etcd-pod> -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot save /var/lib/etcd/snapshot.db
+kubectl -n kube-system exec <etcd-pod> -- etcdutl snapshot status /var/lib/etcd/snapshot.db --write-out=table
+kubectl get --raw /metrics | grep '^apiserver_requested_deprecated_apis'
 ```

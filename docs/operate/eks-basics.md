@@ -249,4 +249,4 @@ A controller-created resource still holds network interfaces or security-group r
 It can match resources that another person or cluster created. Audits may use it as a hint, but deletion must be scoped by tags or state that prove ownership.
 </details>
 
-**Next:** [Stage 9 plan](../stage-9).
+**Next:** [Operate: Control plane, etcd, and upgrades](./control-plane-and-upgrades) or return to the [Stage 9 plan](../stage-9).

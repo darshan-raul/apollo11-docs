@@ -441,4 +441,4 @@ To reclaim disk later: `docker system df` shows usage; `docker compose down --rm
 
 **Operate it yourself:** [Operate Docker and Compose](./operate/docker-and-compose.md) drills the day-two loop this walkthrough only shows once: render config, change and roll one service, read healthcheck history, use profiles, watch the build cache, reclaim disk, and six unscripted challenges.
 
-**Next:** [Ignition](./ignition) builds a three-node Kubernetes cluster and runs the first Pod.
+**Next:** [Ignition · First Cluster briefing](./missions/ignition) introduces Kubernetes and walks through building a three-node cluster and running the first Pod.

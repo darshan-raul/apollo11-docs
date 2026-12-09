@@ -9,7 +9,7 @@ sidebar_label: "Stage 4: Flight Control (Reliability)"
 :::info[Page type · stage walkthrough]
 - Repo folder: [`stages/stage4`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage4) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: [Stage 3](./stage-3) (StatefulSets, PVCs, Envoy Gateway on MetalLB). Namespaces: `apollo-airlines-apps` and `apollo-airlines-ui`.
-- Concepts behind this stage: [Probes](./learn/reliability/probes) · [Termination and draining](./learn/reliability/termination-and-draining) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling) · [Priority and spreading](./learn/reliability/priority-and-spreading) · [Disruption budgets](./learn/reliability/disruption-budgets)
+- Concepts behind this stage: [Probes](./learn/reliability/probes) · [Termination and draining](./learn/reliability/termination-and-draining) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling) · [Priority and spreading](./learn/reliability/priority-and-spreading) · [Disruption budgets](./learn/reliability/disruption-budgets) · [Debugging distroless containers](./learn/reliability/distroless-debugging)
 :::
 
 ## Where we left off
@@ -479,4 +479,4 @@ kubectl get priorityclass | grep apollo || echo "PriorityClasses removed"
 - How `PriorityClass`, `tolerations`, `nodeAffinity`, and `topologySpreadConstraints` (`nodeTaintsPolicy: Honor`) place `booking` and `search`.
 - Which disruptions a PDB blocks, and which it never sees.
 
-**Next:** [Stage 5: Payload Integration](./stage-5) replaces 55 hand-applied YAML files with a versioned Helm chart, environment overlays and GitOps.
+**Next:** [Stage 5: Payload Integration briefing](./missions/payload-integration) replaces 55 hand-applied YAML files with a versioned Helm chart, environment overlays and GitOps.

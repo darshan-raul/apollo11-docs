@@ -665,4 +665,4 @@ kubectl get ns | grep apollo                                 # nothing
 - How `traceparent` keeps one booking in one trace, and what happens when one hop drops it.
 - Which signal answers "since when", which "where", and which "why".
 
-**Next:** [Stage 7: Orbital Maneuvering](./stage-7) uses these measurements to add a cache and autoscaling, and to prove whether they help.
+**Next:** [Stage 7: Orbital Maneuvering briefing](./missions/orbital-maneuvering) uses these measurements to add a cache and autoscaling, and to prove whether they help.

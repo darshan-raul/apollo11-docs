@@ -157,4 +157,4 @@ When you are ready to run the 14-minute normal-policy Gateway load curve (`stage
   ]}
 />
 
-**Next:** Put caching, k6, and live HPA scaling together in the [Stage 7 walkthrough](../../stage-7).
+**Next:** Connect Pod autoscaling to Cluster Autoscaler, Karpenter, and Kubernetes FinOps in [Node autoscaling and Kubernetes FinOps](./node-autoscaling-and-finops).

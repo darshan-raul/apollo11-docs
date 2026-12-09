@@ -403,3 +403,5 @@ Put this mental model to the test in the hands-on [Core Capstone](../../capstone
 - [Kubernetes Documentation: Pod Lifecycle & Termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)
 - [Gateway API Specification](https://gateway-api.sigs.k8s.io/)
 - [W3C Trace Context Specification](https://www.w3.org/TR/trace-context/)
+
+**Next:** Run the finished platform end-to-end in [Core Capstone](../../capstone), then test yourself cold in [Capstone Incident Drill](../../capstone-incident).

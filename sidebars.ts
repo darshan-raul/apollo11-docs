@@ -52,7 +52,6 @@ const sidebars: SidebarsConfig = {
         'learn/workloads/rollouts-and-rollback',
         'learn/workloads/ephemeral-state',
         {type: 'doc', id: 'stage-1', label: 'Stage 1 walkthrough'},
-        {type: 'category', label: 'Operate: kubectl & debugging', collapsed: true, items: ['operate/kubectl-from-blank', 'operate/debugging-workloads', 'operate/k9s-and-headlamp']},
         {
           type: 'category', label: 'Flight deck: kubectl, contexts, k9s, Headlamp', collapsed: true,
           items: [
@@ -62,6 +61,7 @@ const sidebars: SidebarsConfig = {
             'flight-deck/headlamp',
           ],
         },
+        {type: 'category', label: 'Operate: kubectl & debugging', collapsed: true, items: ['operate/kubectl-from-blank', 'operate/debugging-workloads', 'operate/k9s-and-headlamp']},
       ],
     },
     {

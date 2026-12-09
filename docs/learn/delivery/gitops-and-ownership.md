@@ -454,4 +454,4 @@ kubectl get deploy booking -n apollo-airlines-dev-apps -o jsonpath='{.spec.repli
 
 **Practise it:** [Operate Argo CD](../../operate/argocd.md) has the login, drift, Git delivery, rollback and break/fix drills (`Degraded`, `ComparisonError`, AppProject denial) as runnable tasks.
 
-Next: [Promotion and rollback](./promotion-and-rollback) covers moving tested builds from `dev` → `staging` → `prod` and why `helm rollback` cannot undo database migrations.
+Next: [CRDs, operators, and finalizers](./crds-operators-and-finalizers) explains how `Application` and `HTTPRoute` extend the Kubernetes API and why finalizers can block namespace deletion.

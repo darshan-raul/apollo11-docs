@@ -138,4 +138,4 @@ kubectl delete job fail-demo -n apollo-airlines
 
 To write a Job and a CronJob from empty files, run a CronJob on demand with `kubectl create job --from=cronjob/…` and suspend it, see [Write and change workloads with kubectl, Task 3](../../operate/kubectl-from-blank.md#task-3-a-job-and-a-cronjob-from-scratch).
 
-Next: [Rollouts and rollback](./rollouts-and-rollback) covers operating live updates and rollbacks across `apollo-airlines`.
+Next: [DaemonSets, CronJobs, and native sidecars](./daemonsets-cronjobs-and-sidecars) covers node-level agents, scheduled Jobs, and `initContainers` with `restartPolicy: Always`.

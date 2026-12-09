@@ -426,4 +426,4 @@ kubectl get pods                                                # No resources f
 
 **Operate it yourself:** [Operate kind clusters](./operate/kind-operations.md) covers image loading, versions, log export, lost contexts and writing your own kind config, with break-and-fix drills.
 
-**Next:** [Stage 1: Liftoff](./stage-1) wraps this Pod in a Deployment, so a deleted Pod comes back, and moves all of Apollo onto the cluster.
+**Next:** [Stage 1: Liftoff briefing](./missions/liftoff) wraps this Pod in a Deployment, so a deleted Pod comes back, and moves all of Apollo onto the cluster.

@@ -525,4 +525,4 @@ The kind cluster stays. Stage 3 installs its own copy of the same MetalLB + Envo
 - Why Gateway API splits the edge into GatewayClass, Gateway and HTTPRoute, and which object to fix for `Accepted=False` vs `ResolvedRefs=False`.
 - What `curl -k` does not prove.
 
-**Next:** [Stage 3: Mission Data](./stage-3) keeps this edge and gives the databases storage that outlives their Pods.
+**Next:** [Stage 3: Mission Data briefing](./missions/mission-data) keeps this edge and gives the databases storage that outlives their Pods.

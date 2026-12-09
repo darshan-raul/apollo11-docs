@@ -525,4 +525,4 @@ Teardown deletes the data. That is intended: the next stage starts from its own 
 - What a headless Service returns, and why the apps still use the normal one.
 - Why node-local storage pins a database Pod to one node when you `cordon` it.
 
-**Next:** [Stage 4: Flight Control](./stage-4) teaches the kubelet to tell "starting" from "stuck" and explains resource reservations and disruption controls. The databases still have one member and node-local storage.
+**Next:** [Stage 4: Flight Control briefing](./missions/flight-control) teaches the kubelet to tell "starting" from "stuck" and explains resource reservations and disruption controls. The databases still have one member and node-local storage.

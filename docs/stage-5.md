@@ -9,7 +9,7 @@ sidebar_label: "Stage 5: Payload (Delivery)"
 :::info[Page type · stage walkthrough]
 - Repo folder: [`stages/stage5`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage5) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root. Needs `helm` on your PATH.
 - Builds on: [Stage 4](./stage-4). The workloads are the same; only the way they are delivered changes. Namespaces: `apollo-airlines-apps`, `apollo-airlines-ui` (Argo CD adds `-dev-`, `-staging-` and `-prod-` pairs).
-- Concepts behind this stage: [Rendering and Helm](./learn/delivery/rendering-and-helm) · [Kustomize and overlays](./learn/delivery/kustomize-comparison) · [CI and image delivery](./learn/delivery/ci-and-image-delivery) · [GitOps and ownership](./learn/delivery/gitops-and-ownership) · [Promotion and rollback](./learn/delivery/promotion-and-rollback)
+- Concepts behind this stage: [Rendering and Helm](./learn/delivery/rendering-and-helm) · [Kustomize and overlays](./learn/delivery/kustomize-comparison) · [CI and image delivery](./learn/delivery/ci-and-image-delivery) · [GitOps and ownership](./learn/delivery/gitops-and-ownership) · [CRDs, operators, and finalizers](./learn/delivery/crds-operators-and-finalizers) · [Promotion and rollback](./learn/delivery/promotion-and-rollback)
 - Operate it yourself (tasks, break/fix drills): [Helm](./operate/helm.md) · [Kustomize](./operate/kustomize.md) · [GitHub Actions](./operate/github-actions.md) · [Argo CD](./operate/argocd.md)
 :::
 
@@ -483,4 +483,4 @@ kubectl get ns | grep -E 'apollo|argocd' || echo "clean"
 - Why two installers must not own the same objects.
 - How Argo CD undoes a `kubectl scale`, why prod waits for a person, and where a lasting change has to be made.
 
-**Next:** [Stage 6: Mission Operations](./stage-6) adds metrics, logs and traces, so "healthy" can mean more than "ready".
+**Next:** [Stage 6: Mission Operations briefing](./missions/mission-operations) adds metrics, logs and traces, so "healthy" can mean more than "ready".

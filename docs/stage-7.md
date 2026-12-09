@@ -9,7 +9,7 @@ sidebar_label: "Stage 7: Orbital (Scaling)"
 :::info[Page type · stage walkthrough]
 - Repo folder: [`stages/stage7`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the Stage 6 chart, including its observability stack, on the `kind-apollo11` cluster (two workers needed for Step 6). Tear down Stage 6 first. Namespace for this stage's changes: `apollo-airlines-apps`. Step 3 needs [k6](https://grafana.com/docs/k6/latest/) installed.
-- Concepts behind this stage: [Measurement before optimization](./learn/scaling/measurement-baseline) · [Cache-aside](./learn/scaling/cache-aside) · [Horizontal Pod Autoscaling](./learn/scaling/hpa) · [VPA and capacity planning](./learn/scaling/vpa-and-capacity) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling)
+- Concepts behind this stage: [Measurement before optimization](./learn/scaling/measurement-baseline) · [Cache-aside](./learn/scaling/cache-aside) · [Horizontal Pod Autoscaling](./learn/scaling/hpa) · [VPA and capacity planning](./learn/scaling/vpa-and-capacity) · [Node autoscaling and FinOps](./learn/scaling/node-autoscaling-and-finops) · [Requests, limits and pressure](./learn/reliability/requests-limits-and-pressure) · [Scheduling and placement](./learn/reliability/scheduling)
 - Operating these tools yourself (break/fix, a new HPA, acting on VPA advice, writing k6 scripts): [Operate: HPA and VPA](./operate/hpa-and-vpa.md) · [Operate: k6 load tests](./operate/k6.md)
 :::
 
@@ -481,4 +481,4 @@ kubectl get ns | grep apollo                          # nothing
 - The difference between a taint, a toleration, preferred affinity and topology spread.
 - Why the VPA runs in `Off` mode next to a CPU-based HPA.
 
-**Next:** this completes the supported local path. The [Capstone](./capstone) puts Stages 1–7 together; [Stage 8: Command Module](./stage-8) (planned) is where security hardening begins.
+**Next:** this completes the supported local path. Trace one booking end to end in [Capstone: Follow a Booking](./learn/capstone/a-booking-through-kubernetes) and [Core Capstone](./capstone), then test yourself in [Capstone Incident Drill](./capstone-incident); [Stage 8: Command Module briefing](./missions/command-module) (planned) is where security hardening begins.

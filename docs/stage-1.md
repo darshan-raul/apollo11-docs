@@ -9,7 +9,7 @@ sidebar_label: "Stage 1: Liftoff (Workloads)"
 :::info[Page type · stage walkthrough]
 - Repo folder: [`stages/stage1`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition). Namespace: `apollo-airlines`.
-- Concepts behind this stage: [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Services and readiness](./learn/workloads/services-and-readiness) · [ConfigMaps and Secrets](./learn/workloads/configmaps-and-secrets) · [Namespaces and workload identity](./learn/workloads/workload-identity-and-namespaces) · [Jobs and initialization](./learn/workloads/jobs-and-initialization) · [Rollouts and rollback](./learn/workloads/rollouts-and-rollback) · [Ephemeral state](./learn/workloads/ephemeral-state)
+- Concepts behind this stage: [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Services and readiness](./learn/workloads/services-and-readiness) · [ConfigMaps and Secrets](./learn/workloads/configmaps-and-secrets) · [Namespaces and workload identity](./learn/workloads/workload-identity-and-namespaces) · [Jobs and initialization](./learn/workloads/jobs-and-initialization) · [DaemonSets, CronJobs, and native sidecars](./learn/workloads/daemonsets-cronjobs-and-sidecars) · [Rollouts and rollback](./learn/workloads/rollouts-and-rollback) · [Ephemeral state](./learn/workloads/ephemeral-state)
 :::
 
 ## Where we left off
@@ -402,4 +402,4 @@ The kind cluster stays for Stage 2.
 - Why config and secrets are separate objects, and what a Secret does *not* protect.
 - Why booking's data disappears when its database Pod is replaced.
 
-**Next:** if you skipped it, take the [flight deck](./flight-deck/kubectl-zero-to-hero) first. Then [Stage 2: Guidance](./stage-2) takes these `ClusterIP` Services through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.
+**Next:** if you skipped it, take the [flight deck](./flight-deck/kubectl-zero-to-hero) first. Then [Stage 2: Guidance briefing](./missions/guidance) introduces how these `ClusterIP` Services connect through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.

@@ -156,4 +156,4 @@ A worked break-and-fix version (scale `booking` to 1, watch the drain retry, rea
   ]}
 />
 
-Now complete the full [Stage 4 walkthrough](../../stage-4) (including `learner-work/stage4/`, the live Eviction API `429` test, and the 5 blind faults in `fault-drill.sh`), then move to [Stage 5 · Payload Integration](../../missions/payload-integration).
+Next: learn how to inspect production containers that have no shell or `curl` in [Debugging distroless containers and nodes](./distroless-debugging), then complete the full [Stage 4 walkthrough](../../stage-4) (including `learner-work/stage4/`, the live Eviction API `429` test, and the 5 blind faults in `fault-drill.sh`).

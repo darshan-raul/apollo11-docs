@@ -99,7 +99,10 @@ Marking a node unschedulable (`kubectl cordon`, `spec.unschedulable: true`, plus
 The internal DNS server running in the cluster that automatically resolves Service names to virtual ClusterIPs (e.g. `booking.apollo-airlines-apps.svc.cluster.local`). *(Introduced in [Stage 2](./stage-2))*
 
 #### CRD (Custom Resource Definition)
-An extension mechanism that lets developers define custom API resource types in Kubernetes beyond built-in objects like Pods and Deployments. *(Introduced in [Stage 6](./stage-6) with ServiceMonitors; expanded in [Stage 11](./stage-11))*
+An extension mechanism that lets developers define custom API resource types in Kubernetes beyond built-in objects like Pods and Deployments. *(Introduced in [Stage 5](./learn/delivery/crds-operators-and-finalizers) and [Stage 6](./stage-6) with ServiceMonitors; expanded in [Stage 11](./stage-11))*
+
+#### `CronJob`
+A `batch/v1` Kubernetes object that spawns finite `Job` objects on a recurring cron schedule, governed by `concurrencyPolicy` (`Allow`, `Forbid`, `Replace`), `startingDeadlineSeconds`, and history limits. *(Covered in [DaemonSets, CronJobs, and native sidecars](./learn/workloads/daemonsets-cronjobs-and-sidecars) and [Stage 3](./stage-3))*
 
 #### CreateContainerConfigError
 Waiting reason when a referenced ConfigMap/Secret/key is missing; the container never starts, so there are no logs. Diagnose with `kubectl events --for pod/<pod>`. *(Introduced in [Stage 1](./stage-1))*
@@ -160,6 +163,9 @@ The share of requests an SLO allows to fail over its window: Apollo's 99.5% book
 #### `etcd`
 The consistent, distributed key-value store used as Kubernetes' backing database for all cluster state and metadata. *(Introduced in [Ignition](./ignition))*
 
+#### `etcdctl` / `etcdutl`
+CLI utilities used to inspect `etcd` member health (`etcdctl endpoint health`), take consistent cluster state snapshots (`etcdctl snapshot save`), and verify or restore snapshots offline (`etcdutl snapshot status` / `restore`). *(Covered in [Operate: Control plane, etcd, and upgrades](./operate/control-plane-and-upgrades))*
+
 #### Eviction API
 An API endpoint used by administrators or controllers (`kubectl drain`, Karpenter) to voluntarily terminate Pods in an orderly fashion while respecting `PodDisruptionBudgets`. *(Introduced in [Stage 4](./stage-4))*
 
@@ -181,6 +187,9 @@ A kind config field that forwards host ports into a node container when the clus
 
 #### Falco (`modern_ebpf`)
 A cloud-native runtime security `DaemonSet` that reads Linux kernel syscall tracepoints via eBPF ring buffers (`modern_ebpf`, requiring no kernel module) to emit alerts on unexpected file writes, shell spawns, or privilege escalations—detecting actions asynchronously without blocking syscalls. *(Introduced in [Stage 10](./stage-10))*
+
+#### Finalizer
+A string entry in `metadata.finalizers` that pauses deletion after `metadata.deletionTimestamp` is set until the owning controller finishes external or cross-namespace cleanup and removes the finalizer; if the controller is deleted first, objects and namespaces stall in `Terminating`. *(Covered in [CRDs, operators, and finalizers](./learn/delivery/crds-operators-and-finalizers))*
 
 ---
 
@@ -557,6 +566,9 @@ A `BackupStorageLocation` tells Velero where to write backups (an object-store b
 
 #### Vertical Pod Autoscaler (VPA)
 A controller split into `recommender`, `updater`, and `admission-controller` that analyzes Pod CPU/memory history and recommends or applies updated requests/limits (`updateMode: Off` vs. `Auto`/`Recreate`/`Initial`). Apollo runs `search-vpa` in **`Off` mode** outside dev so advisory recommendations never fight `search-hpa`'s CPU scaling loop. See [Operate HPA and VPA](./operate/hpa-and-vpa.md). *(Introduced in [Stage 7](./stage-7))*
+
+#### `ValidatingAdmissionPolicy`
+A built-in Kubernetes admission control resource (GA in 1.30) that evaluates **CEL** expressions directly inside `kube-apiserver` to enforce guardrails—such as requiring CPU/memory `requests`—without deploying an external webhook server. *(Covered in [Node autoscaling and Kubernetes FinOps](./learn/scaling/node-autoscaling-and-finops))*
 
 #### VolumeClaimTemplate
 A template embedded in a StatefulSet manifest that automatically generates a unique, persistent PVC for each ordinal replica. *(Introduced in [Stage 3](./stage-3))*

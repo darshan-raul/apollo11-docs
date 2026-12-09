@@ -172,4 +172,4 @@ kubectl get pod "$BOOKING_POD" -n apollo-airlines-apps
   ]}
 />
 
-**Next chapter:** [Requests, limits, and pressure](./requests-limits-and-pressure)
+**Next:** Put all Stage 4 reliability controls together in the [Stage 4 walkthrough](../../stage-4).

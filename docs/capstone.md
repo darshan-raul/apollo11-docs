@@ -184,4 +184,4 @@ kubectl get namespace apollo-airlines-apps apollo-airlines-ui apollo-observabili
 - What the PVCs protect against, and the three things that would still lose the data.
 - Why this platform is production-*shaped* but not production-ready, using at least four rows of the controls table.
 
-**Next:** [Stage 8: Command Module](./stage-8) (planned) adds security, and [Stage 9](./stage-9) (planned) moves to the cloud.
+**Next:** prove you can diagnose live faults cold in [Capstone Incident Drill](./capstone-incident), then explore [Stage 8: Command Module](./missions/command-module) (planned) for security and [Stage 9](./missions/lunar-orbit) (planned) for cloud deployment.
