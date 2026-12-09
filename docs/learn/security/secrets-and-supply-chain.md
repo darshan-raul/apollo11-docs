@@ -26,6 +26,52 @@ kubectl --context kind-apollo11 -n apollo-airlines-apps get secret apollo-airlin
 
 Stage 8 stores real secrets in **HashiCorp Vault** (access control, audit trail, rotation) and runs **External Secrets Operator (ESO)** inside Kubernetes to sync Vault entries into standard `Secret` objects. Workloads still read standard Kubernetes Secrets without embedding Vault client logic in every app.
 
+### The ESO object model
+
+| Object | Owns | Apollo example (planned) |
+|---|---|---|
+| `SecretStore` / `ClusterSecretStore` | *How to reach* a backend: Vault address, KV mount, auth method | One `ClusterSecretStore/vault` using Vault's Kubernetes auth |
+| `ExternalSecret` | *What to fetch* and *which K8s Secret to write*, plus `refreshInterval` | `ExternalSecret/apollo-airlines-secrets` in `apollo-airlines-apps` |
+| Generated `Secret` | The ordinary Secret Pods consume | `apollo-airlines-secrets` (same name the chart uses today) |
+
+```yaml
+# Planned / Illustrative — not yet in Apollo11
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata: { name: vault }
+spec:
+  provider:
+    vault:
+      server: http://vault.vault.svc:8200
+      path: apollo            # KV v2 mount
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: apollo-eso    # Vault role bound to ESO's ServiceAccount
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata: { name: apollo-airlines-secrets, namespace: apollo-airlines-apps }
+spec:
+  refreshInterval: 1m
+  secretStoreRef: { kind: ClusterSecretStore, name: vault }
+  target: { name: apollo-airlines-secrets, creationPolicy: Owner }
+  data:
+    - secretKey: JWT_SECRET
+      remoteRef: { key: apollo/jwt, property: secret }
+```
+
+- **Vault Kubernetes auth in one line:** ESO presents its ServiceAccount token. Vault validates it with the cluster's TokenReview API, maps `(namespace, serviceaccount)` to a Vault **role**, and the role's **policy** decides which paths it may read. Nothing long-lived is stored in the cluster.
+- **Reading state:** `kubectl get externalsecret -n apollo-airlines-apps` shows `STATUS SecretSynced` and `READY True`. `kubectl describe` shows the last sync error. `kubectl get clustersecretstore vault` must be `Valid`.
+
+| Failure | What you see | What keeps working |
+|---|---|---|
+| Vault down or sealed | `SecretSyncedError`; store not `Valid` | The last synced K8s `Secret` stays, and Pods keep running. Only *rotation* stops |
+| Wrong `remoteRef` path or property | `SecretSyncedError` naming the key | Same as above |
+| Vault role or policy denies the path | `permission denied` in `describe` | Same as above |
+| `creationPolicy: Owner` and the `ExternalSecret` is deleted | The generated Secret is garbage-collected, and new Pods fail with `CreateContainerConfigError` | Running Pods keep their env until restarted |
+
 ## Delivery is not restart
 
 Rotating a secret in Vault and having ESO update the Kubernetes `Secret` does **not** update running applications injected via `env` (`secretKeyRef`). `kubelet` resolves environment variables **once when a container starts**; running processes never see a rotated env var until a new Pod is created.
@@ -70,6 +116,34 @@ cosign verify \
   ghcr.io/darshan-raul/apollo11/stage7/booking@sha256:<digest>
 # Today this prints "Error: no signatures found": Apollo CI scans with Trivy but does not sign yet.
 ```
+
+### Operating the supply-chain tools
+
+**Trivy (runnable today).** Build the Stage 7 images first with `bash stages/stage7/scripts/build-images.sh --skip-load`, then:
+
+```bash
+trivy image --severity HIGH,CRITICAL apollo11/booking:latest     # table: Library | Vulnerability | Severity | Installed | Fixed
+trivy image --severity HIGH,CRITICAL apollo11/identity:latest    # python:slim base: compare the count with alpine-based booking
+trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed apollo11/booking:latest; echo "gate exit=$?"
+trivy config stages/stage7/helm/apollo11                         # misconfigurations: expect findings for missing securityContext
+```
+
+- **`--exit-code 1`** turns a report into a gate: CI fails only when matching findings exist. `--ignore-unfixed` keeps the gate actionable, because nobody can fix a CVE that has no fix yet.
+- **`.trivyignore`** lists accepted CVE IDs, one per line. Every entry is a risk acceptance, so add a comment and a review date.
+- **`trivy config`** scans manifests and charts, not images. Its findings on the Stage 7 chart preview what Stage 8's hardening must fix.
+
+**Cosign (planned).**
+
+| Concept | Why it matters |
+|---|---|
+| Sign the **digest**, deploy the digest | A tag can be re-pointed after signing. `image@sha256:...` cannot |
+| Key pair (`cosign generate-key-pair`; `sign --key`; `verify --key cosign.pub`) | Simple; you guard and rotate the private key |
+| Keyless (`cosign sign` in CI with an OIDC identity; Fulcio short-lived cert + Rekor transparency log) | No long-lived key. `verify` checks the signer's identity (`--certificate-identity`, `--certificate-oidc-issuer`) |
+| Admission check (Kyverno `verifyImages`) | The cluster refuses unsigned images, so a manual `kubectl set image` cannot bypass CI |
+
+:::caution[Unverified]
+Commands above follow upstream Trivy and Cosign usage. Image names match `build-images.sh` defaults (`apollo11/<svc>:latest`). Scan output depends on the current vulnerability database, so your counts will differ.
+:::
 
 :::tip[Operate it: standalone labs]
 - [Operate: Vault, External Secrets and Reloader](../../operate/secrets-vault-eso): sync a Vault secret with ESO, break and recover the sync, prove that `env` does not rotate, and let Reloader roll the Deployment (throwaway `apollo11-secrets` cluster).

@@ -190,6 +190,25 @@ kubectl apply -f stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml
 kubectl get svc traefik -n kube-system                                 # EXTERNAL-IP returns (172.18.0.50)
 ```
 
+### Which node is answering for the IP?
+
+The controller's `IPAllocated` event says *which address*; the speaker that won the L2 election adds a `nodeAssigned` event saying *which node* answers ARP for it:
+
+```bash
+kubectl get events -n kube-system --field-selector involvedObject.name=traefik
+```
+
+```text
+Normal  IPAllocated   Assigned IP ["172.18.0.50"]
+Normal  nodeAssigned  announcing from node "apollo11-worker" with protocol "layer2"
+```
+
+- All traffic for the IP enters through that node; if it fails, another speaker takes over and the event moves.
+- An address can be **assigned but unreachable**: MetalLB does not check that the pool belongs to the kind subnet. Compare the pool with `docker network inspect kind -f '{{(index .IPAM.Config 0).Subnet}}'`.
+- `kubectl apply --dry-run=server -f 01-ip-pool.yaml` runs MetalLB's validating webhook, so a malformed or overlapping pool is rejected before anything changes.
+
+Pinning a Service to a chosen address, checking ARP from a node, MetalLB upgrade/uninstall, and a missing-`L2Advertisement` drill are in [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services.md#task-2-pool-exhaustion-and-requesting-a-specific-ip). *(Event wording follows MetalLB v0.14 upstream; unverified on the lab.)*
+
 ## What MetalLB L2 does NOT do
 
 - **No Layer 7 routing or TLS:** `type: LoadBalancer` only delivers TCP packets on an IP—you still need Traefik or Envoy Gateway for hostnames and HTTPS.

@@ -11,6 +11,7 @@ description: "Separate persistence, availability, replication, and backups, insp
 - Separate four terms people mix up: **persistence**, **availability**, **replication**, and **tested backups**.
 - Define **RPO** (how much data you can lose) and **RTO** (how long recovery takes).
 - Inspect Stage 3's `pg-backup` `CronJob` (`0 2 * * *` → `pg-backups` PVC) and spot its single biggest gap.
+- Know which recovery path fits which incident, and how to get a copy of the data off the cluster.
 :::
 
 Stage 3 PVCs make your database survive Pod restarts and deletions—but **persistence is not disaster recovery**.
@@ -58,6 +59,8 @@ spec:
               env:
                 - name: PGPASSWORD
                   valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}}
+                - {name: RETENTION_DAYS, value: "7"}
+                - {name: KEEP_LAST, value: "5"}
               command:
                 - sh
                 - -c
@@ -69,8 +72,12 @@ spec:
                     tmpfile="/backups/${db}-${ts}.sql.tmp"; outfile="/backups/${db}-${ts}.sql.gz"
                     pg_isready -h "$host" -p 5432 -U postgres
                     pg_dump -h "$host" -U postgres -d "$db" -f "$tmpfile"
+                    test -s "$tmpfile"            # an empty dump fails the run
                     gzip -c "$tmpfile" > "$outfile" && rm -f "$tmpfile"
                   done
+                  # prune: delete dumps older than RETENTION_DAYS, then keep only the newest KEEP_LAST per DB
+                  find /backups -type f -name '*.sql.gz' -mtime +"${RETENTION_DAYS}" -delete
+                  # ... (per-database `ls -1t | awk 'NR > keep'` loop elided)
               volumeMounts:
                 - {name: backup-storage, mountPath: /backups}
           volumes:
@@ -106,6 +113,38 @@ gunzip -c "$DUMP" | psql -h identity-db -U postgres -d identity_restore_test -v 
 psql -h identity-db -U postgres -d identity_restore_test -tAc "SELECT count(*) FROM users;"   # 2
 psql -h identity-db -U postgres -d postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE identity_restore_test;"
 ```
+
+### Running the CronJob day to day
+
+| Need | Command | Watch out for |
+|---|---|---|
+| Is it scheduled, paused, running? | `kubectl get cronjob pg-backup -n apollo-airlines-apps` | `TIMEZONE <none>` = the controller's clock (UTC on kind). `LAST SCHEDULE` ignores manual runs |
+| Pause for maintenance | `kubectl patch cronjob pg-backup -n apollo-airlines-apps -p '{"spec":{"suspend":true}}'` | Remember to set it back to `false` |
+| Missed runs | `startingDeadlineSeconds: 300` | A run more than 5 minutes late (cluster stopped at 02:00) is skipped, not caught up |
+| Why did a run fail? | `kubectl logs -f job/<name>` **while it runs** | `restartPolicy: OnFailure` + `backoffLimit: 2`: at `BackoffLimitExceeded` the controller deletes the failed Pod, and its logs go with it |
+| Is the newest dump fresh and readable? | `find /backups -name 'booking-*.sql.gz' -mmin -1500`; `gzip -t <file>` | `Complete` only proves the script exited `0`, not that you can restore |
+
+### Getting a copy off the cluster
+
+On kind, "off-cluster" means your laptop. Both commands below put a copy where `teardown.sh` cannot reach it:
+
+```bash
+kubectl exec -n apollo-airlines-apps booking-db-0 -- pg_dump -U postgres -Fc -d booking > booking-$(date +%F).dump
+kubectl cp apollo-airlines-apps/<pod-mounting-pg-backups>:/backups ./pg-backups
+```
+
+The first streams a fresh custom-format dump through the API server. The second copies the CronJob's `.sql.gz` files out of the claim (it needs a Pod that mounts `pg-backups`). Stage 9 (planned) replaces this with Velero and object storage.
+
+### Which recovery fits which incident
+
+| Incident | What survived | Recovery path |
+|---|---|---|
+| `booking-db-0` Pod deleted or crashed | PVC and files | Nothing to do: the StatefulSet reattaches the claim |
+| Rows deleted or corrupted by a bad query | PVC, but it faithfully kept the bad change | Stop writers, drop and recreate the database, restore the newest dump, verify, restart writers. Loses everything since the dump |
+| `pg-data-booking-db-0` PVC deleted | Dumps in `pg-backups`, if they exist | New PVC runs `init.sql` (empty tables); restore with `pg_restore --clean --if-exists`, or drop/recreate then `gunzip \| psql` |
+| Namespace deleted, node directory lost, `teardown.sh` | Only what you copied off the cluster | Re-apply Stage 3, then restore from the laptop copy |
+
+[Operate PostgreSQL, Redis and PVCs](../../operate/postgres-and-pvcs.md#restoring-in-place-after-accidental-row-deletion-pvc-intact) covers the second row end to end, with commands and expected output.
 
 **The honest limit of Stage 3 backups:** Notice `pg-backups` lives in the **exact same `apollo-airlines-apps` namespace** and on a `kind` worker node using `local-path`! If someone runs `kubectl delete ns apollo-airlines-apps` or loses that worker node, **both the databases and the `pg-backups` PVC are wiped together.** True disaster recovery requires shipping backups off-cluster (covered in Stage 9's cloud design) and regularly rehearsing a real restore into a clean database.
 
@@ -157,4 +196,4 @@ The full procedure on `booking-db` is [Operate PostgreSQL, Redis and PVCs, Task 
   ]}
 />
 
-Now complete the hands-on [Stage 3 walkthrough](../../stage-3) (authoring `learner-work/stage3/`, proving `booking-db-0` and `redis-0` persistence, testing `cordon` node-affinity, and running `pg-backup`), then move to [Stage 4 · Flight Control](../../missions/flight-control).
+Now complete the hands-on [Stage 3 walkthrough](../../stage-3) (authoring `learner-work/stage3/`, proving `booking-db-0` and `redis-0` persistence, testing `cordon` node-affinity, and running `pg-backup`). Then practise the day-two work in [Operate PostgreSQL, Redis and PVCs](../../operate/postgres-and-pvcs.md): health checks, an in-place restore, Redis repair and break-and-fix drills. After that, move to [Stage 4 · Flight Control](../../missions/flight-control).

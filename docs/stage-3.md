@@ -162,6 +162,7 @@ docker exec "$NODE" ls "$VOLUME_PATH/pgdata" | head -5
   - `1Gi` is the requested capacity; local-path does not enforce a per-directory size limit. Free space still depends on the node's filesystem.
 - **The relationships:** the StatefulSet creates a PVC from its template; the StorageClass selects the provisioner; the provisioner creates a node directory and a PV; the PVC binds to that PV. The StorageClass is configuration, not a hop between the Pod and its files.
 - **Why this way:** following the claim to its PV and directory distinguishes the API request from the stored files. The default class delays binding with `WaitForFirstConsumer`. Provisioning waits until scheduling identifies a suitable node, so the volume is created where the Pod can use it. Binding and mounting then complete before the container starts. A `Pending` PVC before that is normal.
+- **In a UI:** in [k9s](./flight-deck/k9s), `:sts` then `Enter` lists a StatefulSet's Pods; `:pvc` then `u` (UsedBy) shows which Pod mounts a claim. In [Headlamp](./flight-deck/headlamp): Workloads → StatefulSets and Storage → Persistent Volume Claims.
 - **What this does not give you:** local-path is a plain directory. No replication, no snapshot, no backup. It survives Pod replacement while the original node directory remains available. A temporary node outage makes it unavailable; destroying that directory loses the data.
 
 ### Step 4: See how schema and seed data are now split
@@ -276,7 +277,11 @@ kubectl delete pod -n apollo-airlines-apps redis-0 --wait=true
 kubectl wait --for=condition=Ready pod/redis-0 -n apollo-airlines-apps --timeout=60s
 kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli GET lab:persist   # "ok"
 kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli DEL lab:persist
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli INFO persistence | grep -E 'aof_enabled|aof_last_write_status'   # aof_enabled:1, aof_last_write_status:ok
 ```
+
+- **What Redis holds here:** `notifications:queue`, the list `notification` pushes booking events onto. That is why `FLUSHALL` is never a safe "clear the cache" step in Apollo.
+- **Why check `INFO persistence`:** a surviving key proves one write reached disk. `aof_last_write_status:ok` says Redis is still writing its log. `err` (for example, a full disk) makes Redis refuse writes.
 
 **PVC deletion data-loss boundary & re-seed recovery:** Scaling `flight-db` to `0`, deleting `pg-data-flight-db-0`, and scaling back to `1` destroys the `Delete`-policy PV; the entrypoint hook recreates empty tables (`0` flights), and you recover seeded rows by re-running `seed-flight-db`:
 
@@ -387,7 +392,7 @@ kubectl logs -n apollo-airlines-apps pg-restore-rehearsal   # lists /backups/*.s
 kubectl delete pod -n apollo-airlines-apps pg-restore-rehearsal
 ```
 
-- **What this proves:** the dump is readable and complete enough to rebuild `users` in an empty database. It does not prove you can replace the live `identity` database. That operation (stop writers, drop and recreate the database, replay, measure lost rows) is a separate runbook: [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md). The same page covers scaling a StatefulSet, resizing a claim, and Redis backups.
+- **What this proves and what it does not:** the newest dump decompresses and replays into an empty database, with the expected row count (`users`). It does not recover the live `identity` database. Restoring in place (stop writers, drop and recreate the database, replay, verify, measure lost rows) and copying dumps off the cluster are covered in [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place). The same runbook covers scaling a StatefulSet, resizing a claim, and Redis backups.
 
 ### Step 6: See the two DNS names
 
@@ -461,10 +466,13 @@ bash stages/stage3/scripts/verify.sh --context kind-apollo11
 | A new column or table in the init ConfigMap never appears | Init scripts only run on an empty data directory | `kubectl logs -n apollo-airlines-apps <db>-0`; existing DBs need a migration |
 | Service `identity-db` has two endpoints | Stage 2's Deployment is still running next to the StatefulSet | `kubectl get deploy,sts -n apollo-airlines-apps` |
 | StatefulSet stuck `0/1` | Postgres not starting; check logs before probes | `kubectl logs -n apollo-airlines-apps <db>-0`; `kubectl describe pod -n apollo-airlines-apps <db>-0` |
-| Restoring a dump stops at `relation "…" already exists` | The new volume ran `init.sql`; the dump has no `--clean` | Drop and recreate the database first: [restore runbook](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place) |
+| Restoring a dump stops at `relation "…" already exists` | The new volume ran `init.sql`; plain dump has no `--clean` | Drop and recreate the database first (or use `pg_restore --clean --if-exists` for `-Fc` dumps): [restore runbook](./operate/postgres-and-pvcs.md#task-3-restore-a-lost-database-in-place) |
 | `kubectl patch pvc … storage` → `Forbidden: only dynamically provisioned pvc can be resized…` | kind's `standard` class has `allowVolumeExpansion: false` | [Resize runbook](./operate/postgres-and-pvcs.md#task-7-resize-a-volume) |
+| Postgres `No space left on device`, or Redis `aof_last_write_status:err` | The node filesystem is full (local-path does not enforce the 1Gi request) | `kubectl exec -n apollo-airlines-apps <db>-0 -- df -h /var/lib/postgresql/data`; `docker exec <node> df -h /var/local-path-provisioner` |
+| `redis-0` `CrashLoopBackOff`, log says `Bad file format reading the append only file` | Corrupt AOF | `kubectl logs -n apollo-airlines-apps redis-0 --previous`, then [repair with `redis-check-aof`](./operate/postgres-and-pvcs.md#repair-a-corrupt-redis-aof) |
+| `pg-backup` Job `Failed` and `kubectl logs job/…` finds no Pod | At `BackoffLimitExceeded` the job controller deletes the failed Pod | `kubectl describe job <name> -n apollo-airlines-apps`; re-run with `kubectl logs -f` |
 
-The [troubleshooting page](./troubleshooting) has more.
+The [troubleshooting page](./troubleshooting) has more. Health queries, capacity checks and repair procedures are in [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md).
 
 ## What this stage does not solve yet
 
@@ -474,7 +482,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | No resource requests or limits; no PodDisruptionBudgets | Placement lacks resource reservations; voluntary disruptions can interrupt service | [Stage 4](./stage-4): requests/limits, PDBs |
 | Data lives on one node's disk, one copy | Destruction of that node's storage loses the files | [Stage 9](./stage-9) (planned): cloud volumes |
 | No off-cluster backup or verified restore | `pg-backup` `CronJob` writes `.sql.gz` dumps to a node-local `1Gi` PVC, so node loss destroys both DBs and backups | [Stage 9](./stage-9) (planned): Velero |
-| Schema changes need a manual migration | Init scripts don't rerun on existing data | Not covered in the verified stages |
+| Schema changes need a manual migration | Init scripts don't rerun on existing data | Not covered in the verified stages (a hand-written migration Job is practised in the [runbook](./operate/postgres-and-pvcs.md#add-a-column-to-a-live-database)) |
 | Dozens of YAML files applied by a script | Repeated values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
 | Any Pod can reach any database | No network rules between namespaces or tiers | Stage 8 (planned): NetworkPolicies |
 
@@ -496,6 +504,8 @@ The [troubleshooting page](./troubleshooting) has more.
 The teardown now also audits and removes owned Gateway API, Envoy Gateway and MetalLB cluster resources. If custom resources outside this stage still use those CRDs, it retains the shared definitions and exits with a list of those resources. Inspect that list before continuing; namespace deletion alone is not proof of a clean teardown.
 
 ## Clean up
+
+Teardown deletes every database and every dump in `pg-backups`. To keep data, copy it to your laptop first, for example `kubectl exec -n apollo-airlines-apps booking-db-0 -- pg_dump -U postgres -Fc -d booking > booking.dump` (restoring it is covered in the [runbook](./operate/postgres-and-pvcs.md#cronjob-day-to-day-controls-and-off-cluster-copies)).
 
 ```bash
 bash stages/stage3/scripts/teardown.sh --context kind-apollo11     # deletes the namespaces; PVCs and their PVs go too

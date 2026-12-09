@@ -30,6 +30,22 @@ These tasks were checked against the Stage 2 manifests, `apply.sh`, and the upst
 - **Docker Desktop (macOS/Windows):** in Tasks 4–9, prefix the `curl` commands that target `$GW` with `docker exec apollo11-control-plane` (the node image ships `curl`). For `--cacert` checks, use the port-forward route in [Local Gateway and browser access](../labs/local-access#https-through-a-local-port-forward).
 - Every task ends with a restore command. If you get lost, re-run `apply.sh` for the substage.
 
+### The request path and who owns each hop
+
+When something fails, find the first hop that is wrong; everything downstream is noise:
+
+| Hop | Object(s) | Healthy looks like | First command |
+|---|---|---|---|
+| Name | CoreDNS (`kube-system`), Pod `/etc/resolv.conf` | `nslookup <svc>.<ns>` returns a `10.96.x.x` address | `kubectl exec -n apollo-airlines-ui curl-client -- nslookup booking.apollo-airlines-apps` |
+| Edge address | MetalLB `IPAddressPool`, proxy `Service` `type: LoadBalancer` | `EXTERNAL-IP` set, `IPAllocated` + `nodeAssigned` events | `kubectl get svc -n envoy-gateway-system` |
+| Edge listener | `Gateway` listeners | `Accepted=True`, `Programmed=True`, listener `ResolvedRefs=True` | `kubectl get gateway apollo-gateway -n apollo-airlines-apps -o yaml` |
+| Route | `HTTPRoute`, `ReferenceGrant` | `Accepted=True`, `ResolvedRefs=True` per parent | `kubectl get httproute -A` |
+| Data plane | Envoy proxy Pod (`envoy-gateway-system`) | access log `response_code` 2xx, `response_flags` `-` | `kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -c envoy` |
+| Service | `Service`, `EndpointSlice` | at least one endpoint `ready=true` | `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>` |
+| Pod | Deployment Pods | `READY 1/1`, `/readyz` 200 | `kubectl get pods -n <ns> -o wide` |
+
+What the Envoy Gateway edge status code tells you: `404` (`NR`) means no route matched `Host`/path; `500` means a route matched but its `backendRef` failed resolution (wrong port, missing Service, missing `ReferenceGrant`); `503` (`UH`/`UF`) means the backend resolved but has no healthy endpoints or refused connection; curl exit `60` means a wrong/missing certificate or SAN mismatch; timeout means the edge IP is unreachable from where you ran `curl`.
+
 ## Task 1: Expose `notification` through Traefik on a new host
 
 Substage 3 ships Ingresses for `frontend`, `identity`, `flight`, `booking` and `search` (`03-traefik-ingress-tls/02-ingress-frontend.yaml`, `03-ingress-apps.yaml`). It has none for `notification` (Service `notification:8084` in `apollo-airlines-apps`).
@@ -159,6 +175,7 @@ The Traefik DaemonSet runs with `--accesslog=true` (`01-traefik-daemonset.yaml`)
 | Port-forward refuses `8080` | `--api.insecure=true` is missing | `kubectl -n kube-system get ds traefik -o jsonpath='{.spec.template.spec.containers[0].args}'` |
 
 - **Middlewares:** Traefik middlewares (header rewrites, redirects, rate limits) need Traefik's own CRDs (`traefik.io/v1alpha1`). Stage 2 does not install them. Apollo uses Gateway API filters instead (Task 4).
+- **Removing Traefik by hand** (what `apply.sh --substage 5` does before installing Envoy Gateway): delete Ingresses in both namespaces, then Service, DaemonSet, IngressClass, ClusterRoleBinding, ClusterRole and ServiceAccount `traefik` (exact list in [`05-envoy-gateway/README.md` §1.1](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/README.md)).
 
 ## Task 4: Add a new host with path routing through Envoy Gateway
 
@@ -217,6 +234,8 @@ kubectl -n apollo-airlines-apps get secret apollo-tls-secret -o jsonpath='{.data
    404
    ```
    - `/healthz` matches no rule on this host, so Envoy answers 404 itself.
+   - Rules match by precision, not file order: an `Exact` path beats a `PathPrefix`, and a longer prefix beats a shorter one.
+   - Preview route edits first with `kubectl diff -f <file>` and `kubectl apply --dry-run=server -f <file>`. Server-side dry-run validates the Gateway API CRD schema (such as a misspelled `pathType`), but cannot prove the route will attach or resolve—only `status.parents` after apply proves that.
 3. To open it in a browser on Linux, add `api.apollo.local` to the `# Apollo11 lab` line in `/etc/hosts` ([Local access](../labs/local-access#browser-on-a-routable-linux-host)).
 4. Keep `HTTPRoute/api` for Task 8. Delete it at the end with `kubectl delete httproute api -n apollo-airlines-apps`.
 
@@ -248,6 +267,12 @@ Both listeners in `05-envoy-gateway/01-gateway.yaml` use `allowedRoutes.namespac
    identity 200
    ```
    - The route is fine. The **Gateway** refuses it. You fix the listener, not the route.
+   - Inspect per-listener attachment counts and health directly:
+     ```bash
+     kubectl get gateway apollo-gateway -n apollo-airlines-apps \
+       -o jsonpath='{range .status.listeners[*]}{.name}: attachedRoutes={.attachedRoutes} {range .conditions[*]}{.type}={.status} {end}{"\n"}{end}'
+     ```
+     Routes without `sectionName` attach to both `http` and `https`; `https-redirect` binds only to `http`, so `http` and `https` counts differ by one. A single listener can also turn unhealthy (`ResolvedRefs=False` / `InvalidCertificateRef` if `apollo-tls-secret` is deleted) while `http` keeps serving and the Gateway stays `Programmed=True`.
 2. Restore:
    ```bash
    kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/01-gateway.yaml
@@ -362,7 +387,7 @@ Envoy Gateway v1.5.0 writes a JSON access log to stdout by default. It also bind
    ```
    - Each route hostname appears in `domains` (some versions also list a `host:*` port variant).
    - A host missing from `domains` is a control-plane problem (route status). A host present with no healthy cluster members is an endpoint problem.
-   - The optional `egctl` CLI (`egctl config envoy-proxy route -n envoy-gateway-system <pod>`) prints the same data without a port-forward. It is not installed by the course.
+   - The optional `egctl` CLI (`go install github.com/envoyproxy/gateway/cmd/egctl@v1.5.0`) *(unverified)* prints the same data without a port-forward: `egctl config envoy-proxy route -n envoy-gateway-system "$ENVOY_POD"`, `egctl config envoy-proxy cluster -n envoy-gateway-system "$ENVOY_POD"`, and `egctl x status httproute -A`. It is not installed by the course.
 
 | If it fails | Likely cause | Check |
 |---|---|---|
@@ -442,6 +467,35 @@ Envoy Gateway v1.5.0 writes a JSON access log to stdout by default. It also bind
 
 - **mkcert:** if you load an mkcert certificate instead, `tls.crt` is no longer self-signed. Verify with `--cacert "$(mkcert -CAROOT)/rootCA.pem"`, not the extracted `tls.crt`.
 - **cert-manager:** the verified stages do not install it. Its `Certificate` object would write the same `kubernetes.io/tls` Secret that `generate-certs.sh` writes. The Gateway YAML would not change.
+- **Envoy Gateway lifecycle *(unverified)*:**
+  - *Install:* `05-envoy-gateway/00-envoy-gateway-install.yaml` bundles Gateway API CRDs, Envoy Gateway CRDs and the controller, applied with `--server-side` because the CRDs exceed the client-side `last-applied-configuration` annotation limit. `GatewayClass/eg` is applied separately (`00a-gatewayclass.yaml`).
+  - *Upgrade:* read the release notes, apply with `kubectl apply --server-side --force-conflicts -f <new-install.yaml>`, wait for `envoy-gateway` to roll out, and check `kubectl get gatewayclass eg -o yaml` (`Accepted=True`, `SupportedVersion=True`) plus route statuses (or `helm upgrade eg oci://docker.io/envoyproxy/gateway-helm --version <v> -n envoy-gateway-system`).
+  - *Uninstall order:* HTTPRoutes and Gateways first (so the controller deletes the proxy Deployment and Service), then the GatewayClass, then the install manifest, and CRDs last only if nothing else uses them (`stages/stage2/scripts/teardown.sh` skips shared CRDs still in use).
+
+## Break and fix
+
+Do these on a healthy Substage 5 cluster (except C10, which uses Substage 3). If you get lost, `bash stages/stage2/scripts/apply.sh --substage 5 --skip-build` restores Stage 2.
+
+1. **C1 · HTTPS-only path route.** Expose `https://api.apollo.local/api/flights` and `/api/search` over HTTPS only (plain HTTP must return `404`), without editing any existing route.
+2. **C2 · Canary split (80/20).** Send roughly 20% of `flight.apollo.local` traffic to a second Service and prove the ratio from the client side.
+3. **C5 · Cascading 503.** Run `kubectl scale deploy flight -n apollo-airlines-apps --replicas=0`, then diagnose starting only from `curl -i -H "Host: search.apollo.local" http://$GW/healthz` and `/readyz`.
+4. **C7 · Certificate SAN mismatch.** Replace `apollo-tls-secret` with a self-signed certificate for `*.example.local`, then diagnose why `curl -k` succeeds while verified calls fail.
+5. **C8 · Service port mismatch (HTTP 500).** Run `kubectl patch svc booking -n apollo-airlines-apps --type=json -p '[{"op":"replace","path":"/spec/ports/0/port","value":18082}]'`. Trace from the edge inward and identify which object is wrong.
+6. **C10 · Path-based Ingress on Traefik (Substage 3).** Switch to `apply.sh --substage 3 --skip-build` and write an Ingress serving `https://apollo.local:30443/identity/healthz` from `identity`. Explain why the backend responds with `404` from the app itself rather than Traefik.
+7. **C9 · Blind fault drill.** Run `bash stages/stage2/scripts/fault-drill.sh --inject --context kind-apollo11` without reading the scenario list. Use the hop table and Envoy access log to name the broken object before opening YAML, then finish with `--verify`.
+
+<details>
+<summary>How to check / solutions</summary>
+
+1. **C1:** Use Task 4's `HTTPRoute/api` with `parentRefs: [{name: apollo-gateway, sectionName: https}]`. Check: `curl --cacert /tmp/apollo-ca.crt --resolve api.apollo.local:443:$GW https://api.apollo.local/api/flights` returns `200`, HTTP returns `404`, and `attachedRoutes` on `https` is one higher than on `http`. Restore: `kubectl delete httproute api -n apollo-airlines-apps`.
+2. **C2:** Create `Service/flight-canary` in `apollo-airlines-apps` selecting `app: flight` on port `8081`. Edit `httproute/flight` to two `backendRefs` (`weight: 80` and `weight: 20`) with a `ResponseHeaderModifier` filter on `flight-canary` setting `x-apollo-backend: canary` *(backend-level filters unverified on v1.5.0; if rejected, count `upstream_cluster` in the access log instead)*. Check over 100 curls (`~20` matches). Restore: `kubectl apply -f stages/stage2/k8s/substages/05-envoy-gateway/03-httproute-flight.yaml` and `kubectl delete svc flight-canary -n apollo-airlines-apps`.
+3. **C5:** `search` `/readyz` calls `flight` `/readyz`, so `search` Pods go `READY 0/1` and leave `search`'s EndpointSlice (`ready=false`); Envoy logs `503` with `UH` for both `search` and `flight`. Both `HTTPRoute` statuses stay `Accepted=True ResolvedRefs=True` because conditions check references, not endpoints. Restore: `kubectl scale deploy flight -n apollo-airlines-apps --replicas=2`.
+4. **C7:** The HTTPS listener stays `ResolvedRefs=True Programmed=True` (the Secret exists and is a valid TLS pair). `openssl s_client -connect $GW:443 -servername identity.apollo.local </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName` shows `*.example.local`; `curl --cacert` fails with exit `60`. Restore: `kubectl delete secret apollo-tls-secret -n apollo-airlines-apps`, re-run `stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --context kind-apollo11`, and re-extract `/tmp/apollo-ca.crt`.
+5. **C8:** The access log shows `500` with no `upstream_host`; `HTTPRoute/booking` reports `ResolvedRefs=False` (typically `BackendNotFound` or a version-dependent reason naming port `8082`). `kubectl get svc booking` shows `18082`: the Service changed, not the route. Restore: `kubectl apply -f stages/stage2/k8s/apps/booking/booking-svc.yaml`.
+6. **C10:** An Ingress in `apollo-airlines-apps` with `ingressClassName: traefik`, `tls: [{hosts: [apollo.local], secretName: apollo-tls-secret}]`, host `apollo.local`, `path: /identity`, `pathType: Prefix`, backend `identity:8080`. Plain Ingress has no portable prefix rewrite, so `identity` receives `/identity/healthz` and answers `404` itself (Gateway API uses `URLRewrite`). Check `kubectl logs -n kube-system -l app=traefik --tail=5` to see the router name match. Restore: delete the Ingress and run `bash stages/stage2/scripts/apply.sh --substage 5`.
+7. **C9:** Run `bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11` (or `--restore` if stuck).
+
+</details>
 
 ## Check yourself
 
@@ -473,6 +527,18 @@ A wildcard SAN matches exactly one DNS label. `*.apollo.local` covers `api.apoll
 <summary>After <code>generate-certs.sh --rotate</code>, do the Envoy proxy Pods restart?</summary>
 
 No. Envoy Gateway watches the Secret and pushes the new certificate over xDS. The served serial changes while the Pod age stays the same.
+</details>
+
+<details>
+<summary>A route shows <code>Accepted=True ResolvedRefs=True</code>, yet users get 503. Which hop do you check next?</summary>
+
+The backend's endpoints: route status only proves the reference resolves. Check `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>` and the proxy's `/clusters` or access log `response_flags: UH`.
+</details>
+
+<details>
+<summary>Why does <code>kubectl apply --dry-run=server</code> not prove an HTTPRoute will work?</summary>
+
+It runs CRD schema validation and admission only. Attachment (`allowedRoutes`, `sectionName`, hostnames) and reference resolution (`ReferenceGrant`, Service ports) are decided afterwards by the Envoy Gateway controller and reported in `status`.
 </details>
 
 Next: [Operate MetalLB, CoreDNS and Services](./load-balancer-dns-and-services).

@@ -34,7 +34,28 @@ metadata:
     pod-security.kubernetes.io/audit: restricted
 ```
 
-Even before Stage 8 lands, you can ask the API server which running Stage 7 Pods would violate `restricted`. A **server-side dry-run** of the namespace label runs the PSA check but changes nothing:
+### Pod Security levels and modes
+
+| Level | Blocks (summary) | Fits |
+|---|---|---|
+| `privileged` | Nothing | CNI, CSI and node agents such as Falco and Calico, in their own namespaces |
+| `baseline` | Known privilege escalations: `privileged: true`, `hostNetwork`/`hostPID`/`hostIPC`, `hostPath` volumes, host ports, added capabilities beyond a safe set, unsafe sysctls | Most third-party apps without changes |
+| `restricted` | Everything in `baseline` **plus** requires `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` (only `NET_BIND_SERVICE` may be added), `seccompProfile` `RuntimeDefault`/`Localhost`, and restricted volume types | Apollo's own app namespaces (the Stage 8 target) |
+
+| Mode label | Effect on a violating Pod |
+|---|---|
+| `enforce` | Rejected at admission |
+| `warn` | Admitted; the client (`kubectl`) prints a warning |
+| `audit` | Admitted; an annotation is added to the API **audit log** event |
+
+- **`*-version`** pins the rules to a Kubernetes minor version (`v1.30`) or `latest`. Pinning stops an upgrade from tightening the policy silently.
+- **PSA checks Pods, but you create Deployments.** A Deployment that violates `enforce` is accepted. Its **ReplicaSet** then fails to create Pods. The symptom is `READY 0/N` and `kubectl describe rs` showing `FailedCreate ... violates PodSecurity "restricted:latest"`. `warn` mode, by contrast, also warns on workload objects at apply time, which is why rollouts start with `warn`.
+- **Running Pods are never evicted** when you add a label. Enforcement applies on the next create.
+- **Read-only root filesystem is not part of `restricted`.** Stage 8 adds `readOnlyRootFilesystem: true` on top, and an admission policy (Kyverno, below) is what would enforce it.
+
+### Try it: preview, then enforce in a scratch namespace
+
+**Preview against Apollo's real Pods.** Even before Stage 8 lands, you can ask the API server which running Stage 7 Pods would violate `restricted`. A **server-side dry-run** of the namespace label runs the PSA check but changes nothing:
 
 ```bash
 kubectl --context kind-apollo11 label --dry-run=server --overwrite namespace apollo-airlines-apps \
@@ -49,13 +70,71 @@ Warning: booking-xxxxx (and N other pods): allowPrivilegeEscalation != false, un
 namespace/apollo-airlines-apps labeled (server dry run)
 ```
 
-- **What it proves:** Stage 7's Pod specs lack the fields `restricted` requires, even though the images already run as UID `10001`/`101`. Admission checks the spec, not the image's `USER`.
+- **What it proves:** Stage 7's Pod specs lack the fields `restricted` requires, even though the images already run as UID `10001`/`101`. Admission checks the spec, not the image's `USER` (and that warning list is Stage 8's work list).
 - **What it does not do:** the namespace is unchanged. A `kubectl apply --dry-run=server` of a root Pod into this namespace would *succeed* today, because no PSA label is set.
+
+**See a real rejection** (scratch namespace, then cleanup):
+
+```bash
+kubectl --context kind-apollo11 create ns psa-lab
+kubectl --context kind-apollo11 label ns psa-lab pod-security.kubernetes.io/enforce=restricted
+kubectl --context kind-apollo11 -n psa-lab run bad --image=busybox:1.37.0 -- sleep 3600
+# Error from server (Forbidden): pods "bad" is forbidden: violates PodSecurity "restricted:latest": ...
+kubectl --context kind-apollo11 -n psa-lab apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: { name: good }
+spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: c
+      image: busybox:1.37.0
+      command: ["sleep", "3600"]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+EOF
+kubectl --context kind-apollo11 -n psa-lab get pod good          # Running
+kubectl --context kind-apollo11 delete ns psa-lab
+```
+
+:::caution[Unverified]
+The warning and error wording above follows upstream PSA messages. It was not captured from the pinned kind node image.
+:::
 
 :::tip[Operate it: standalone lab]
 To enforce `restricted`, read a real rejection, write a compliant Pod and prove what the kernel enforces, run [Operate: RBAC, Pod Security Admission and kubectl debug](../../operate/rbac-and-psa). It covers Tasks 7–10, including `kubectl debug` on a shell-less Pod and a native sidecar ending with its Job.
 :::
 
+### Kyverno: policy beyond the built-in levels (planned)
+
+PSA has three fixed levels. **Kyverno** is an admission webhook that runs your own policies written as Kubernetes objects. Stage 8 plans it for rules PSA cannot express (required labels, `readOnlyRootFilesystem`, image signatures).
+
+```yaml
+# Planned / Illustrative — not yet in Apollo11
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata: { name: require-readonly-rootfs }
+spec:
+  validationFailureAction: Audit        # report only; switch to Enforce after the reports are clean
+  background: true                      # also scan existing resources and write PolicyReports
+  rules:
+    - name: readonly-rootfs
+      match:
+        any:
+          - resources: { kinds: [Pod], namespaces: [apollo-airlines-apps, apollo-airlines-ui] }
+      validate:
+        message: "Containers must set readOnlyRootFilesystem: true"
+        pattern:
+          spec:
+            containers:
+              - securityContext: { readOnlyRootFilesystem: true }
+```
+
+| Concept | What to know when operating it |
+|---|---|
+| `Audit` vs `Enforce` | `Audit` admits and records results in `PolicyReport` objects (`kubectl get policyreport -A`). `Enforce` rejects. Roll out Audit → clean reports → Enforce |
+| Autogen | A Pod rule is automatically extended to Deployments, StatefulSets and other Pod controllers, so violations show up at `kubectl apply`, unlike PSA |
+| Webhook failure mode | Kyverno registers webhooks with the API server. If Kyverno Pods are down and the webhook fails closed, **matching creates and updates are rejected**, including your fix. Keep Kyverno replicated and exclude `kube-system` and Kyverno's own namespace |
+| Mutation order | Mutating webhooks (Kyverno `mutate`) run before validating ones, so a validate rule sees the mutated Pod |
 ## The four planned Pod hardening settings
 
 | Setting | Purpose in Stage 8 |

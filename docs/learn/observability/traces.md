@@ -87,17 +87,53 @@ In **Grafana** (`http://localhost:13000` → **Explore** → select **Tempo** da
 - Switch **Query type** to **TraceQL** to filter traces by resource attributes, span status, or duration:
   - Failing `booking` traces: `{ resource.service.name="booking" && status=error }`
   - Slow requests above 500 ms: `{ duration > 500ms }`
-  - All `booking` traces (used in the **Trace Viewer** dashboard): `{ service.name = "booking" }`
+  - All `booking` traces (the **Trace Viewer** dashboard query): `{ resource.service.name = "booking" }`
 - Booking's server spans follow the current HTTP semantic conventions: `span.http.route`, `span.http.request.method`, `span.http.response.status_code`. For example, `{ resource.service.name="booking" && span.http.response.status_code >= 500 }` finds the 502s from `slo-lab.sh`. More queries are in [Operate the Collector, Loki and Tempo](../../operate/otel-loki-tempo.md#task-4-traceql-workout).
 - The Tempo datasource configures a service map, but Stage 6's Tempo runs no metrics generator, so the **Service Graph** tab stays empty.
 - *(Note: Prometheus **exemplars** are not wired in Stage 6. Instead, trace correlation pivots via `trace_id` inside structured JSON logs using Grafana's Loki `derivedFields` and Tempo `tracesToLogsV2`.)*
+
+### TraceQL grammar in one table
+
+A TraceQL query selects **spans** with `{ ... }` and returns the traces that contain them. Every attribute needs a **scope**.
+
+| Part | Meaning | Apollo example |
+|---|---|---|
+| `resource.<attr>` | Attribute of the process that emitted the span (set once by the SDK `Resource`) | `{ resource.service.name = "flight" }` |
+| `span.<attr>` | Attribute set on one span | `{ span.http.response.status_code >= 500 }` |
+| `.<attr>` | Either scope (slower; use when unsure) | `{ .service.name = "booking" }` |
+| Intrinsics (no scope) | Built-in span fields: `name`, `status`, `kind`, `duration` | `{ kind = client && duration > 200ms }` |
+| `&&`, `\|\|` inside `{}` | Conditions on the **same** span | `{ resource.service.name = "booking" && status = error }` |
+| `>>` / `>` between `{}` | Descendant / direct child | `{ resource.service.name = "booking" } >> { resource.service.name = "flight" }` |
+| `\| count()`, `\| avg(duration)` | Aggregate over the matched spans of each trace | `{ resource.service.name = "booking" } \| count() > 5` |
+| `\| select(...)` | Show extra attributes in results | `{ status = error } \| select(span.http.response.status_code)` |
+
+- **The common mistake:** `{ service.name = "booking" }` without a scope or leading dot is not valid TraceQL.
+- **Discover what exists before writing a filter:** `curl -s localhost:13200/api/search/tags | jq` lists the attribute names Tempo has seen.
+
+:::caution[Unverified]
+The grammar above follows TraceQL as documented for Tempo 2.x. Each example was not run against the pinned `grafana/tempo:2.3.1`. If a structural operator or aggregate is rejected, check the Tempo 2.3 TraceQL docs.
+:::
+
+### Reading the booking waterfall
+
+Open any trace from `trace-test.sh` in **Explore → Tempo** and read it top to bottom:
+
+1. **The root span** is `booking`'s server span, created by `otelgin`. Its duration is what the passenger waited for.
+2. **Client spans** named `HTTP <METHOD> <url>` come from `callService` in `booking/main.go`. Each one has a child **server** span in `identity` or `flight`. A gap between a client span and its child server span is network, queueing or DNS time.
+3. **Database spans** appear only under `identity`, because its Python `Psycopg2Instrumentor` traces queries. The Go services' SQL calls are not instrumented, so their DB time shows as unexplained time inside the server span.
+4. **The `notification` span can end after the root.** It runs in a goroutine with `context.WithoutCancel`, after `201` is written.
+5. **Errors:** `otelgin` marks a server span `status = error` for 5xx responses. `callService` calls `span.RecordError(err)` on a failed connection, which adds an **exception event** but leaves the client span's status **unset**. During `slo-lab.sh`, `{ status = error }` therefore finds booking's 502 server span, not the client span. Read that client span's *Events* for the cause.
+6. **Span details** (click a span) shows resource attributes (`service.name`), span attributes (`http.response.status_code`, `url.full`), events, and the **Logs for this span** link.
+
+- **Service Graph and node graph are empty by design.** The Tempo datasource points `serviceMap` at Prometheus, but those metrics come from Tempo's *metrics-generator*, which Stage 6's `tempo.yaml` does not enable.
 
 ## Verify OTel Collector and Tempo health
 
 When a trace is missing or empty, check the pipeline hop by hop:
 
 ```bash
-# 1. OTel Collector health_check (:13133) and debug exporter logs
+# 1. OTel Collector health_check (:13133) and its own logs (export errors appear here;
+#    the debug exporter is wired only into the metrics pipeline, so spans are NOT printed)
 kubectl -n apollo-observability port-forward ds/otel-collector 13133:13133 >/dev/null 2>&1 &
 sleep 2
 curl -fsS http://localhost:13133/
@@ -110,13 +146,15 @@ kubectl logs -n apollo-observability deploy/tempo --tail=20
 
 *(Tracing is **out-of-band**: if OTel Collector or Tempo goes down, bookings still succeed—only trace visibility degrades.)*
 
+**Practise it:** [Operate the Collector, Loki and Tempo](../../operate/otel-loki-tempo.md#traceql-challenges) has TraceQL challenges with checkable answers, plus the Collector's self-metrics and a safe trace pipeline change in [Tasks 1–2](../../operate/otel-loki-tempo.md#task-1-read-the-collectors-own-health).
+
 ## Under the hood (optional)
 
 <details>
 <summary>Under the hood (optional): OTel Collector memory_limiter and Tempo WAL/ingester</summary>
 
 1. **OTel Collector (`v0.99.0`):** Instrumented Pods batch spans asynchronously (`BatchSpanProcessor`) and push over OTLP gRPC (`otel-collector.apollo-observability:4317`). The Collector applies `memory_limiter` (preventing OOMKills during spikes) and `batch` (`timeout: 2s`) before exporting to Tempo.
-2. **Grafana Tempo:** Tempo's distributor collects incoming spans by `trace_id` until `trace_idle_period` (`10s`) completes, then compacts blocks onto its `1Gi` PVC (48h retention).
+2. **Grafana Tempo:** the distributor hashes each span's `trace_id` to an ingester; the **ingester** holds the open trace until `trace_idle_period` (`10s`) passes without new spans, cuts it into a block on its `1Gi` PVC, and the compactor later deletes blocks older than `block_retention` (`48h`).
 
 </details>
 

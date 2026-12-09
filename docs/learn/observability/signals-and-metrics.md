@@ -63,10 +63,22 @@ Every unique label combination becomes a separate time series that occupies roug
 
 Keep metric labels bounded (`service`, `method`, route templates, `status`) and put high-cardinality IDs (`request_id`, `trace_id`, `booking_id`) in **logs and traces**. You can inspect live series counts via Prometheus's `/api/v1/status/tsdb` endpoint.
 
+Once Stage 6 is running (Step 1 below), measure it instead of trusting the arithmetic:
+
+```bash
+kubectl port-forward -n apollo-observability svc/prometheus 19090:9090 >/dev/null 2>&1 &
+sleep 2
+curl -s localhost:19090/api/v1/status/tsdb | jq '{head_series: .data.headStats.numSeries, top: .data.seriesCountByMetricName[:3]}'
+curl -sG localhost:19090/api/v1/query --data-urlencode 'query=count(count by (path) (http_requests_total))' | jq -r '.data.result[0].value[1]'
+```
+
+- Expected: a few thousand head series, histogram `_bucket` series at the top, and a small, stable number of distinct `path` values. A count that keeps rising with traffic is a leaking label.
+- `scrape_samples_scraped` per target shows *which* service is growing. [Operate Prometheus, Task 5](../../operate/prometheus.md#task-5-find-and-contain-a-cardinality-leak) walks the full investigation and the `sampleLimit` circuit breaker.
+
 ### Prometheus TSDB internals and single-node boundary
 
 - **In-memory head block & WAL:** Newly scraped samples land in an in-memory **head block** (roughly 2 hours of active series) while simultaneously appending to an on-disk **Write-Ahead Log (WAL)** so uncommitted samples survive a Pod crash.
-- **Compaction & retention:** Every 2 hours, Prometheus compacts the head block into **immutable 2-hour disk blocks** and enforces time and size limits (`30d` retention on a `1Gi` PVC in Stage 6).
+- **Compaction & retention:** Every 2 hours, Prometheus compacts the head block into **immutable 2-hour disk blocks** and enforces time and size limits. Stage 6 sets only a time limit (`retention: 30d`) on a `1Gi` PVC and no `retentionSize`; if the volume fills first, Prometheus stops ingesting. Production `Prometheus` resources set both.
 - **Single-node boundary:** One Prometheus server scales vertically within a single node's RAM and disk. When you outgrow one node or need cross-cluster views and multi-year retention, Prometheus streams samples out via **`remote_write`** to distributed storage engines such as **Thanos** or **Grafana Mimir**.
 
 ## Step 1: Tear down Stage 5 and deploy Stage 6

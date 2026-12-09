@@ -30,7 +30,7 @@ kubectl port-forward -n apollo-observability svc/grafana 13000:3000 >/dev/null 2
 G() { curl -su admin:apollo-admin "localhost:13000$1" "${@:2}"; }
 ```
 
-- **Sign in** at `http://localhost:13000` as `admin` / `apollo-admin` (from `observability.grafana` in `values.yaml`). Anonymous visitors get the Viewer role and can look but not edit.
+- **Sign in** at `http://localhost:13000` (or `https://grafana.apollo.local` through the Gateway once `/etc/hosts` is set; see [local access](../labs/local-access.md)) as `admin` / `apollo-admin` (from `observability.grafana` in `values.yaml`). Anonymous visitors get the Viewer role and can look but not edit.
 - **Make some booking traffic** so the SLO rules have data: `bash stages/stage6/scripts/trace-test.sh` creates and cancels one booking. `bash stages/stage6/scripts/slo-lab.sh` creates a 150-second burst of failures.
 
 ## Task 1: Check datasources and the server
@@ -57,7 +57,15 @@ Apollo11/Booking Service
 ...
 ```
 
-- **The datasources come from a file**, `ConfigMap/grafana-datasources`, mounted at `/etc/grafana/provisioning/datasources`. Before substages 4 and 5 install Loki and Tempo, their health checks fail. A datasource being configured does not mean its backend exists.
+- **The datasources and dashboards are file-provisioned** from ConfigMaps (only UI state, users and manual "Save as" copies live in SQLite on `PVC/grafana-data`):
+
+  | What | Source in the chart | Mounted at | Behaviour |
+  |---|---|---|---|
+  | Datasources `Prometheus` (`prometheus`), `Loki` (`loki`), `Tempo` (`tempo`) | `ConfigMap/grafana-datasources` (`datasources.yaml`) | `/etc/grafana/provisioning/datasources` | Applied at startup |
+  | Dashboard provider `Apollo11` → folder `Apollo11` | `ConfigMap/grafana-dashboard-provider` | `/etc/grafana/provisioning/dashboards` | Scans `/var/lib/grafana/dashboards` for JSON files |
+  | Five dashboards | One `ConfigMap/grafana-dashboard-<name>` each (`dashboard.json`) | Projected into `/var/lib/grafana/dashboards/*.json` | Reloaded when the file changes |
+
+  Before substages 4 and 5 install Loki and Tempo, their health checks fail: a datasource being configured does not mean its backend exists. Check `G /api/dashboards/uid/apollo-booking | jq .meta.provisioned` (`true`, versus `false` for UI-created dashboards).
 - **The same check in the UI:** Connections → Data sources → pick one → **Save & test**.
 
 ## Task 2: Use Explore
@@ -85,8 +93,17 @@ Add the variable first, before the third panel: **Dashboard settings → Variabl
 - Type **Query**, name `service`, datasource Prometheus.
 - Query `label_values(http_requests_total, service)`.
 - Turn on **Multi-value** and **Include All option**.
+- Optional on the third panel: under **Panel options → Repeat options**, repeat by `service` to get one panel per selected service. Changing the drop-down adds `var-service=...` to the URL so the view stays shareable.
 
 Expected: a `service` dropdown listing `booking`, `flight`, `identity`, `notification`, `search`.
+
+| Panel setting | Why it matters in operations |
+|---|---|
+| **Unit** | `ms`, `reqps`, `percentunit`: avoids misreading `0.07` as `7 ms` |
+| **Legend** `{{service}}` | Names series by label instead of printing the full label set |
+| **Min interval** / `$__rate_interval` | The Prometheus datasource sets `timeInterval: 30s`; write `rate(x[$__rate_interval])` so zoomed-out panels never shrink below two scrapes |
+| **Thresholds** | Colour states that match your alert thresholds rather than arbitrary numbers |
+| **Stat calculation** | *Last \** for "now", *Mean* or *Max* for "over this range" — they answer different questions |
 
 - **Why `0.072`:** the burn alert fires when both windows exceed 14.4 × 0.005. Draw the same line on the graph and the panel shows the alert condition.
 - **Run `slo-lab.sh`** and watch: the 5m line jumps toward 1, the 1h line rises more slowly, and the stat goes negative and red. A negative budget is shown as it is, not clamped.
@@ -165,7 +182,7 @@ Expected: Grafana says it **cannot save a provisioned dashboard** and offers to 
 
 Every Stage 6 dashboard is a ConfigMap. The Grafana Deployment mounts them through one `projected` volume with an **explicit list** of ConfigMaps. A new ConfigMap therefore does nothing until the list includes it.
 
-Export your dashboard from **Share → Export**, with **Export for sharing externally** turned off, and save it as `learner-work/stage6/work/live/booking-slo.json`. Or use the API:
+Export your dashboard from **Share → Export**, with **Export for sharing externally** turned **off** (leaving it on replaces `{"type":"prometheus","uid":"prometheus"}` with `${DS_PROMETHEUS}`, which file provisioning does not resolve), and save it as `learner-work/stage6/work/live/booking-slo.json`. Validate with `python3 -m json.tool learner-work/stage6/work/live/booking-slo.json >/dev/null && echo valid`, or export via the API:
 
 ```bash
 G /api/dashboards/uid/apollo-booking-slo | jq '.dashboard | del(.id, .version)' > learner-work/stage6/work/live/booking-slo.json
@@ -187,7 +204,42 @@ G '/api/search?query=Booking%20SLO' | jq -r '.[] | "\(.folderTitle) \(.title) \(
 Expected: two entries. One is `Apollo11 Booking SLO apollo-booking-slo`, the provisioned copy. The other is the copy you saved by hand, in `Learner`. Grafana refuses two dashboards with the same `uid`, so delete the manual copy first (`G /api/dashboards/uid/apollo-booking-slo -X DELETE`), or change the `uid` in the file.
 
 - **Making it permanent** in your fork means two changes to the chart. Add `templates/observability/grafana/dashboard-booking-slo.yaml`, a ConfigMap named `grafana-dashboard-slo` holding the JSON. Then add one entry to the `projected.sources` list in `templates/observability/grafana/deployment.yaml`. Because the name starts with `grafana`, `select-signals.py` puts it in substage 2 like the other dashboards.
-- **Undo:** run `signals-lab.sh apply <current> helm`, or `helm upgrade`, which restores the Deployment's volume list. Then `kubectl delete cm grafana-dashboard-slo -n apollo-observability`.
+  - **Helm escaping:** Helm treats `{{ ... }}` as template code. Every Grafana legend such as `{{status}}` or `{{service}}` inside a chart template must be written as `{{ "{{status}}" }}` so `helm template` does not fail or eat the legend.
+  - **Render and validate before applying:**
+    ```bash
+    helm template apollo11 stages/stage6/helm/apollo11 -f stages/stage6/helm/apollo11/values-dev.yaml \
+      -s templates/observability/grafana/dashboard-booking-slo.yaml \
+      | python3 -c 'import sys,yaml,json; d=yaml.safe_load(sys.stdin); json.loads(d["data"]["dashboard.json"]); print("valid JSON")'
+    helm template apollo11 stages/stage6/helm/apollo11 -f stages/stage6/helm/apollo11/values-dev.yaml \
+      -s templates/observability/grafana/deployment.yaml | kubectl diff -f -
+    ```
+  - **Reload vs restart:** editing an *already mounted* dashboard ConfigMap updates the projected file within ~1 minute and reloads without restarting Grafana. Adding a new ConfigMap changes the Deployment (`strategy: Recreate`), so Grafana restarts and you must restart your port-forward. The Kustomize path uses pre-rendered `overlays/base/generated.yaml`, so use the Helm path here.
+- **Undo:** `git checkout -- stages/stage6/helm/apollo11/templates/observability/grafana/deployment.yaml`, delete your new template, and run `signals-lab.sh apply <current> helm` (which does not prune removed ConfigMaps, so also run `kubectl delete cm grafana-dashboard-slo -n apollo-observability`) or `apply.sh --mode helm --env dev --skip-build` (`helm upgrade --install` prunes it automatically).
+
+## Break and fix
+
+:::caution[Unverified]
+These provisioning and dashboard authoring drills were written from the Stage 6/7 charts and Grafana 10.4 docs and have not yet been captured from a live run.
+:::
+
+All reversible: restore with `git checkout` on any edited chart files, re-apply, and delete extra ConfigMaps.
+
+1. **Fix a real dashboard bug.** The shipped `Booking Service` dashboard (`dashboard-booking.yaml`) colours its p50/p95/p99 latency stat panels yellow at `80` and red at `95` — numbers copied from a percentage. Change their thresholds through the chart to match `ApolloBookingLatencyP95High` (`250` / `500` ms) and verify the provisioned JSON changed.
+2. **Per-service 5xx ratio panel with a variable.** Add a panel to your `Booking SLO` dashboard driven by `$service` that computes the 5xx error ratio per service and returns *nothing* for services with zero traffic. Ship it through the chart with a `{{service}}` legend.
+3. **Datasource drift.** Edit the Prometheus datasource's *Scrape interval* in the UI, restart `deploy/grafana`, and explain what happens to your edit.
+4. **Annotations from alerts.** Configure `Booking SLO` to draw a vertical marker whenever `ApolloBookingErrorBudgetBurn` is firing, then trigger `slo-lab.sh` to see it.
+5. **Stage 7: cache hit ratio.** On Stage 7, add a *Search cache hit ratio* panel to a shipped dashboard, run the k6 load with cache on (ratio > 0.9) and cache off (0 or empty).
+
+<details>
+<summary>How to check / solution</summary>
+
+1. In `stages/stage6/helm/apollo11/templates/observability/grafana/dashboard-booking.yaml`, set the three latency stat panels' `fieldConfig.defaults.thresholds.steps` to green base (`null`), yellow `250`, red `500` (leave the *Booking Error Rate* `percentunit` stat at `0.01`/`0.05`). Re-apply and check: `G /api/dashboards/uid/apollo-booking | jq '.dashboard.panels[] | select(.type=="stat" and (.title | endswith("(ms)"))) | {title, steps: .fieldConfig.defaults.thresholds.steps}'`.
+2. Query: `(sum by (service) (rate(http_requests_total{service=~"$service",status=~"5.."}[$__rate_interval])) or sum by (service) (rate(http_requests_total{service=~"$service"}[$__rate_interval])) * 0) / sum by (service) (rate(http_requests_total{service=~"$service"}[$__rate_interval]))`. In a Helm template, `$service` and `$__rate_interval` need no escaping, while `{{service}}` must be written `{{ "{{service}}" }}`. Check `.dashboard.templating.list[].name` includes `service` and `.meta.provisioned` is `true`.
+3. Provisioned datasources are re-applied from `ConfigMap/grafana-datasources` at startup, so UI changes disappear on restart (`G /api/datasources/uid/prometheus | jq .jsonData.timeInterval` returns `"30s"`). Edit the ConfigMap in the chart to persist datasource changes.
+4. Dashboard settings → **Annotations → New**: datasource Prometheus, query `ALERTS{alertname="ApolloBookingErrorBudgetBurn", alertstate="firing"}`, *Series value as timestamp* off. Run `slo-lab.sh`; an annotation marker spans the firing window.
+5. Query: `sum(rate(cache_hits_total{service="search"}[$__rate_interval])) / (sum(rate(cache_hits_total{service="search"}[$__rate_interval])) + sum(rate(cache_misses_total{service="search"}[$__rate_interval])))`, unit `Percent (0.0-1.0)`, editing `stages/stage7/helm/apollo11/templates/observability/grafana/`. With no search traffic the ratio is empty (`0/0`), which is expected. See [cache-aside](../learn/scaling/cache-aside.md) and [Stage 7](../stage-7.md).
+
+</details>
 
 ## If it fails
 
@@ -195,9 +247,12 @@ Expected: two entries. One is `Apollo11 Booking SLO apollo-booking-slo`, the pro
 |---|---|---|
 | `Save & test` fails for Loki or Tempo | Backend not installed yet (substage below 4 or 5) or not Ready | `kubectl get pods -n apollo-observability` |
 | Variable dropdown empty | Wrong datasource on the variable, or metric name typo | Variables → **Preview of values** |
-| Panel shows **No data** | Empty window, rule returns nothing on purpose, wrong range, `=` used with multi-value | Query inspector → Data, then the same query in Prometheus |
-| New ConfigMap dashboard never appears | Not listed in the projected volume, or JSON invalid | `kubectl logs deploy/grafana -n apollo-observability --tail=30 \| grep -i provision` |
+| Panel shows **No data** | Empty window, rule returns nothing on purpose, wrong range, `=` used with multi-value, or `$__rate_interval` too short | Query inspector → Data, then the same query in Prometheus |
+| *Datasource not found* in a shipped dashboard | Exported "for sharing externally" (`${DS_...}`) or wrong uid | `grep -o '"uid":"[^"]*"' learner-work/stage6/work/live/booking-slo.json \| sort -u` |
+| Legends blank after shipping | Helm consumed `{{service}}` | Render with `helm template` and inspect `legendFormat` |
+| New ConfigMap dashboard never appears | Not listed in the projected volume, or JSON invalid | `kubectl exec -n apollo-observability deploy/grafana -- ls /var/lib/grafana/dashboards`; `kubectl logs deploy/grafana -n apollo-observability --tail=30 \| grep -i provision` |
 | "A dashboard with the same uid already exists" | A manual copy has the same `uid` | Delete the copy or change `uid` |
+| No edit buttons in the UI | Viewing anonymously as Viewer | Sign in as `admin` |
 | Login fails | The password comes from `Secret/grafana-admin` | `kubectl get secret grafana-admin -n apollo-observability -o jsonpath='{.data.password}' \| base64 -d` |
 
 ## Check yourself
@@ -218,4 +273,10 @@ The ratio rules return no value when there are no eligible booking requests, by 
 <summary>Why can you not save a change to "Booking Service" in the UI?</summary>
 
 It is provisioned from a file, and the provider does not allow UI updates. Change the ConfigMap in Git (the chart) instead.
+</details>
+
+<details>
+<summary>A panel uses <code>rate(x[1m])</code> and goes blank when you zoom out to 7 days. Why, and what is the fix?</summary>
+
+At a wide range Grafana picks a step larger than the window, so samples are skipped or the window holds fewer than two samples. Use `$__rate_interval`, which is at least four times the datasource's `timeInterval` and grows with the step.
 </details>

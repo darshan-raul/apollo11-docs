@@ -174,7 +174,25 @@ spec:
 
 Keep the two failure states straight:
 - **`Accepted=False` (`NotAllowedByListeners`):** The Gateway's `allowedRoutes` blocked this `HTTPRoute` from attaching.
-- **`ResolvedRefs=False` (`RefNotPermitted`):** The `HTTPRoute` attached, **but** it points to a Service in another namespace without a `ReferenceGrant` (or points to a non-existent Service/port, returning HTTP `500` from Envoy).
+- **`ResolvedRefs=False` (`RefNotPermitted`):** The `HTTPRoute` attached, **but** it points to a Service in another namespace without a `ReferenceGrant`. Envoy answers HTTP `500` for that host.
+- **`ResolvedRefs=False` (wrong Service name or port):** The same condition with a different reason (commonly `BackendNotFound`; the exact string varies by Envoy Gateway version). Also HTTP `500`.
+- **All conditions `True` but HTTP `503`:** the reference resolves, yet the Service has no ready endpoints. Route status checks references, not Pods; look at the EndpointSlice.
+
+### Listener status
+
+The Gateway reports per listener, not just overall:
+
+```bash
+kubectl get gateway apollo-gateway -n apollo-airlines-apps \
+  -o jsonpath='{range .status.listeners[*]}{.name}: attachedRoutes={.attachedRoutes} {range .conditions[*]}{.type}={.status} {end}{"\n"}{end}'
+```
+
+| Field | Healthy for `apollo-gateway` | When it changes |
+|---|---|---|
+| `attachedRoutes` | `http` one higher than `https` (`https-redirect` binds only to `sectionName: http`; routes without `sectionName` attach to both) | A route is rejected by `allowedRoutes`, `sectionName` or hostname |
+| `Accepted` | `True` | Invalid listener (port/protocol conflict) |
+| `Programmed` | `True` | Envoy has not loaded the listener yet |
+| `ResolvedRefs` | `True` | `https` goes `False` (`InvalidCertificateRef`) when `apollo-tls-secret` is missing; `http` keeps serving |
 
 - **No status at all:** if `kubectl get httproute <name> -o jsonpath='{.status}'` is empty, no controller claimed the route. The usual cause is a `parentRefs` typo, or a missing `namespace` on a parent in another namespace.
 - **`Accepted=False` (`NoMatchingListenerHostname`):** the listener has a `hostname` that the route's `hostnames` do not overlap.
@@ -192,7 +210,7 @@ Keep the two failure states straight:
 
 ### Common `HTTPRoute` authoring patterns
 
-Beyond single-hostname matching, `HTTPRoute` expresses path matching, header routing, and weighted traffic splits without controller-specific annotations:
+Beyond single-hostname matching, `HTTPRoute` expresses path matching, header routing, and weighted traffic splits without controller-specific annotations. These are `spec.rules` fragments; `flight-v2` is a placeholder, not an Apollo Service. A complete route you can apply to the Stage 2 Gateway is in [Operate the edge, Task 4](../../operate/ingress-and-gateway.md#task-4-add-a-new-host-with-path-routing-through-envoy-gateway), and a canary exercise with a real second Service is in [Break and fix](../../operate/ingress-and-gateway.md#break-and-fix):
 
 ```yaml
 # 1. PathPrefix + Exact path routing
@@ -214,6 +232,16 @@ rules:
       - {name: flight, port: 8081, weight: 90}
       - {name: flight-v2, port: 8081, weight: 10}
 ```
+
+### Status is not traffic: see what Envoy loaded
+
+Conditions say what the controller accepted. To see what the proxy is actually doing, read its access log (one JSON line per request with `response_code`, `response_flags` such as `NR` no route or `UH` no healthy upstream, and `upstream_host`), or dump its live routes and clusters with `egctl` or the Envoy admin API. Find the proxy by label, never by its generated name:
+
+```bash
+kubectl get deploy,svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway
+```
+
+The commands, field meanings, safe-change workflow (`kubectl diff`, `--dry-run=server`) and upgrade/uninstall order are in [Operate the edge, Task 8](../../operate/ingress-and-gateway.md#task-8-read-envoys-own-evidence-access-log-admin-config_dump-clusters) and [Task 9](../../operate/ingress-and-gateway.md#task-9-inspect-rotate-and-add-edge-certificates).
 
 ## Under the hood (optional)
 

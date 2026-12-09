@@ -356,12 +356,12 @@ docker compose up -d --wait booking  # a person has to bring it back
 ```
 
 - **Exited process:** same container ID, `RestartCount` goes up. The Docker daemon applied the restart policy.
+- **`docker stop` / `docker compose stop`:** these are stops *you* asked the daemon for. The restart policy ignores them until the container is started again (for example with `docker compose start booking`) or the daemon restarts, so the container stays `exited`.
 
 :::caution[Unverified]
 Whether `kill 1` from inside the container ends the Go process depends on how the Go runtime treats `SIGTERM` as PID 1. Do not use `docker kill` here: Docker treats it as a deliberate stop, like `docker stop`, and may not restart the container. For a crash loop you can rely on, inject the `identity` bad-password fault in [Operate Docker and Compose, Task 7](./operate/docker-and-compose.md#task-7-fault--a-container-that-exits-immediately).
 :::
 - **Removed container:** nothing watches for a *missing* container. It stays missing until someone runs `up`.
-- **An intended stop is respected too:** `docker compose stop` is not treated as a crash.
 - **Why this matters:** this is the gap orchestration fills. In Ignition the kubelet plays the daemon's role for one Pod. In Stage 1 a controller plays *your* role and replaces what is missing.
 
 ### Step 9: See the sandbox settings hold
@@ -428,6 +428,8 @@ docker compose down          # keeps the named volumes
 
 Stop Launchpad before creating the cluster: Ignition's kind nodes also run on Docker. Use `docker compose down --volumes` only when you want a fresh start; it deletes the database data.
 
+To reclaim disk later: `docker system df` shows usage; `docker compose down --rmi local` also removes the images this project built; `docker builder prune` clears old build cache. None of these touch named volumes.
+
 ## You should now be able to explain
 
 - Why booking calls `http://flight:8081` and the browser calls `http://localhost:8081`.
@@ -436,5 +438,7 @@ Stop Launchpad before creating the cluster: Ignition's kind nodes also run on Do
 - Which data survives a restart, a recreate, `down`, and `down -v`.
 - What `restart: always` reacts to, and what it ignores.
 - Which Compose features turn into Deployments, Services, ConfigMaps, Secrets, probes and PVCs.
+
+**Operate it yourself:** [Operate Docker and Compose](./operate/docker-and-compose.md) drills the day-two loop this walkthrough only shows once: render config, change and roll one service, read healthcheck history, use profiles, watch the build cache, reclaim disk, and six unscripted challenges.
 
 **Next:** [Ignition](./ignition) builds a three-node Kubernetes cluster and runs the first Pod.

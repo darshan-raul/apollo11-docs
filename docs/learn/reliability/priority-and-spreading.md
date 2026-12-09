@@ -37,6 +37,8 @@ value: -100000
 Deployments opt in by setting `priorityClassName:` on their Pod spec (`booking` and `search` use `apollo-airlines-app-critical`; `notification` uses `apollo-airlines-app-low`; other services default to `0`):
 - **What priority changes:** Only **scheduling order and preemption**. If a critical Pod cannot fit anywhere, `kube-scheduler` may evict lower-priority Pods to free room.
 - **What priority does NOT change:** Higher-priority Pods do **not** get extra CPU shares or lower latency once running (that belongs to `resources.requests`/`limits`). Priority does still matter once running in one place: under node pressure, the kubelet evicts lower-priority Pods before higher-priority ones among Pods above their requests ([Requests, limits and pressure](./requests-limits-and-pressure)).
+- **`preemptionPolicy: Never`** on a class keeps its Pods ahead in the scheduling queue but forbids them to evict anyone. Use it for important batch work that must not disrupt running services.
+- **Preemption respects PDBs only on a best-effort basis:** the scheduler prefers victims whose eviction does not violate a PDB, but will violate one if there is no other way.
 
 ## 2. `topologySpreadConstraints`: spreading across worker nodes
 
@@ -75,6 +77,16 @@ Do the skew math on Apollo's 3-node `kind` cluster (`apollo11-control-plane` + `
 
 *(Note also the scheduling boundary: `topologySpreadConstraints` runs **only when placing new Pods**—if a downed worker recovers later, Kubernetes does not automatically move already-running Pods back until a rollout or descheduler recreates them.)*
 
+**Cordoned nodes count as tainted too.** `kubectl cordon` adds the `node.kubernetes.io/unschedulable:NoSchedule` taint, which `search` does not tolerate. With `Honor`, a cordoned worker drops out of the skew math, so during maintenance all `search` replicas can stack on the remaining worker instead of going `Pending`. That keeps the service up, at the cost of spread.
+
+### Other spread fields you will meet
+
+| Field | Default | When it matters |
+|---|---|---|
+| `nodeAffinityPolicy` | `Honor` | Nodes excluded by the Pod's `nodeSelector`/required affinity are left out of the skew math |
+| `matchLabelKeys: [pod-template-hash]` | unset | During a rolling update, old and new ReplicaSet Pods both match `app: search`. With this key only Pods of the same ReplicaSet are counted, so old Pods don't block placement of new ones |
+| `minDomains` | unset (1) | With `DoNotSchedule`, treat the spread as violated until at least this many domains (nodes) exist, forcing Pods to wait for more nodes rather than stack |
+
 ## Inspect schema, PriorityClasses, and live node spread
 
 ```bash
@@ -92,6 +104,8 @@ To verify whether `kube-scheduler` actually preempted lower-priority Pods to mak
 ```bash
 kubectl get events -A --field-selector reason=Preempted
 ```
+
+On an idle lab cluster this list is usually empty: kind nodes report the host's full CPU count, so nothing is ever short. To see preemption happen, and to break and repair `search`'s spread rule, work through [Watch scheduler preemption happen](../../operate/drains-and-disruptions.md#watch-scheduler-preemption-happen) and [Task 6: Predict topology spread across taints and cordons](../../operate/drains-and-disruptions.md#task-6-predict-topology-spread-across-taints-and-cordons) in Operate drains, disruptions and probe failures.
 
 ## Check your understanding
 

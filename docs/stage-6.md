@@ -70,6 +70,10 @@ Stage 6 adds the three signals that answer these questions:
 | `OBSERVABILITY.md` | Alert delivery, silences, edge routing and Grafana correlation walkthrough | New |
 | `SIGNALS.md` | The ordered signal path this page follows | New |
 
+:::caution[Argo CD route unverified in Stage 6]
+`stages/stage6/argocd/` adds a fourth Application, `apollo11-observability`, for the shared `apollo-observability` stack. Its live convergence has not been verified (see the verification status at the top of this page). Use the Helm route for Stage 6. If you try Argo CD anyway, the operating steps are the same as Stage 5's ([Operate Argo CD](./operate/argocd.md)) with `stages/stage6/argocd/scripts/bootstrap.sh`.
+:::
+
 ## Walkthrough
 
 Set the context once. Every Stage 6 script refuses to run against any other context.
@@ -175,13 +179,22 @@ curl -sG localhost:19090/api/v1/query \
 ```
 
 - Every service appears, even with no user traffic, because the kubelet's probes call `/healthz/live` and `/healthz/ready` every few seconds and those requests are counted too. Exclude them with `path!~"/healthz.*|/readyz"` to see real traffic. The [discovery chapter](./learn/observability/discovery-and-collection) covers the full selector chain.
-- **Prometheus Web UI walkthrough (`http://localhost:19090`):**
-  - **Graph / Table:** Run PromQL expressions (such as `sum by (service) (rate(http_requests_total[2m]))`) and switch between instant **Table** values and **Graph** time series.
-  - **Status → Target health** (called *Targets* before Prometheus 3): verify that all scrape pools (`serviceMonitor/apollo-observability/*`, `probe/apollo-observability/*`) show state **UP**, and inspect the last scrape and error.
-  - **Status → Service discovery:** inspect pre-relabel `__meta_kubernetes_*` labels and see which targets were **dropped** and which were kept.
-  - **Status → Rule health** and **Alerts:** inspect rule evaluation times, and follow alerts as they move **Inactive → Pending → Firing**.
-  - **Status → Configuration** and **Status → TSDB status:** read the live `prometheus.yml` that the Operator generated, and check head series and label-value cardinality.
+- **Prometheus Web UI walkthrough (`http://localhost:19090`, Prometheus 3 labels):**
+  - **Query** (`/query`): Run PromQL expressions (such as `sum by (service) (rate(http_requests_total[2m]))`) and switch between instant **Table** values and **Graph** time series.
+  - **Status → Target health** (`/targets`, called *Targets* before Prometheus 3): verify that all scrape pools (`serviceMonitor/apollo-observability/*`, `probe/apollo-observability/*`) show state **UP**, and inspect the last scrape and error.
+  - **Status → Service discovery** (`/service-discovery`): inspect pre-relabel `__meta_kubernetes_*` labels and see which targets were **dropped** and which were kept.
+  - **Status → Rule health** (`/rules`) and **Alerts** (`/alerts`): inspect rule evaluation times, and follow alerts as they move **Inactive → Pending → Firing**.
+  - **Status → Configuration** (`/config`) and **Status → TSDB status** (`/tsdb-status`): read the live `prometheus.yml` that `prometheus-operator` generated, and check head series and label-value cardinality.
   - Adding your own scrape target, debugging a missing one, and changing retention are tasks in [Operate Prometheus](./operate/prometheus.md).
+- **Guided observation: a request to scrape is not a scrape** (from `SIGNALS.md`, substage 1). Delete the search monitor, watch its target leave `/targets` after the next reload, then restore it from the chart:
+
+  ```bash
+  kubectl -n apollo-observability delete servicemonitor search
+  sleep 60; curl -s localhost:19090/api/v1/targets | jq -r '.data.activeTargets[].labels.job' | sort -u   # no "search"
+  bash stages/stage6/scripts/signals-lab.sh apply 1 helm                                                  # use your current substage
+  ```
+
+  Restore by re-running the substage, not by re-applying a saved `kubectl get -o yaml` dump (server fields such as `resourceVersion` break the next apply). With the target gone there is no `up{job="search"}` series at all, so an `up == 0` alert cannot fire; [Operate Prometheus](./operate/prometheus.md#break-and-fix-tell-down-from-missing) contrasts this with a target that is present but `DOWN`.
 - **Compared with Stage 5:** the first time Apollo has history. "What was booking's request rate ten minutes ago?" now has an answer.
 
 ### Step 3: Dashboards: a view, not a store
@@ -194,6 +207,8 @@ curl -s localhost:13000/api/health
 ```
 
 Open `http://localhost:13000` (`admin` / `apollo-admin`, from `observability.grafana` in [`values.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/values.yaml)). Grafana is also routed through the Stage 2 Envoy Gateway at `grafana.apollo.local`.
+
+In [k9s](./flight-deck/k9s), `:pods apollo-observability` lists the whole stack: `l` on the Prometheus or Alloy Pod shows its logs, and `Shift-F` on the Grafana Pod port-forwards it without a separate `kubectl` terminal.
 
 | Dashboard (folder `Apollo11`) | Shows |
 |---|---|
@@ -210,6 +225,16 @@ Open `http://localhost:13000` (`admin` / `apollo-admin`, from `observability.gra
 - **What happens:** Grafana sends PromQL to Prometheus and draws the answer. Dashboards and datasources are ConfigMaps in the chart, so every install gets the same views.
 - **Why it matters that Grafana stores nothing:** if Grafana is down, no data is lost. Prometheus keeps scraping. The reverse also holds: a healthy dashboard can show an empty panel when no samples exist.
 - **Watch out:** the Loki and Tempo datasources are already configured, but Loki and Tempo are not installed until Steps 5 and 6. A configured datasource proves nothing about whether that signal works.
+- **Guided observation: Grafana is only a view** (from `SIGNALS.md`, substage 2). Scale it away and Prometheus keeps answering:
+
+  ```bash
+  kubectl -n apollo-observability scale deployment/grafana --replicas=0
+  curl -s localhost:13000/api/health || echo "Grafana down"; curl -s localhost:19090/-/ready   # Prometheus still ready
+  kubectl -n apollo-observability scale deployment/grafana --replicas=1
+  kubectl -n apollo-observability rollout status deployment/grafana --timeout=120s              # then restart the 13000 port-forward
+  ```
+
+- **Dashboards are files, not clicks:** the five dashboards are provisioned from ConfigMaps, so Grafana refuses to save UI edits over them. Building a panel, adding a variable, and shipping a dashboard through the chart are in [Operate Grafana](./operate/grafana.md).
 
 ### Step 4: Turn "is booking OK?" into a number
 
@@ -298,12 +323,34 @@ loki.source.kubernetes "pods" {
 loki.write "local" { endpoint { url = "http://loki.apollo-observability.svc.cluster.local:3100/loki/api/v1/push" } }
 ```
 
-- **What happens:** each Alloy (`grafana/alloy:v1.18.0`) Pod streams container logs via the **Kubernetes `pods/log` API** (`loki.source.kubernetes`, replacing end-of-life Promtail without needing host `/var/log/pods` mounts), filters to `apollo-airlines-(.*-)?(apps|ui)` namespaces on its own node, attaches `namespace`, `service`, `pod`, and `container` labels, and pushes them to Loki. Loki keeps them on a `1Gi` PVC. `values.yaml` sets `retention: 168h`, but the Loki config does not enable compactor retention, so old chunks are never deleted (see [Operate the Collector, Loki and Tempo](./operate/otel-loki-tempo.md#task-3-logql-workout)).
+- **What happens:** each Alloy (`grafana/alloy:v1.18.0`) Pod streams container logs via the **Kubernetes `pods/log` API** (`loki.source.kubernetes`, replacing end-of-life Promtail without needing host `/var/log/pods` mounts), filters to `apollo-airlines-(.*-)?(apps|ui)` namespaces on its own node, attaches `namespace`, `service`, `pod`, and `container` labels, and pushes them to Loki. Loki keeps them on a `1Gi` PVC. `values.yaml` sets `retention: 168h`, which renders into `limits_config.retention_period`, but [`loki/config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/helm/apollo11/templates/observability/loki/config.yaml) has no `compactor` block with `retention_enabled: true`, so Loki 2.9 does not delete old chunks. In practice the PVC size is the limit (see [Operate the Collector, Loki and Tempo](./operate/otel-loki-tempo.md#task-3-logql-workout)).
 - **Why a DaemonSet:** scoping each collector Pod via `spec.nodeName` balances log streaming per node across every Pod, including ones scheduled later.
 - **Why Loki indexes only labels:** labels pick the streams; `|= "text"` or `| json | request_id="..."` then searches inside them. That keeps the index small. As with metrics, don't make IDs into labels.
 - **What's in a line:** all five backend services emit JSON with `timestamp`, `level`, `service`, `request_id` (`X-Request-ID`), `trace_id`, `span_id`, `message`. In Stage 6, you can correlate in Loki by either `trace_id` or `request_id` (Step 7).
 - **Compared with Stage 5:** `kubectl logs` read one Pod's current container. Here you query every service at once, and lines from deleted Pods are still there.
 - **Watch out:** finding *old* lines proves nothing about *current* collection. To test the pipeline, look for a request you just made.
+
+**Watch log shipping stop and recover.** This is the drill from [`SIGNALS.md`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/SIGNALS.md#exact-signal-failure-commands). Send a fresh marker before, during and after the break. Use the in-cluster `curl` form from SIGNALS.md row 4, and query each marker with `{namespace="apollo-airlines-apps"} |= "<marker>"`:
+
+```bash
+kube() { kubectl --context "$KUBE_CONTEXT" "$@"; }
+# Break: no node carries this label, so the DaemonSet schedules zero Pods
+kube -n apollo-observability patch daemonset alloy --type=merge \
+  -p '{"spec":{"template":{"spec":{"nodeSelector":{"apollo11.io/log-break":"true"}}}}}'
+kube -n apollo-observability get ds alloy            # DESIRED 0, CURRENT 0
+# Recover
+kube -n apollo-observability patch daemonset alloy --type=merge \
+  -p '{"spec":{"template":{"spec":{"nodeSelector":{"apollo11.io/log-break":null}}}}}'
+kube -n apollo-observability rollout status daemonset/alloy --timeout=120s
+```
+
+- **What you see:**
+  - While Alloy is gone, `kubectl logs deploy/flight` shows the marker but Loki does not.
+  - Pods, Loki and Grafana all stay `Running`.
+  - After recovery, a *new* marker arrives.
+  - Whether the marker sent during the outage appears later depends on where Alloy resumes tailing, so it is not the proof. The new marker is.
+- **Why this matters:** a log pipeline fails silently. The only reliable health check is "a line I just wrote is queryable now".
+- Operator detail (Alloy's component UI, LogQL, changing the pipeline): [Operate the Collector, Loki and Tempo](./operate/otel-loki-tempo.md#task-3-logql-workout).
 
 ### Step 6: Traces: follow one booking through four services
 
@@ -352,8 +399,35 @@ curl -s "localhost:13200/api/traces/$TRACE_ID" \
 
 - **What happens:** [`trace-test.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/scripts/trace-test.sh) logs in as the seeded passenger, books with a generated `traceparent`, waits until Tempo holds one trace containing booking, identity, flight and notification, then cancels the booking and checks the seat comes back.
 - **Why every service must forward `traceparent`:** each hop only knows the trace it was handed. If one service builds its outbound request from a fresh context, the next service starts a new trace and the chain breaks. The README lists this as a lesson from building the stage.
-- **Why a Collector in between:** apps send to one nearby endpoint and don't need to know about Tempo. Batching, memory limits and the backend choice live in one config.
+- **Why a Collector in between:** apps send to one stable endpoint (`Service/otel-collector`, which load-balances across the DaemonSet's Pods) and don't need to know about Tempo. Batching, memory limits and the backend choice live in one config.
+- **Two pipelines, one used:** the `traces` pipeline exports to Tempo. The Go SDKs also push OTLP *metrics*, but the `metrics` pipeline sends them only to `debug` (a log line). Prometheus scraping `/metrics` stays the metrics source of record.
 - **Tracing is out of band:** if the Collector can't reach Tempo, bookings keep working and traces are silently lost. That is good for passengers, and a reason to check traces as their own pipeline.
+
+**Watch trace export fail and recover.** This is the drill from `SIGNALS.md`. It points the Tempo exporter at an unused port in place:
+
+```bash
+kube() { kubectl --context "$KUBE_CONTEXT" "$@"; }
+kube -n apollo-observability get configmap otel-collector-config -o json \
+  | jq '.data |= with_entries(.value |= sub("svc.cluster.local:4317"; "svc.cluster.local:1"))' \
+  | kube replace -f -
+kube -n apollo-observability rollout restart daemonset/otel-collector
+kube -n apollo-observability rollout status daemonset/otel-collector --timeout=120s
+bash stages/stage6/scripts/trace-test.sh          # booking still 201; the trace never completes, so the script fails
+kube -n apollo-observability logs ds/otel-collector --tail=50 | grep -iE 'export|retry|refused|unavailable'
+# Recover from the chart (never from a saved live object), then prove a NEW trace
+bash stages/stage6/scripts/signals-lab.sh apply 5 helm   # or your current substage (6); a full install: apply.sh --mode helm --env dev --skip-build
+kube -n apollo-observability rollout restart daemonset/otel-collector
+kube -n apollo-observability rollout status daemonset/otel-collector --timeout=120s
+bash stages/stage6/scripts/trace-test.sh
+```
+
+:::caution[Unverified]
+The exact Collector log wording was not captured from a live run. Expect `Exporting failed` / `Will retry the request after interval` messages naming `rpc error: code = Unavailable`, but check what your run prints.
+:::
+
+- **What you see:** the booking API and Pods are healthy, the Collector Pods are `Ready` (the health check only says the process is up), and the Collector logs show export retries.
+- **Why this matters:** "Ready" is not "delivering". The Collector's own counters (`otelcol_exporter_send_failed_spans`) and a fresh trace are the evidence.
+- Operator detail (self-metrics, safe config changes, SDK setup, and querying traces with TraceQL): [Operate the Collector, Loki and Tempo](./operate/otel-loki-tempo.md).
 - **Compared with Steps 2 and 5:** a p95 says "some bookings were slow". A trace says "*this* booking spent its time in the flight seat update".
 
 ### Step 7: Correlate one booking across all three signals
@@ -524,9 +598,16 @@ The steps above install and check the stack with scripts. These runbooks have yo
 | Target listed but `down` | Pods gone or `/metrics` failing | `curl -s localhost:19090/api/v1/targets \| jq '.data.activeTargets[] \| {job: .labels.job, lastError}'` |
 | `apollo:booking_error_ratio:5m` returns `[]` | No eligible bookings in the window (by design) | Make a booking, wait 30–60 s |
 | Grafana panel empty, Prometheus has data | Wrong time range or datasource, or Grafana not ready | `curl localhost:13000/api/health` |
+| Target vanished, `ApolloServiceDown` silent | Deployment scaled to 0 or no endpoints: no target means no `up` series | `kubectl get endpointslices -n apollo-airlines-apps -l kubernetes.io/service-name=<svc>`; query `absent(up{job="<svc>"})` |
+| Rule group missing from `/api/v1/rules` | `PrometheusRule` label or namespace not selected by `Prometheus/apollo` | `kubectl get prometheusrule -n apollo-observability --show-labels`; `kubectl logs deploy/prometheus-operator -n apollo-observability` |
+| Alert firing in Prometheus, no payload at `alert-receiver` | Silence, inhibition, `group_wait`, or an edited Alertmanager config never reloaded | `curl -s localhost:19093/api/v2/alerts`; `curl -s localhost:19093/api/v2/status \| jq -r .config.original` |
+| "Cannot save provisioned dashboard" in Grafana | Dashboards are provisioned from ConfigMaps | Export the JSON and ship it through the chart ([Operate Grafana](./operate/grafana.md#task-6-load-your-dashboard-the-way-the-chart-does)) |
 | Old logs in Loki, no new ones | Alloy not running on that node | `kubectl get ds alloy -n apollo-observability` |
 | Bookings work, no new traces | Collector can't export to Tempo | `kubectl logs -n apollo-observability ds/otel-collector --tail=20` |
 | Trace missing one service | That hop didn't forward `traceparent` | Check the service's outbound call uses the request context |
+| `\| json \| service="booking-service"` returns nothing | The JSON field `service` collides with the stream label `service`, so Loki renames it `service_extracted` | Filter with `service_extracted="booking-service"` or the stream label `service="booking"` |
+| Tempo **Service Graph** tab is empty | Tempo's metrics-generator is not enabled in Stage 6, so no service-graph metrics exist | Expected; use the trace waterfall instead |
+| TraceQL `{ service.name = "booking" }` errors or is empty | Attributes need a scope: `resource.` / `span.` or a leading `.` | Use `{ resource.service.name = "booking" }` |
 | `signals-lab.sh` refuses a substage | You went backwards | `bash stages/stage6/scripts/teardown.sh --purge`, then start again |
 
 The [troubleshooting page](./troubleshooting) has more.

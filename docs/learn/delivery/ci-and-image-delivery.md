@@ -26,7 +26,7 @@ When `docker build` pushes an image to GHCR, it does not upload one monolithic b
 | **Filesystem layers** | Immutable, content-addressed `.tar.gz` rootfs diffs identified by `sha256` digest. | Nodes cache and share base layers (e.g., Alpine) across services instead of re-downloading them. |
 | **Config blob** | JSON metadata (`USER`, `ENV`, `CMD`/`ENTRYPOINT`, `WORKDIR`, OS/architecture). | `kubelet` checks the config blob's numeric `USER` against `runAsNonRoot: true` before starting the container. |
 | **Manifest JSON** | Small JSON document tying one config blob digest to an ordered list of layer digests; its own SHA-256 hash is the **image digest**. | `image@sha256:...` pins the exact manifest bytes, transitively locking every layer and config field. |
-| **Image Index (manifest list)** | Top-level manifest mapping `linux/amd64`, `linux/arm64`, etc. to platform-specific manifests. | `docker buildx imagetools inspect` reads this index so one reference can serve Intel/AMD servers and Apple Silicon laptops. Apollo's CI builds a single `linux/amd64` image (it loads the image into the runner's Docker to scan it), so its GHCR tags point at one manifest, not an index. |
+| **Image Index (manifest list)** | Top-level manifest mapping `linux/amd64`, `linux/arm64`, etc. to platform-specific manifests. | `docker buildx imagetools inspect` reads this index so one image reference works on Intel/AMD servers and Apple Silicon laptops. Apollo's CI publishes a single `linux/amd64` image (loaded into the runner's Docker to scan it, so GHCR tags point at one manifest with no index); arm64 hosts run it under emulation or build locally. |
 
 ### 2. Tag mutability vs. `@sha256:...` digests
 
@@ -44,7 +44,7 @@ Container scanners inspect two distinct software inventories inside an image:
   - **Image signing (`cosign` / Sigstore):** Cryptographically signs the `@sha256:...` digest (often keyless via GitHub Actions OIDC) so cluster admission controllers (Kyverno, Policy Controller) can reject unsigned or tampered images.
   - **SLSA provenance:** Verifiable build attestation proving *which* repository, commit, and CI workflow produced that exact digest.
 
-*Where Apollo stands today:* `.github/workflows/main.yml` pins third-party Actions by commit SHA (for example, `aquasecurity/trivy-action@ed142fd...` after upstream tag-hijacking risks), runs Trivy on exported tarballs *before* publishing to GHCR so scanned bytes equal published bytes, and publishes convention-pinned `sha-<commit>` / `v*` tags—without yet adding SBOM generation, `cosign` signing, or admission-controller signature enforcement.
+*Where Apollo stands today:* `.github/workflows/main.yml` pins the Trivy action by commit SHA (`aquasecurity/trivy-action@ed142fd...`, after its tags were force-pushed with malicious code) while the other actions (`actions/checkout@v4`, `docker/*`, `azure/*`) still trust movable version tags, runs Trivy on exported tarballs *before* publishing to GHCR so scanned bytes equal published bytes, and publishes convention-pinned `sha-<commit>` / `v*` tags—without yet adding SBOM generation, `cosign` signing, or admission-controller signature enforcement.
 
 ## Inside Apollo's CI pipeline (`test/ci.sh` & `.github/workflows/main.yml`)
 
@@ -58,7 +58,7 @@ In `.github/workflows/main.yml`, every push runs four disciplined gates before a
 
 | Stage | What runs | Why it exists |
 |---|---|---|
-| **1. `lint` (`test/ci.sh`)** | Pins **Helm `v4.3.1`**, `helm lint`, `helm template`, `kubectl kustomize`, `argocd/scripts/validate.sh`, `shellcheck`, `test/review` unit tests, `test/generated.py --check`, and **`go test -race ./...`** across Stages 5–7 | Catches template, overlay, script, and Go race-condition bugs fast and ensures the Helm chart and committed `overlays/base/generated.yaml` never drift (Helm 3 is rejected because whitespace differs). |
+| **1. `lint` (`test/ci.sh`)** | Workflow pins **Helm `v4.3.1`** (the script itself only refuses Helm 3), then `helm lint`, `helm template`, `kubectl kustomize`, `argocd/scripts/validate.sh`, `shellcheck`, `test/review` unit tests, `test/generated.py --check`, and **`go test -race ./...`** across Stages 5–7 | Catches template, overlay, script, and Go race-condition bugs fast and ensures the Helm chart and committed `overlays/base/generated.yaml` never drift (Helm 3 is rejected because whitespace differs). |
 | **2. `build` (18-job matrix)** | Builds 6 services × 3 stages (`5`, `6`, `7`) with **numeric non-root UIDs** (`Go 1.27.3` builder, `VITE_*` URLs injected for `frontend`); on pushes to `main` or `v*` tags it also saves the scanned image as a tarball artifact (PR runs build and scan only) | Produces reproducible artifacts once, independent of developer laptops. |
 | **3. Trivy Gate (`v0.75.0`)** | Inside each `build` matrix job, scans the saved image (`CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: 1`, `vuln-type: os,library`) **before pushing** | Prevents publishing vulnerable images into GHCR; failing CVEs stop the pipeline before `publish` runs. |
 | **4. `publish` (18-job matrix)** | Downloads scanned tarballs on `main` / `v*` tags (`packages: write`) and pushes `sha-<commit>`, `latest`, and release tags (`v*`) to GHCR | Guarantees the bytes pushed to GHCR are byte-for-byte identical to the bytes Trivy scanned—no rebuild between scan and push. |
@@ -79,14 +79,17 @@ These are the GitHub Actions building blocks `main.yml` uses. [Operate GitHub Ac
 
 ## Day-to-day CI, Trivy, and GHCR operations
 
+[Operate GitHub Actions CI](../../operate/github-actions.md) walks through `main.yml` block by block (triggers, `needs`, the 18-job matrix, `if:` gates, `permissions`, `GITHUB_TOKEN`, artifacts, tag rules), shows how to read a failed run, runs the full pipeline on your fork into kind, and ends with operator challenges. The commands below are the short version.
+
 ### Inspect GitHub Actions runs and run the Trivy gate locally
 
 ```bash
-# List recent CI runs and inspect any failed job logs
-gh run list --workflow=main.yml --limit 5
+# List recent CI runs and inspect any failed job logs (gh is not installed by prep.sh; -R targets upstream)
+gh run list --workflow=main.yml --limit 5 -R darshan-raul/Apollo11
 # STATUS  TITLE                    WORKFLOW  BRANCH  EVENT  ID
 # ✓       Stage 5 delivery polish  CI        main    push   40009537140
-gh run view 40009537140 --log-failed
+gh run view 40009537140 --log-failed -R darshan-raul/Apollo11   # only the failing steps' logs
+gh run rerun <run-id> --failed                                    # rerun failed jobs (your fork)
 
 # Build Stage 5 images locally and run the exact CI Trivy gate before pushing
 bash stages/stage5/scripts/build-images.sh --skip-load
@@ -101,7 +104,7 @@ Expected passing output ends with `Total: 0 (HIGH: 0, CRITICAL: 0)` and exit cod
 # Authenticate Docker to GHCR using a GitHub PAT with read:packages / write:packages
 echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
 
-# Inspect the manifest and immutable sha256 digest in GHCR (single-platform for Apollo's images)
+# Inspect the manifest and immutable sha256 digest in GHCR (single linux/amd64 image: CI builds with load: true, no multi-arch index)
 docker buildx imagetools inspect ghcr.io/darshan-raul/apollo11/stage5/booking:sha-18c887e
 
 # Cut a semver tag to trigger CI's v* publish workflow (needed for values-prod.yaml tag: v1.0.0)
@@ -124,7 +127,7 @@ containers:
 |---|---|---|
 | `overlays/base/generated.yaml is stale` (`test/generated.py --check`) | You edited `stages/stage{5,6,7}/helm/apollo11/` without regenerating the Kustomize base | Ensure Helm `v4.3.1` is active (`helm version`), run `python3 test/generated.py`, review `git diff`, and commit the updated `generated.yaml` |
 | Trivy exits `1` with `CRITICAL`/`HIGH` CVEs | Outdated base package or Go dependency in `go.mod` / `requirements.txt` | Bump the dependency or base image (`apk upgrade --no-cache` is already in Dockerfiles), rebuild, and re-run `trivy image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 ...` locally |
-| `publish` job fails with `403 Forbidden` / `denied: permission_denied` | Missing `packages: write` permission in workflow; in a fork, `IMAGE_PREFIX` still points at `darshan-raul/apollo11` (the token can only write under your own namespace); or the GHCR package is linked to a different repo | Verify `permissions: { contents: read, packages: write }` on `publish` in `.github/workflows/main.yml` and check GitHub Package Settings → Manage Actions access |
+| `publish` job fails with `403 Forbidden` / `denied: permission_denied` | Missing `packages: write` permission in workflow, a fork PR (which lacks write tokens), a fork where `IMAGE_PREFIX` still points at `darshan-raul/apollo11` (the token can only write under your own namespace), or GHCR package linked to a different repo | Verify `permissions: { contents: read, packages: write }` on `publish` in `.github/workflows/main.yml`, set `IMAGE_PREFIX` to your lowercase owner on a fork, and check GitHub Package Settings → Manage Actions access |
 | Frontend calls wrong API host after deploy (`VITE_*` drift) | `frontend` bakes `VITE_IDENTITY_URL` / `VITE_FLIGHT_URL` / `VITE_BOOKING_URL` / `VITE_SEARCH_URL` at **`docker build` time** (`npm run build`), not at pod startup | Update `config.viteUrls` in `stages/stage5/helm/apollo11/values.yaml` and rebuild/re-publish the `frontend` image so CI extracts the updated `VITE_*` build args |
 
 ## Three delivery rules that prevent subtle prod bugs
@@ -141,7 +144,7 @@ Look at the Stage 5–7 Dockerfiles: Go and Python backends run as **`USER 10001
 
 ### 3. Why CI pushes to GHCR instead of running `kubectl apply` in prod
 
-In Apollo's design, GitHub Actions CI does **not** hold production `cluster-admin` kubeconfig secrets. CI's responsibility ends at building, Trivy-scanning, and pushing commit-tagged images to GHCR. Nothing in `main.yml` writes back to Git: a person promotes an image by changing its tag in Git (for Argo CD, the `image.tag` parameter in `stages/stage5/argocd/applications/<env>.yaml`), and the in-cluster **Argo CD** controller applies it (covered in the next chapter).
+In Apollo's design, GitHub Actions CI does **not** hold production `cluster-admin` kubeconfig secrets. CI's responsibility ends at building, Trivy-scanning, and pushing commit-tagged images to GHCR. Nothing in `main.yml` writes back to Git: a person opens the promotion PR that changes the image tag in Git (for Argo CD at the course pin, the `image.tag` parameter in `stages/stage5/argocd/applications/<env>.yaml`; a bot such as Renovate or Argo CD Image Updater can automate Git writes, though Apollo uses neither), and the in-cluster **Argo CD** controller pulls and applies it (covered in the next chapter).
 
 ## Check your understanding
 

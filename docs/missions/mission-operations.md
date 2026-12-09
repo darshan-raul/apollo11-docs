@@ -111,7 +111,7 @@ Stage 6 instruments all five backend services without changing their public API:
 | **Metrics** | Prometheus Operator v0.93.0 + Prometheus + Alertmanager + Blackbox Exporter | Scrapes 5 `ServiceMonitor`s, evaluates alert rules, and probes internal + Envoy HTTPS endpoints |
 | **Traces** | OpenTelemetry Collector (`:4317`) + Grafana Tempo | Captures end-to-end distributed traces spanning `booking` → `identity`, `flight`, and `notification` |
 | **Logs** | Grafana Alloy DaemonSet + Grafana Loki | Streams structured JSON logs via `loki.source.kubernetes` (`pods/log` API) carrying `request_id`, `trace_id`, and `span_id` |
-| **Correlation UI** | Grafana (`grafana.apollo.local` via Envoy Gateway) | 5 provisioned PromQL/Tempo dashboards. Trace ↔ log links live in the Loki and Tempo datasources (`derivedFields`, `tracesToLogsV2`), not in dashboard panels (`1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki in `values.yaml`) |
+| **Correlation UI** | Grafana (`grafana.apollo.local` via Envoy Gateway) | 5 provisioned PromQL/Tempo dashboards. Trace ↔ log links live in the Loki and Tempo datasources (`derivedFields`, `tracesToLogsV2`), not in dashboard panels; metric panels have no trace links or exemplars (`1Gi` PVCs for Prometheus, Grafana, Tempo, and Loki in `values.yaml`) |
 
 ## Chapter roadmap
 
@@ -146,6 +146,6 @@ In the walkthrough you will:
 - **Build & deploy** the instrumented Apollo services plus `apollo-observability` (Prometheus Operator, Prometheus, Alertmanager, Blackbox Exporter, Grafana, OTel Collector, Tempo, Loki, and Alloy) via Helm (212 checks) or Kustomize (201 checks).
 - **Inspect, break & recover** live signal pipelines step by step (`scripts/signals-lab.sh`) and tackle the 4 blind drills in `scripts/fault-drill.sh` (`servicemonitor-namespace-selector`, `notification-bad-redis-url`, `prometheusrule-label`, `otel-collector-endpoint`).
 
-**Operate it yourself:** after the walkthrough, the runbooks [Operate Prometheus](../operate/prometheus.md), [Operate alerting](../operate/alerting.md), [Operate Grafana](../operate/grafana.md) and [Operate the Collector, Loki and Tempo](../operate/otel-loki-tempo.md) have you add a scrape target, write and silence an alert, build the Booking SLO dashboard, and change the Collector pipeline.
+**Operate it yourself:** after the walkthrough, the runbooks [Operate Prometheus](../operate/prometheus.md), [Operate alerting](../operate/alerting.md), [Operate Grafana](../operate/grafana.md) and [Operate the Collector, Loki and Tempo](../operate/otel-loki-tempo.md) have you add a scrape target and `ServiceMonitor`/`PrometheusRule`, run PromQL queries, write and silence an alert (testing routes with `amtool`), build a Booking SLO dashboard with variables, and change the Collector pipeline.
 
 **Start reading:** [Signals and metrics](../learn/observability/signals-and-metrics).

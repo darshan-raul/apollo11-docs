@@ -114,7 +114,7 @@ Security in Kubernetes is never a single switch. Each control guards a different
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
 | 1 | [Identity and authorization](../learn/security/identity-and-authorization) | Users vs `ServiceAccount`s, authentication vs RBAC (`Role`/`ClusterRole`, `RoleBinding`), and least-privilege API access | 35 min |
-| 2 | [Admission and runtime](../learn/security/admission-and-runtime) | Validating/mutating admission webhooks, Pod Security Admission (`baseline`/`restricted`), `securityContext`, seccomp, native sidecars, and `kubectl debug` ephemeral containers | 35 min |
+| 2 | [Admission and runtime](../learn/security/admission-and-runtime) | Validating/mutating admission webhooks, Pod Security Admission (`baseline`/`restricted`, enforce/warn/audit), Kyverno `ClusterPolicy` (Audit → Enforce), `securityContext`, seccomp, native sidecars, and `kubectl debug` ephemeral containers | 35 min |
 | 3 | [Network policy](../learn/security/network-policy) | Why `kindnet` ignores `NetworkPolicy`, CNI enforcement (Calico), default-deny ingress/egress, and DNS egress rules | 35 min |
 | 4 | [Secrets and supply chain](../learn/security/secrets-and-supply-chain) | Why base64 `Secret`s are not encryption, Vault + ESO, opt-in Reloader `v1.4.22` (`secret.reloader.stakater.com/reload`, Postgres excluded) vs `checksum/*`, Trivy scanning, and what Cosign signing proves | 35 min |
 

@@ -10,8 +10,12 @@ description: "Learn Helm from scratch by building a minimal chart, reading Apoll
 :::info[What you will build and learn]
 - Understand Helm's **3 distinct roles** (template engine, package manager, release state manager) and the **Go `text/template` + Sprig** mental model *before* writing YAML.
 - Build and render a **3-file Helm chart from scratch**, then read Apollo's `Chart.yaml`, `values*.yaml`, `values.schema.json`, `_helpers.tpl`, and 20 templates.
-- Understand **Release Secrets (`sh.helm.release.v1.<name>.vN`)**, **3-way strategic merge upgrades**, **Helm hooks**, the **`crds/` lifecycle trap**, and **subchart `values.yaml` scoping**.
-- Test value precedence and `values.schema.json` offline, then install Stage 5, ship a broken release, roll back cleanly, and run `helm test`.
+- Understand **Release Secrets (`sh.helm.release.v1.<name>.vN`)**, **Helm 4 server-side apply upgrades**, **release statuses**, **Helm hooks**, the **`crds/` lifecycle trap**, and **subchart `values.yaml` scoping**.
+- Test value precedence and `values.schema.json` offline, preview an upgrade as a diff, then install Stage 5, ship a broken release, roll back cleanly, and run `helm test`.
+:::
+
+:::tip[Operator practice]
+This chapter explains how Helm works. [Operate Helm](../../operate/helm.md) covers day-to-day operation: installing community charts (repo and OCI), recovering stuck releases, and **operator challenges** with solutions. [Operate Kustomize](../../operate/kustomize.md) does the same for overlays.
 :::
 
 ## Why Helm exists: 3 distinct roles
@@ -205,10 +209,66 @@ Look at how Apollo applies those same template primitives inside `stages/stage5/
 3. **Conditional + scope shift (`if` and `with`):** `{{- if $appCfg.priorityClassName }}` skips the field if empty, while `{{- with .Values.probes.readiness }}` scopes `.` to `probes.readiness` and pulls `$appCfg.port` from the outer variable.
 4. **Immutable selectors stay version-free:** Notice `app.kubernetes.io/version` appears in `metadata.labels` and `podLabels`, **not** in `spec.selector.matchLabels`. `Deployment.spec.selector` is immutable after creation—putting chart or app versions inside `matchLabels` would break future upgrades!
 
+### Loops: how `range` builds five HTTPRoutes
+
+`templates/gateway/httproutes.yaml` builds a list of dicts once, then emits one `HTTPRoute` per entry (trimmed):
+
+```yaml
+{{- $services := list
+  (dict "name" "identity" "port" 8080 "ns" .Values.namespaces.apps)
+  (dict "name" "booking"  "port" 8082 "ns" .Values.namespaces.apps)
+-}}
+{{- range $svc := $services }}
+---                                   # each iteration starts a new YAML document
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $svc.name }}               # loop variable
+  namespace: {{ $svc.ns }}
+  labels:
+    {{- include "apollo11.labels" $ | nindent 4 }}   # $ = root; "." is now $svc
+spec:
+  hostnames:
+    - {{ $svc.name }}.{{ $.Values.gateway.hostSuffix }}
+{{- end }}
+```
+
+- `range $svc := $services` binds each element to `$svc` **and** rebinds `.` to it, so root lookups need `$`.
+- `---` inside the loop is what turns one template file into several Kubernetes objects.
+- `range $k, $v := .Values.someMap` iterates a map in **sorted key order**, so renders stay deterministic.
+
+### Template functions you will meet
+
+| Function | Example | What it does |
+|---|---|---|
+| `toYaml` | `{{- toYaml .Values.redis.resources \| nindent 12 }}` (`templates/infra/redis.yaml`) | Emits a whole values sub-tree as YAML; always pair with `nindent` |
+| `required` | `{{ required "set name=..." .Values.name }}` | Fails the render with your message if the value is empty |
+| `fail` | `{{- if and .Values.pdb.enabled (lt (int .Values.apps.booking.replicas) 2) }}{{ fail "PDB needs >=2 replicas" }}{{- end }}` | Aborts with a message on any condition you can express (cross-field rules the schema cannot) |
+| `toJson` | `{{ .Values.tolerations \| toJson \| quote }}` | Serialises a list or map onto one line |
+| `tpl` | `{{ tpl .Values.hostTemplate . }}` | Renders a *string value* as a template (values that reference other values) |
+| `lookup` | `{{ lookup "v1" "Secret" "ns" "name" }}` | Reads a live object during `install`/`upgrade`. Returns empty under `helm template` and under Argo CD, so never make output depend on it silently |
+| `printf`, `trunc`, `trimSuffix` | `{{ printf "%s-%s" .Release.Name "db" \| trunc 63 \| trimSuffix "-" }}` | Builds names that respect the 63-character DNS label limit |
+
+`helm create <name>` scaffolds a chart with `_helpers.tpl`, `NOTES.txt` (printed after install), `.helmignore` and a `tests/` hook. It is the usual starting point for a new chart.
+
 ## Step 4: Value layering and `values.schema.json` (offline lab)
 
 Helm merges inputs left to right—**later wins**: `values.yaml` → each `-f <file>` in order → `--set` flags.
 Remember the crucial merge rule: **maps deep-merge; lists replace completely.** Overriding `apps.booking.replicas: 3` in `values-prod.yaml` keeps `apps.booking.port` and `tier` from `values.yaml`, whereas supplying a YAML list overwrites the entire earlier list.
+
+Override recipes (checked with Helm `v4.3.1` against a scratch chart):
+
+| Goal | Syntax | Notes |
+|---|---|---|
+| Several files | `-f values-prod.yaml -f my-hotfix.yaml` | The **last** file wins for each key |
+| Nested key | `--set apps.booking.replicas=3` | Dots walk the map; escape a literal dot as `\.` (`--set 'podAnnotations.example\.com/team=sre'`) |
+| Several keys at once | `--set 'a=1,b=2'` | Commas separate pairs; quote the whole argument in the shell |
+| List element | `--set 'tolerations[0].key=dedicated'` | Builds or replaces index `0`; the rest of the list is not merged |
+| Force a string | `--set-string n=42` | `--set n=42` gives an `int64`, `--set n=true` a `bool`; `--set-string` keeps both as strings |
+| Contents of a file | `--set-file config.script=./init.sh` | Value = the file's text |
+| Delete a default | `--set podAnnotations=null` (or `key: null` in a file) | Removes the key from the merged values |
+
+`values.schema.json` is checked by `helm lint`, `helm template`, `helm install` and `helm upgrade`, always **after** all layers are merged, so a bad `--set` fails no matter which layer introduced it.
 
 Now diff Apollo's `dev` vs. `prod` renders offline and watch `values.schema.json` reject bad inputs **client-side** before touching `kube-apiserver`:
 
@@ -229,20 +289,50 @@ helm template apollo11 "$C" --set apps.booking.tier=huge
 When a template fails YAML parsing (for example, a missing `nindent`) or you need to verify admission webhooks and CRD schemas against a live cluster before mutating release state, use these inspection and dry-run commands:
 
 ```bash
-# Emit the malformed YAML with line numbers when `helm template` rejects invalid indentation
+# Print the rendered (invalid) YAML too, so you can see the broken document,
+# when `helm template` reports "YAML parse error on <file>: line N"
 helm template apollo11 "$C" -f "$C/values-dev.yaml" --debug
 
-# Inspect chart metadata, README, values, and JSON schema without installing
-helm show all "$C" | head -n 40
-helm show readme "$C"
+# Render one template only (fast feedback while editing)
+helm template apollo11 "$C" -f "$C/values-dev.yaml" -s templates/apps/booking.yaml
 
-# Validate rendered manifests against live kube-apiserver CRDs & webhooks without saving a revision
-# (keep apply.sh's bundle flags, or the release tries to own the Envoy/MetalLB objects apply.sh installed)
+# Inspect chart metadata, default values and JSON schema without installing
+helm show chart  "$C"
+helm show values "$C" | head -n 30
+helm show all    "$C" | head -n 40
+
+# Validate rendered manifests against live kube-apiserver CRDs & webhooks without saving a revision:
+# - On an existing release, --reuse-values keeps what apply.sh passed (values-dev.yaml, image.tag, bundleInstall=false)
+helm upgrade apollo11 "$C" -n apollo-airlines-apps --reuse-values --dry-run=server
+# - Or pass -f and keep apply.sh's bundle flags explicitly (otherwise Helm tries to own Envoy/MetalLB objects)
 helm upgrade apollo11 "$C" -n apollo-airlines-apps -f "$C/values-dev.yaml" --install --dry-run=server \
   --set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false
 ```
 
-Both invalid commands abort immediately with `values don't meet the specifications of the schema(s)`, naming the offending path (`/apps/booking/replicas`).
+Both invalid commands abort immediately with `values don't meet the specifications of the schema(s)`, naming the offending path (`at '/apps/booking/replicas': minimum: got 0, want 1`).
+
+:::warning[Pass the same flags the release was installed with]
+`scripts/apply.sh` installs with `--set gateway.envoy.bundleInstall=false --set metallb.bundleInstall=false` because it applies those bundles itself. `values.yaml` defaults both to `true`. An upgrade or dry-run with `-f values-dev.yaml` but without those two flags renders the ~45,000-line Envoy Gateway and MetalLB bundles into the release, which then fights the copies `apply.sh` applied. Use `--reuse-values`, or repeat every `--set` from `apply.sh`.
+:::
+
+### Preview an upgrade as a diff
+
+`--dry-run=server` proves the manifests are *accepted*; it does not show *what changes*. To review a change like a pull request, render the new manifests with the release's current values and diff them against the live cluster:
+
+```bash
+C=stages/stage5/helm/apollo11; NS=apollo-airlines-apps
+helm get values apollo11 -n $NS -o yaml > /tmp/current.yaml   # values YOU supplied (-f and --set)
+helm get values apollo11 -n $NS --all | head -n 20             # computed: chart defaults + yours
+
+helm template apollo11 $C -n $NS -f /tmp/current.yaml \
+  --set probes.readiness.periodSeconds=10 \
+  | kubectl diff -n $NS -f - | grep -E '^[-+] ' | head -n 20
+# exit code 0 = no change, 1 = differences shown
+```
+
+- `helm get values` shows only user-supplied values; `--all` adds the chart defaults. Use the first as the base for a new upgrade, the second to answer "what is this release actually running with?".
+- The [helm-diff plugin](https://github.com/databus23/helm-diff) (`helm diff upgrade apollo11 $C --reuse-values --set ...`) wraps the same idea. It is not installed by `mise.toml`.
+- `--reuse-values` keeps the previous release's values but ignores **new defaults** added to a newer chart version's `values.yaml`. `--reset-then-reuse-values` (chart defaults first, then the previous release's values on top) avoids that; `--reset-values` drops the previous values completely.
 
 Here is how `stages/stage5/helm/apollo11/values.schema.json` (trimmed) defines those rules using JSON Schema Draft-07:
 
@@ -311,17 +401,26 @@ kubectl get secret -n apollo-airlines-apps -l owner=helm
 
 You will see `sh.helm.release.v1.apollo11.v1`—a Secret storing the compressed chart, merged values, hooks, and rendered YAML for revision `1` (`helm get manifest --revision N` and `helm get all` read directly from it).
 
-That Release Secret is also what `helm upgrade` compares against. Helm reads the **old release manifest** from `sh.helm.release.v1.<name>.vN`, renders the **new manifest**, and then:
+### How an upgrade changes live objects (Helm 4: server-side apply)
 
-- **Deletes** objects that were in the old manifest but are gone from the new one. That is how Helm prunes, and why it needs the stored record.
-- **Creates or updates** the rest. How it updates depends on the apply method recorded with the release:
+The Release Secret holds the **previous manifest**; the upgrade produces the **new manifest**. Comparing the two tells Helm which objects were removed from the chart, so it can **delete** them. How the remaining objects are created or updated depends on the Helm major version and the apply method recorded on the release:
 
-| Apply method | When Helm 4 uses it | How live-only fields survive |
+| | Helm 3 (`--server-side=false`) | Helm 4 (the course and CI use `v4.3.1`) |
 |---|---|---|
-| **Server-side apply** | Default for new installs (`helm install --server-side` defaults to `true`). `helm upgrade --server-side=auto` keeps whatever the previous release used | The API server tracks field ownership (`managedFields`). Fields Helm never set, such as `Service.spec.clusterIP`, stay with their owner. Conflicts with another manager fail unless you pass `--force-conflicts` |
-| **Client-side 3-way merge** | Releases first installed with Helm 3, or `--server-side=false` | Helm builds a patch from old manifest, live object and new manifest, so fields defaulted in the cluster are not overwritten |
+| Apply method | Client-side **3-way strategic merge**: old manifest + live object + new manifest, patch computed in `helm` (used for releases first installed with Helm 3 or `--server-side=false`) | **Server-side apply (SSA)** for new installs (`helm install --server-side` defaults to `true`); `helm upgrade --server-side=auto` keeps whatever method the release was installed with |
+| Who owns a field & live-only fields | Not tracked; last writer wins (fields defaulted in the cluster survive because they are absent from old/new manifests) | `kube-apiserver` records a **field manager** per field in `metadata.managedFields` (`manager: helm`, `operation: Apply`); fields Helm never set, such as `Service.spec.clusterIP`, stay with their owner |
+| Someone else changed a field Helm also sets | Helm silently overwrites it | Upgrade **fails** with `conflict with "kubectl-patch" ... .spec.replicas` until you remove the drift or pass `--force-conflicts` |
 
-Under Helm 4 a fresh `apply.sh` install therefore uses server-side apply.
+Under Helm 4, a fresh `apply.sh` install therefore uses server-side apply. See the field managers on Apollo's `booking` Deployment:
+
+```bash
+kubectl get deploy booking -n apollo-airlines-apps -o yaml --show-managed-fields \
+  | grep -E 'manager:|operation:'
+# manager: helm                      operation: Apply   (fields from the chart)
+# manager: kube-controller-manager   operation: Update  (status)
+```
+
+Observed on a scratch release with Helm `v4.3.1`: after `kubectl patch deploy ... -p '{"spec":{"replicas":4}}'`, `helm upgrade --set replicas=2` failed with `Apply failed with 1 conflict: conflict with "kubectl-patch" using apps/v1: .spec.replicas` and recorded a `failed` revision; rerunning with `--force-conflicts` took the field back. That conflict is the SSA version of "two owners for one field", the same problem Argo CD and an HPA create in later stages.
 
 Now prove why **`STATUS: deployed` does not mean healthy Pods**:
 
@@ -342,11 +441,26 @@ helm test apollo11 -n "$NS" --logs                           # runs templates/te
 
 Notice `--reuse-values` keeps the `dev` overrides already stored on the release while changing only `image.tag` (without `--reuse-values`, `helm upgrade` falls back to bare `values.yaml` defaults unless you pass `-f values-dev.yaml` again). In production scripts, always pair `helm upgrade` with health flags:
 
-| Flag | Waits for Pod readiness? | Behavior on failure |
+| Flag (Helm 4) | Waits for readiness? | Behavior on failure |
 |---|---|---|
-| *(none)* | No | Reports `deployed` as soon as `kube-apiserver` accepts YAML (even if Pods fail). |
-| `--wait` | Yes (up to `--timeout`) | Marks release `failed` without auto-reverting. |
-| `--rollback-on-failure` *(Helm 4)* / `--atomic` *(Helm 3; deprecated alias in Helm 4)* | Yes | Marks release `failed` and automatically rolls back to the last good revision. |
+| *(no `--wait`)* | No (strategy `hookOnly`: waits only for hook Pods/Jobs) | Reports `deployed` as soon as `kube-apiserver` accepts the YAML, even if Pods fail |
+| `--wait` (same as `--wait=watcher`) | Yes, watches each resource's status until Ready, up to `--timeout` (default `5m`) | Marks the revision `failed` without auto-reverting |
+| `--wait --wait-for-jobs` | Also waits for Jobs to complete (`apply.sh` uses this for the seed Jobs) | Same as `--wait` |
+| `--rollback-on-failure` *(Helm 4)* / `--atomic` *(Helm 3; deprecated alias in Helm 4)* | Yes (turns on `--wait=watcher`) | Marks the revision `failed`, then automatically rolls back to the last good revision |
+
+`--wait=legacy` restores Helm 3's polling behaviour. Observed with Helm `v4.3.1`: an upgrade to a missing image with `--wait --timeout 30s` ended `Error: UPGRADE FAILED: resource Deployment/<ns>/<name> not ready. status: InProgress ... context deadline exceeded`, and the same upgrade with `--rollback-on-failure` ended `release ... failed, and has been rolled back due to rollback-on-failure being set`, leaving `failed` then `deployed  Rollback to N` in `helm history`.
+
+### Release statuses and what they block
+
+| `STATUS` (in `helm list`, `helm status`, `helm history`) | Meaning | Can you upgrade? |
+|---|---|---|
+| `deployed` | The current revision; objects were accepted (not necessarily healthy) | Yes |
+| `superseded` | An older revision that was replaced | n/a (rollback target) |
+| `failed` | Apply or `--wait` failed for this revision | Yes: `helm upgrade` works again, even if the release's **only** revision failed |
+| `pending-install` / `pending-upgrade` / `pending-rollback` | A Helm command started and never finished (Ctrl-C, killed CI job, lost connection) | **No**: `another operation (install/upgrade/rollback) is in progress` |
+| `uninstalling` / `uninstalled` | `helm uninstall` in progress / finished with `--keep-history` | No / reinstall |
+
+Helm 4 `helm list` has no `-a`; filter with `--deployed`, `--failed`, `--pending`, `--superseded` or `--uninstalled`. Recovery recipes for each stuck state are in [Operate Helm, Task 5](../../operate/helm.md#task-5-recover-a-release-stuck-in-pending-upgrade).
 
 When you want to remove the release directly without running `teardown.sh`:
 
@@ -368,7 +482,7 @@ Standard templates apply together during an upgrade. When a `Job` or `Pod` must 
 - **Ordering (`helm.sh/hook-weight`):** An integer string (default `"0"`) sorted ascending (`"-5"` → `"0"` → `"5"`) within the same hook phase; Helm waits for each hook Job/Pod to finish before advancing.
 - **Cleanup (`helm.sh/hook-delete-policy`):** Controls when Helm deletes the hook resource: `before-hook-creation` (default when omitted—deletes any leftover Pod/Job from the last run right before creating the new one), `hook-succeeded`, and `hook-failed`.
 
-Because hooks run outside normal release tracking, `helm uninstall` does **not** remove hook resources unless a `hook-delete-policy` cleaned them up. **Argo CD maps most Helm hooks onto its own:** `pre-install`/`pre-upgrade` become `PreSync`, `post-install`/`post-upgrade` become `PostSync`, and `hook-weight` becomes a sync wave. Hooks with no Argo equivalent, including Helm's test hooks, are ignored. That is why Apollo's `smoke-test.yaml` Pod never appears in the Argo CD environments.
+Because hooks run outside normal release tracking, `helm uninstall` does **not** remove hook resources unless they also carry `post-delete` or a `hook-delete-policy` (such as `hook-succeeded`) cleaned them up. Argo CD renders charts with `helm template` and never runs Helm's own hook machinery, but it **maps** most Helm hooks onto its own phases (`pre-install`/`pre-upgrade` → `PreSync`, `post-install`/`post-upgrade` → `PostSync`, and `helm.sh/hook-weight` → sync wave) while ignoring hooks with no Argo equivalent, including `test` and rollback hooks—which is why Apollo's `smoke-test.yaml` Pod never runs under Argo CD ([GitOps and ownership](./gitops-and-ownership)).
 
 ### 2. The `crds/` folder lifecycle trap
 
@@ -388,22 +502,65 @@ Larger charts compose reusable dependencies (such as PostgreSQL or Redis) rather
 - **Scoping overrides to a subchart:** Inside the parent `values.yaml`, keys nested under the subchart's name (or `alias`) pass down to that subchart only—for example, `redis.architecture: standalone` becomes `.Values.architecture` inside the `redis` subchart.
 - **Sharing via `global:`:** Keys under `global:` in the parent `values.yaml` are visible at `.Values.global.*` to **both** the parent chart and every subchart (ideal for shared `imagePullSecrets` or environment names).
 
-```yaml
-# Chart.yaml dependency declaration (trimmed example)
+Apollo's chart has **no** `dependencies:` (third-party pieces are vendored in `bundles/`), so `helm dependency update` on it does nothing. Build a two-chart example in `/tmp` instead (verified with Helm `v4.3.1`):
+
+```bash
+mkdir -p /tmp/deps/hello-helm/templates && cd /tmp/deps
+cat > hello-helm/Chart.yaml <<'EOF'
+apiVersion: v2
+name: hello-helm
+version: 0.1.0
+EOF
+echo 'greeting: "hello from the subchart"' > hello-helm/values.yaml
+cat > hello-helm/templates/cm.yaml <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-greeting
+data:
+  message: {{ .Values.greeting | quote }}
+  env: {{ .Values.global.env | default "unset" | quote }}
+EOF
+
+helm create parent >/dev/null            # scaffold: Chart.yaml, values.yaml, templates/, charts/
+cat >> parent/Chart.yaml <<'EOF'
 dependencies:
-  - name: redis
-    version: "20.x.x"
-    repository: oci://registry-1.docker.io/bitnamicharts
+  - name: hello-helm
+    version: 0.1.0
+    repository: file://../hello-helm     # or https://<repo> / oci://<registry>/<path>
+    condition: hello-helm.enabled        # parent value that switches the subchart on/off
+EOF
+cat >> parent/values.yaml <<'EOF'
+global:
+  env: dev                               # visible to parent AND subchart as .Values.global.env
+hello-helm:                              # everything under the subchart's name goes to it
+  enabled: true
+  greeting: "hello from the parent"
+EOF
+
+helm dependency update parent            # downloads into parent/charts/, writes parent/Chart.lock
+ls parent/charts                         # hello-helm-0.1.0.tgz
+helm template demo parent | grep -A3 'name: demo-greeting'
+helm template demo parent --set hello-helm.greeting=cli | grep message      # message: "cli"
+helm template demo parent --set hello-helm.enabled=false | grep -c greeting # 0
+helm package parent -d /tmp/deps        # writes /tmp/deps/parent-0.1.0.tgz
+cd - && rm -rf /tmp/deps
 ```
+
+Expected: `message: "hello from the parent"` and `env: "dev"` in the default render.
+
+- `helm dependency update` re-resolves version ranges and rewrites `Chart.lock`; `helm dependency build` installs exactly what `Chart.lock` pins (use it in CI). Both refresh every configured repo first; add `--skip-refresh` to skip that.
+- Commit `Chart.yaml` and `Chart.lock`; treat `charts/*.tgz` as build output.
+
+Publishing to an OCI registry (needs a registry you can push to; not run in this course):
 
 Apollo's `Chart.yaml` declares no `dependencies:`, so `helm dependency update` has nothing to fetch for it. The command matters for charts that do declare them:
 
 ```bash
-# Resolve dependencies into charts/ (only for charts that declare them), package, and push/pull via OCI
-helm dependency update <chart-with-dependencies>
-helm package stages/stage5/helm/apollo11                 # writes apollo11-1.0.0.tgz
+# Package and push/pull via OCI
+helm package stages/stage5/helm/apollo11 -d /tmp          # writes /tmp/apollo11-1.0.0.tgz
 helm registry login ghcr.io -u <github-user>
-helm push apollo11-1.0.0.tgz oci://ghcr.io/<owner>/charts
+helm push /tmp/apollo11-1.0.0.tgz oci://ghcr.io/<owner>/charts
 helm pull oci://ghcr.io/<owner>/charts/apollo11 --version 1.0.0
 ```
 
@@ -458,6 +615,26 @@ Helm runs only when a human or CI script invokes it—it **never watches for man
       ],
       answer: 1,
       explanation: "Always pass --wait (or --rollback-on-failure in Helm 4) and run helm test rather than trusting deployed alone."
+    },
+    {
+      question: "With Helm 4, someone ran kubectl patch deploy/booking to set replicas to 5. Your next helm upgrade fails with 'conflict with \"kubectl-patch\" ... .spec.replicas'. Why?",
+      options: [
+        "Helm 4 uses server-side apply; kube-apiserver now records kubectl-patch as the manager of .spec.replicas, and Helm refuses to take the field without --force-conflicts.",
+        "The chart's values.schema.json forbids 5 replicas.",
+        "Helm 4 cannot upgrade Deployments that were scaled."
+      ],
+      answer: 0,
+      explanation: "Remove the drift (or decide the chart should not set the field), or rerun with --force-conflicts to take ownership back."
+    },
+    {
+      question: "helm history shows the latest revision as pending-upgrade after a CI job was killed. What is the first recovery step?",
+      options: [
+        "Run helm upgrade again; it retries automatically.",
+        "helm rollback to the last good revision (check its values with helm get values --revision N first); Helm allows a rollback over a pending revision.",
+        "Delete the namespace."
+      ],
+      answer: 1,
+      explanation: "Any new upgrade is refused with 'another operation is in progress'. Rollback creates a new revision and clears the lock."
     }
   ]}
 />

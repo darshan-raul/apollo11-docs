@@ -104,14 +104,24 @@ Instead of eyeballing raw numbers, `stages/stage6/helm/apollo11/templates/observ
 Look closely at three subtle design details in that YAML:
 - **Only `2xx` and `5xx` are eligible:** `4xx` responses (a wrong password `401` or sold-out flight `409`) mean `booking` validated input accurately—they must **not** burn reliability error budget.
 - **Why `and ... > 0` at the end:** When zero traffic arrives, dividing `0 / 0` yields `NaN`. Clamping "no traffic" to `100%` healthy would hide a complete DNS/Gateway outage where zero requests reach `booking`. Leaving it empty signals missing traffic.
-- **Multi-window burn-rate alerting (`14.4 × 0.005`):** At `14.4×` normal burn rate, you would exhaust a 30-day budget in ~2 days. Checking **both** `5m` (fast detection) and `1h` (sustained confirmation) for `for: 2m` catches real incidents quickly without paging on a brief 10-second hiccup.
+- **Multi-window burn-rate alerting (`14.4 × 0.005`):** *Burn rate* is the observed error ratio divided by the allowed one (`0.005`); burn rate 1 spends exactly the whole budget over the SLO window. `14.4` is the textbook page threshold for a 30-day window: it is the rate that spends 2% of the budget in one hour (`0.02 × 720 h / 1 h = 14.4`). Apollo's window is 28 days, so at `14.4×` the budget is gone in `28 / 14.4 ≈ 1.9` days (the 28-day equivalent of "2% per hour" would be `13.44`; the lab keeps the familiar constant). Checking **both** `5m` (fast detection) and `1h` (sustained confirmation) for `for: 2m` catches real incidents quickly without paging on a brief 10-second hiccup.
+
+Apollo implements only this fast, paging pair. A complete multi-window, multi-burn-rate policy (Google SRE Workbook) adds slower pairs that open tickets instead of paging:
+
+| Severity | Long window | Short window | Burn rate | Budget spent when it fires |
+|---|---|---|---|---|
+| Page | 1h | 5m | 14.4 | 2% |
+| Page | 6h | 30m | 6 | 5% |
+| Ticket | 3d | 6h | 1 | 10% |
+
+Each slower pair needs its own recordings (for example `apollo:booking_error_ratio:30m`, `:6h`, `:3d`). Computing `:28d` directly from raw counters every 30s, as the lab does, is expensive at production scale; teams usually derive long windows from shorter recordings. A **latency SLO** uses the same machinery with "requests faster than a bucket bound" as the good events: `sum(rate(http_request_duration_ms_bucket{service="booking",le="250"}[5m])) / sum(rate(http_request_duration_ms_count{service="booking"}[5m]))`. Apollo only has a threshold alert (`ApolloBookingLatencyP95High`), not a latency SLO.
 
 ### How Prometheus evaluates an alert rule (`Inactive → Pending → Firing`)
 
 Every `evaluation_interval` (`30s`), each alerting rule walks a 3-state machine:
 1. **`Inactive`:** `expr` returns zero series—no problem.
 2. **`Pending`:** `expr` evaluates true, so Prometheus starts counting the `for:` timer (`for: 2m` above) without notifying Alertmanager yet. If `expr` clears before `for:` completes, the alert returns to `Inactive` without paging.
-3. **`Firing`:** `expr` remained true across the entire `for:` duration; Prometheus dispatches the alert to Alertmanager every evaluation cycle until the condition resolves.
+3. **`Firing`:** `expr` remained true across the entire `for:` duration; Prometheus sends the alert to Alertmanager and re-sends it while it stays firing (at most once per `--rules.alert.resend-delay`, default `1m`), then sends it once more as resolved when the condition clears.
 
 ## Unit-testing rules offline with `promtool`
 
@@ -277,9 +287,14 @@ kubectl exec -n apollo-observability deploy/alertmanager -- amtool config routes
 
 # With a local amtool binary instead, against the port-forward and a copied config
 amtool --alertmanager.url=http://localhost:19093 alert query
+amtool --alertmanager.url=http://localhost:19093 silence query
+amtool --alertmanager.url=http://localhost:19093 silence add \
+  alertname="ApolloBookingErrorBudgetBurn" \
+  --duration=5m --author=operator --comment="Investigating flight outage"
 kubectl get cm alertmanager-config -n apollo-observability -o jsonpath='{.data.alertmanager\.yml}' > /tmp/alertmanager.yml
 amtool check-config /tmp/alertmanager.yml
-amtool config routes test --config.file=/tmp/alertmanager.yml team=payments severity=critical
+amtool config routes test --config.file=/tmp/alertmanager.yml severity=critical
+# Expected: lab   (the single receiver in Stage 6's config)
 
 # Create a 5-minute silence via POST /api/v2/silences
 START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -290,6 +305,9 @@ curl -sX POST localhost:19093/api/v2/silences \
 ```
 
 *(Caveats: Alertmanager mounts `--storage.path=/data` on an ephemeral `emptyDir: {}` volume, so active silences reset if the `alertmanager` Pod restarts. It also runs without a config reloader. After you change `ConfigMap/alertmanager-config`, wait for the kubelet to update the file, then run `kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload`. [Operate alerting](../../operate/alerting.md) changes routing and inhibition this way, and writes, fires and silences an alert of your own.)*
+
+- **`amtool` without a local install:** the commands above assume `amtool` on your workstation (it is not in the lab's `mise.toml`). The Alertmanager image ships it, so `kubectl -n apollo-observability exec deploy/alertmanager -- amtool --alertmanager.url=http://localhost:9093 alert query` works with nothing installed.
+- **Changing routing:** Apollo's Alertmanager is a plain Deployment reading `ConfigMap/alertmanager-config`, with **no config-reloader**. After the ConfigMap changes and the kubelet refreshes the mounted file (about a minute), send `POST /-/reload`; a chart re-apply overwrites any `kubectl` edit. [Operate alerting](../../operate/alerting.md#task-5-change-routing-live-and-reload-alertmanager) walks a routing and inhibition change end to end and proves it with a payload.
 
 ## Blackbox Exporter mechanics: multi-target probing & TLS/SNI
 
@@ -411,6 +429,6 @@ In Prometheus, verify both `blackbox-internal` and `blackbox-edge` via PromQL:
   ]}
 />
 
-Practice: the [PromQL workout in Operate Prometheus](../../operate/prometheus.md#task-2-promql-workout-on-apollos-metrics) asks eight questions about Apollo's real metrics and gives the expected shape of each answer.
+**Practise it:** write PromQL without a script (nine questions with answers) in [Operate Prometheus](../../operate/prometheus.md#nine-question-promql-workout), turn the SLO recordings into a dashboard in [Operate Grafana](../../operate/grafana.md#task-3-build-the-booking-slo-dashboard), and change alert routing in [Operate alerting](../../operate/alerting.md#task-5-change-routing-live-and-reload-alertmanager).
 
 Next: [Logs](./logs) shows how Grafana Alloy ships JSON logs into Loki—and why `trace_id` stays out of Loki stream labels.

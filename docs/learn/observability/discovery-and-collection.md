@@ -37,6 +37,25 @@ Prometheus runs two separate relabeling phases around every scrape:
 | **`relabel_configs`** | **Pre-scrape** (before opening HTTP connection to `/metrics`) | Kubernetes discovery metadata (`__meta_kubernetes_pod_name`, `__address__`) | Filter targets (`keep`/`drop`) and rewrite `job`, `instance`, `__address__`, or `__metrics_path__` |
 | **`metric_relabel_configs`** | **Post-scrape** (after parsing `/metrics`, before TSDB write) | Metric `__name__` and exported labels | Drop noisy high-volume metrics or strip high-cardinality labels to protect TSDB RAM |
 
+In a `ServiceMonitor` the same two phases are the endpoint fields `relabelings` and `metricRelabelings`. Each rule reads `sourceLabels`, matches `regex`, and applies an `action` (`replace` by default, `keep`, `drop`, `labeldrop`, …):
+
+```yaml
+endpoints:
+  - port: http
+    relabelings:                       # pre-scrape: copy the Pod's node into a target label
+      - sourceLabels: [__meta_kubernetes_pod_node_name]
+        targetLabel: node
+    metricRelabelings:                 # post-scrape: never store Go GC summaries
+      - sourceLabels: [__name__]
+        regex: 'go_gc_.*'
+        action: drop
+```
+
+Apollo's monitors use none of these, but two related fields decide where their labels come from:
+
+- **`jobLabel: app`** sets the `job` label from the Service's `app` label (`job="booking"`). Without it, `job` is the Service name.
+- **`honorLabels: true`** keeps labels the application exports (each service exports its own `service="…"`) when they clash with target labels the Operator adds (`namespace`, `service`, `pod`, `container`, `endpoint`). On a shared platform this is usually off, because it lets an exporter overwrite `namespace` or `job`.
+
 ### Prometheus Operator compilation model
 
 You never hand-edit `prometheus.yml` inside `sts/prometheus-apollo`:
@@ -105,6 +124,20 @@ Every `ServiceMonitor`, `PrometheusRule`, and `Probe` in Stage 6 must satisfy **
 - **`metadata.namespace: apollo-observability`** — `serviceMonitorNamespaceSelector`, `ruleNamespaceSelector`, and `probeNamespaceSelector` all require `kubernetes.io/metadata.name: apollo-observability`. Placing a `ServiceMonitor` in `apollo-airlines-apps` drops it silently.
 - **`metadata.labels["app.kubernetes.io/part-of"]: apollo-airlines`** — required by `serviceMonitorSelector`, `ruleSelector`, and `probeSelector`.
 
+### What this Prometheus collects, and what it does not
+
+Apollo installs the Operator from a raw bundle, not the `kube-prometheus-stack` Helm chart most clusters use. The differences matter when you look for a metric:
+
+| | Apollo Stage 6 | Typical `kube-prometheus-stack` |
+|---|---|---|
+| Scraped | Five backends (`http_requests_*`, Go/process metrics), Blackbox `probe_*` | Same kinds of app targets, plus nodes, kubelet/cAdvisor, kube-state-metrics, the stack itself |
+| Pod/node metrics (`container_cpu_usage_seconds_total`, `kube_pod_container_status_restarts_total`, `node_*`) | **Absent** | Present |
+| Monitor selector label | `app.kubernetes.io/part-of: apollo-airlines` | `release: <release-name>` (Apollo's monitors also carry `release: apollo11`, unused) |
+| Alertmanager | Plain Deployment + ConfigMap | `Alertmanager` CR + `AlertmanagerConfig` CRDs |
+| Self-monitoring / Watchdog | None | Included |
+
+Nothing scrapes Prometheus, Alertmanager or Grafana, so a dead Alertmanager raises no alert. [Operate Prometheus](../../operate/prometheus.md#break-and-fix) adds a self-scrape and an always-firing Watchdog.
+
 ### Cardinality guardrails: `sampleLimit` and `enforcedSampleLimit`
 
 Even with bounded route patterns, an accidental label change in one service can flood Prometheus with high-cardinality series. Prometheus Operator gives you two scrape-time circuit breakers that **fail a noisy scrape cleanly** instead of OOMKilling Prometheus:
@@ -171,7 +204,7 @@ spec:
 
 Notice why `kubectl apply` gives zero warnings if discovery breaks:
 1. Missing `app.kubernetes.io/part-of: apollo-airlines` or wrong `metadata.namespace` (not `apollo-observability`) → **ignored silently**.
-2. Writing `port: "8082"` (a quoted number) instead of **`port: http` (the Service's named port)** → **matches zero endpoints silently**. An *unquoted* `port: 8082` is not silent: the CRD declares `port` as a string, so the API server rejects the object. To select by number, use `targetPort: 8082`, which refers to the Pod's container port.
+2. Pointing `endpoints[].port` at a string the Service doesn't define—such as `port: "metrics"` or a quoted number `port: "8082"` instead of **`port: http` (the Service's named port)** → **matches zero endpoints silently**. `port` is a string holding the Service port **name**; an *unquoted* `port: 8082` is rejected by the API server's CRD schema validation, and numeric container ports belong in `targetPort` (for example `targetPort: 8082`).
 3. Using Pod annotations (`prometheus.io/scrape: "true"`) → **ignored completely** by Prometheus Operator unless a `ServiceMonitor` exists.
 
 ## 3. Logs & Traces: Alloy component DAG and OTel Collector pipeline
@@ -183,10 +216,10 @@ Before inspecting `:12345` or `ds/otel-collector`, trace how each collector stru
   2. `discovery.relabel` — filters namespaces to `apollo-airlines-(.*-)?(apps|ui)` and maps Pod label `app` to `service`.
   3. `loki.source.kubernetes` — tails matching container `stdout` streams via the Kubernetes API.
   4. `loki.write` — batches log streams (`namespace`, `service`, `pod`, `container`) and pushes them to Loki.
-- **OTel Collector pipeline (`otel-collector/config.yaml`):** Instrumented Pods push OTLP gRPC (`:4317`) to `ds/otel-collector`, which separates ingestion from storage across four building blocks:
+- **OTel Collector pipeline (`otel-collector/config.yaml`):** Instrumented Pods push OTLP gRPC (`:4317`) to `Service/otel-collector`, which load-balances across the DaemonSet's Pods (not node-local), and the Collector separates ingestion from storage across four building blocks:
   - **Receivers (`otlp`):** Accept OTLP gRPC (`:4317`) and HTTP (`:4318`) from Apollo Pods.
   - **Processors (`memory_limiter` → `batch`):** Protect Collector RAM under traffic spikes (`memory_limiter`) and group spans (`batch`, `timeout: 2s`) before forwarding.
-  - **Exporters (`otlp/tempo`):** Ship batched spans to `tempo:4317`.
+  - **Exporters (`otlp/tempo`):** Ship batched spans to `tempo:4317`. A `debug` exporter is wired only into the `metrics` pipeline, so spans do not appear in the Collector's own logs.
   - **Extensions (`health_check`):** Expose liveness/readiness on `:13133`.
   - **Why decouple apps behind a Collector:** Centralizing buffering, backpressure protection, batching, attribute/PII redaction, and backend routing inside the Collector lets you change storage backends or sampling policies without recompiling or restarting application binaries.
 
@@ -222,7 +255,7 @@ kubectl -n apollo-observability port-forward ds/alloy 12345:12345
 kubectl logs -n apollo-observability ds/alloy --tail=30
 ```
 
-*(Want to author a `ServiceMonitor` from scratch? Complete the offline `flight` exercise in `Apollo11/learner-work/stage6/`, then write a live one for Loki, Tempo, Alertmanager, Grafana and Prometheus in [Operate Prometheus](../../operate/prometheus.md#task-3-scrape-a-service-that-is-not-monitored-yet).)*
+*(Want to author a `ServiceMonitor` from scratch? Complete the offline `flight` `ServiceMonitor` authoring exercise in `Apollo11/learner-work/stage6/` before running the full Stage 6 walkthrough. Then write a live monitor for Loki, Tempo, Alertmanager, Grafana, and Prometheus, relabel a real target, and diagnose down vs. missing targets in [Operate Prometheus](../../operate/prometheus.md#task-3-scrape-a-service-that-is-not-monitored-yet).)*
 
 ### What a production stack adds
 
@@ -244,14 +277,14 @@ Stage 6 builds the Operator setup by hand. Most clusters install **kube-promethe
       explanation: "ServiceMonitor is declarative discovery metadata; the Prometheus Pods execute the scrapes."
     },
     {
-      question: "If a ServiceMonitor sets endpoints[0].port to the quoted string \"8082\" instead of 'http', what happens?",
+      question: "If a ServiceMonitor sets endpoints[0].port to the quoted string \"8082\" (or 'metrics') instead of 'http', what happens?",
       options: [
-        "Prometheus scrapes zero targets silently because ServiceMonitor endpoints reference Service.spec.ports[].name, not port numbers.",
-        "Prometheus automatically falls back to 8082.",
+        "Prometheus gets zero targets from it, silently: endpoints[].port references Service.spec.ports[].name, and no port has that name.",
+        "Prometheus automatically falls back to the first Service port.",
         "kube-apiserver rejects the YAML."
       ],
       answer: 0,
-      explanation: "port is a Service port NAME. A quoted number matches no name, silently. An unquoted 8082 is rejected by the API server because the CRD types port as a string. Use targetPort to select a container port by number."
+      explanation: "port is a Service port NAME, so any valid string is accepted by the API server and silently matches nothing if no port has that name. An unquoted 8082 is different: the CRD types port as a string, so the API server rejects it. Always verify the Service exposes a matching named port (name: http), or use targetPort to select a container port by number."
     },
     {
       question: "Why does Stage 6 deploy Alloy as a DaemonSet scoped to spec.nodeName instead of a 1-replica Deployment?",

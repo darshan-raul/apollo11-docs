@@ -101,6 +101,81 @@ Watch the classic YAML trap inside `ingress:` / `egress:` rules:
 - Two fields inside **one** array item (`- podSelector: ...` **AND** `namespaceSelector: ...` under the same `-`) means **AND** (must match both).
 - Two separate `-` items mean **OR** (matches either).
 
+### How selection and isolation combine
+
+| Rule | Consequence in Apollo |
+|---|---|
+| A Pod is **isolated for a direction** (ingress or egress) as soon as *any* policy selecting it lists that direction in `policyTypes` | One egress policy on `booking` blocks all of booking's other egress, including DNS, until something allows it |
+| Policies are **additive (union)**; there is no deny rule and no ordering | Adding a policy can only open traffic, never close it (on top of default-deny) |
+| A flow needs **both ends** to allow it when both are isolated | `booking → booking-db` needs booking's egress *and* booking-db's ingress |
+| `ports` are the **Pod's** container ports, not the Service's `port` | Allow `5432` on `booking-db`, `8081` on `flight`, the ports the containers listen on |
+| Replies on an allowed connection are allowed automatically | No rule is needed for return traffic |
+
+### Apollo allow-list, written out (illustrative)
+
+```yaml
+# Planned / Illustrative — not yet in Apollo11
+# 1. booking-db accepts only booking
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: booking-db-from-booking, namespace: apollo-airlines-apps }
+spec:
+  podSelector: { matchLabels: { app: booking-db } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { podSelector: { matchLabels: { app: booking } } } ]
+      ports: [ { protocol: TCP, port: 5432 } ]
+---
+# 2. booking may reach its DB, identity, flight, notification and the OTel Collector
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: booking-egress, namespace: apollo-airlines-apps }
+spec:
+  podSelector: { matchLabels: { app: booking } }
+  policyTypes: [Egress]
+  egress:
+    - to: [ { podSelector: { matchLabels: { app: booking-db } } } ]
+      ports: [ { protocol: TCP, port: 5432 } ]
+    - to:
+        - podSelector: { matchExpressions: [ { key: app, operator: In, values: [identity, flight, notification] } ] }
+      ports: [ { protocol: TCP, port: 8080 }, { protocol: TCP, port: 8081 }, { protocol: TCP, port: 8084 } ]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apollo-observability } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: otel-collector } }
+      ports: [ { protocol: TCP, port: 4317 } ]
+---
+# 3. Backends accept the Gateway's Envoy proxies and Prometheus scrapes
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: backends-from-edge-and-prometheus, namespace: apollo-airlines-apps }
+spec:
+  podSelector: { matchExpressions: [ { key: app, operator: In, values: [identity, flight, booking, search, notification] } ] }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: envoy-gateway-system } } } ]
+    - from: [ { namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apollo-observability } } } ]
+```
+
+- **Flows that are easy to forget:**
+  - DNS (above).
+  - The OTel Collector on `4317`: traces stop silently, and bookings keep working.
+  - Prometheus scrapes and Blackbox probes from `apollo-observability`: targets go `down`.
+  - Service-to-service calls inside the namespace (identity ← booking, flight ← search).
+  - Envoy proxies in `envoy-gateway-system`: the public site breaks.
+- **What does *not* need a policy:** Alloy reads logs through the Kubernetes API (`pods/log`), not from the Pods. Probes come from the kubelet on the node, which most CNIs, Calico included, allow by default.
+- Rule 3 allows *all* ports from those namespaces, a deliberate simplification. A stricter version adds `ports` per service.
+
+### Diagnosing a blocked flow
+
+| Symptom | Meaning | Next check |
+|---|---|---|
+| Connection **times out** (no `refused`) | Packets dropped: typical of NetworkPolicy | `kubectl get netpol -n <ns>`; which policies select the source and destination Pods? |
+| `Name or service not known` / `bad address` | DNS egress blocked, not the target | `nslookup flight` from the source Pod |
+| `Connection refused` | Policy allowed it; nothing listening, or wrong port | `kubectl get endpointslice`; container port |
+| Works from one Pod, not another | Selector labels differ | `kubectl get pods --show-labels`; `kubectl describe netpol <name>` shows the parsed selectors |
+
+With Calico, `calicoctl` and Calico's flow logs show which policy denied a packet. The Stage 8 plan includes "an allowed path works and a blocked path fails, both tested". Always test both directions, because a policy that blocks everything also "passes" the blocked-path test.
+
 And always remember **what L3/L4 `NetworkPolicy` does not cover**: it filters IPs and ports, not HTTP paths/JWTs (L7) or packet encryption (mTLS).
 
 <KnowledgeCheck

@@ -8,12 +8,12 @@ sidebar_label: "k9s tutorial"
 
 :::info[Page type · flight deck tutorial]
 - **Start state:** Stage 1 running on `kind-apollo11` (or `kind-apollo11-dev`). Optional: the `apollo11-sandbox` cluster from [Contexts and a second cluster](./contexts-and-clusters) to practise switching contexts.
-- **Scope:** repeats the inspections from [Ignition](../ignition) and [Stage 1](../stage-1). `k9s` runs with `--readonly` throughout; only the reversible self-healing drill triggers a Pod delete via `kubectl` and proves recovery via `curl`.
+- **Scope:** Checks 1–7 repeat the inspections from [Ignition](../ignition) and [Stage 1](../stage-1) with `k9s --readonly`; the self-healing drill deletes one booking Pod via `kubectl`. [Operate in k9s](#operate-in-k9s-sandbox-only) then scales, restarts, edits, shells into and port-forwards a throwaway Deployment on the sandbox cluster, entirely from k9s.
 - **Builds on:** [kubectl: zero to hero](./kubectl-zero-to-hero). Each section notes the equivalent `kubectl` commands.
 :::
 
 :::caution[UI keybinding note]
-Key bindings below follow the `k9s` `v0.50` series (`mise.toml` installs `k9s = "latest"`). They were not captured from a live screen recording against the pinned commit—if a key differs in your release, press `?` for that view's help.
+Key bindings below were checked against the `k9s` source for `v0.51` (`internal/view/*`); `mise.toml` installs `k9s = "latest"`, so run `k9s version` and press `?` in any view if a key differs. Screens were not captured from a recorded live run at the pinned commit.
 :::
 
 **You will be able to:** navigate Kubernetes objects by keyboard, follow `ownerReferences` and Service wiring, inspect identity and Secret boundaries, and verify live recovery with `curl`.
@@ -35,7 +35,7 @@ Key bindings below follow the `k9s` `v0.50` series (`mise.toml` installs `k9s = 
 |---|---|---|
 | `--readonly` | Disables delete/edit/scale/shell actions in the TUI | Does **not** restrict server-side RBAC or hide Secrets (`x` still decodes base64 if your user can `get secrets`) |
 | `:secrets` + `x` | Base64-decodes `Opaque` Secret `.data` values locally | Does **not** mean Secrets are encrypted in transit/storage by `k9s` |
-| `:ctx` switch | Changes active cluster in `k9s` (and depending on version/config may update `current-context` in `~/.kube/config`) | Does **not** isolate shells like `export KUBECONFIG=...` in Stage 10 missions |
+| `:ctx` switch | Changes the cluster this `k9s` session talks to (in memory; recent releases such as `v0.51` do not write `current-context` to `~/.kube/config`) | Does **not** change what `kubectl` in another shell targets; verify with `kubectl config current-context` |
 | `y` (View YAML) | Displays live stored object YAML from `kube-apiserver` | Does **not** show OpenAPI field docs (use `kubectl explain`) or perform admission dry-runs (`kubectl diff`, `--dry-run=server`) |
 | `Shift-F` (`:pf`) | Forwards to one Pod via `kube-apiserver` | Does **not** test `kube-proxy` Service load balancing or replace `kubectl debug` ephemeral containers |
 
@@ -49,6 +49,7 @@ k9s --context kind-apollo11 -n apollo-airlines --readonly
 
 - **`--context` / `-n`:** Select the starting context and namespace without relying on `current-context`.
 - **Quit:** `:q` or `Ctrl-C`.
+- **Make read-only the default** instead of relying on the flag: set `k9s.readOnly: true` in `~/.config/k9s/config.yaml` (see [Make it yours](#make-it-yours-config-aliases-plugins)), then launch with `--write` only when you mean to change something.
 
 ### Read the screen
 
@@ -73,12 +74,15 @@ k9s --context kind-apollo11 -n apollo-airlines --readonly
 |---|---|
 | `:` + resource, `Enter` | Switch view (`:pods`, `:deploy`, `:rs`, `:svc`, `:endpointslices`, `:jobs`, `:cm`, `:secrets`, `:sa`, `:events`, `:nodes`, `:ns`, `:ctx`) |
 | `:pods kube-system` · `:pods app=booking` | Open a view scoped to a namespace or label selector |
-| `/` + text | Filter rows (`/-l app=booking` filters by label; `Esc` clears) |
+| `/` + text | Filter rows by regex (`/booking`), inverse (`/!booking`), label (`/-l app=booking`) or fuzzy (`/-f bkng`); `Esc` clears |
 | `Enter` / `Esc` | Drill down (`Deployment` → `Pods`, `Node` → `Pods`) / back up |
 | `d` · `y` | Describe (`Events:` included) · stored YAML (pair with `kubectl explain <field>` for schema docs) |
-| `l` · `p` | Container logs · previous terminated container logs |
+| `l` · `p` | Container logs · previous terminated container logs (in the log view: `0` tail, `1` head, `2`–`6` last 1m…1h, `s` autoscroll, `w` wrap, `t` timestamps, `f` fullscreen, `Ctrl-S` save to a file) |
+| `Shift-F` · `:pf` | Port-forward the selected Pod/container port · list active forwards (`Ctrl-D` there stops one) |
+| `Ctrl-R` | Refresh the current view now |
 | `Shift-J` | Jump to owner (`metadata.ownerReferences`) |
-| `u` | On a ConfigMap, Secret, or ServiceAccount: Pods referencing it |
+| `u` | UsedBy: on a ConfigMap, Secret, ServiceAccount or PVC, the Pods referencing it |
+| `z` (on `:deploy`) | The Deployment's ReplicaSets (see rollout revisions) |
 | `:xray deploy apollo-airlines` | Tree view: `Deployment -> ReplicaSet -> Pod -> container` with mounted ConfigMaps, Secrets, and ServiceAccounts |
 | `?` · `Ctrl-A` | Help for current view · list all API views (compare with `kubectl api-resources`) |
 
@@ -125,6 +129,8 @@ notification   ClusterIP   10.96.91.204   <none>        8084/TCP   5m
 ```
 
 If a Service's `Endpoints` shows `<none>` while Pods are `Running`, either `spec.selector` mismatches Pod labels or the container's `/readyz` probe is failing.
+
+**See readiness fail live.** With `:pods` open and filtered `/booking|search|flight`, run `kubectl -n apollo-airlines scale deploy/flight --replicas=0` in another terminal. Within a few seconds the booking and search rows turn `0/1` (no restarts): their own `/readyz` calls `flight`. Press `d` on a booking Pod for the `Readiness probe failed` event, then `kubectl -n apollo-airlines scale deploy/flight --replicas=2` and watch them return to `1/1`. [Services and readiness](../learn/workloads/services-and-readiness#step-4-make-booking-unready-without-touching-booking) explains the chain.
 
 ## Check 5: configuration and ServiceAccount identity
 
@@ -200,21 +206,77 @@ kill "$PF_PID"
 Always verify the top-left `Context:` header before launching `k9s` without `--readonly`. Practice mutating keys only against `kind-apollo11-sandbox` (`k9s --context kind-apollo11-sandbox -n practice`).
 :::
 
-Launch `k9s` without `--readonly` on the throwaway sandbox from [Contexts and a second cluster](./contexts-and-clusters):
+Launch `k9s` without `--readonly` on the throwaway sandbox from [Contexts and a second cluster](./contexts-and-clusters) (it has the `web` Deployment and Service in `practice`):
 
 ```bash
 k9s --context kind-apollo11-sandbox -n practice
 ```
 
-| View | Key | Action |
-|---|---|---|
-| `:deploy` | `s` | Scale `spec.replicas` on the selected Deployment (e.g. `2` → `3`) |
-| `:deploy` | `r` | Trigger a rolling restart (`kubectl rollout restart`); confirm the key with `?` in your release |
-| Any resource | `e` | Open live YAML in `$EDITOR` and apply on save |
-| `:pods` / any | `Ctrl-D` | Delete the selected object (prompts for confirmation) |
-| `:pods` | `s` | Open an interactive shell inside the container |
+| View | Key | Action | `kubectl` equivalent |
+|---|---|---|---|
+| `:deploy` | `s` | Scale `spec.replicas` | `kubectl scale` |
+| `:deploy` | `r` | Rolling restart | `kubectl rollout restart` |
+| `:deploy` | `i` | Set a container image | `kubectl set image` |
+| Any resource | `e` | Open live YAML in `$EDITOR`; saving sends it to the API server | `kubectl edit` |
+| Any resource | `Ctrl-D` | Delete (asks for confirmation) | `kubectl delete` |
+| `:pods` | `Ctrl-K` | Kill the Pod immediately (no grace period) | `kubectl delete pod --grace-period=0 --force` |
+| `:pods` (container) | `s` | Shell into the container | `kubectl exec -it … -- sh` |
+| `:pods` | `Shift-F` | Port-forward | `kubectl port-forward` |
 
-To run each of these with an expected result, and to diagnose a hidden Stage 1 fault using only k9s, see [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md).
+All of these are hidden when k9s runs read-only. k9s has **no rollback key**: use `kubectl rollout undo`, or `e` and set the old image back.
+
+### Operate in k9s (sandbox only)
+
+Do each task in k9s only; the right column says what you should see. Nothing here touches `kind-apollo11`.
+
+| # | Task | Expect |
+|---|---|---|
+| 1 | `:deploy`, select `web`, press `s`, scale to `3` | `READY 3/3` within seconds; `Enter` shows three Pods |
+| 2 | Press `r` on `web` and confirm | `:rs` shows a new ReplicaSet; old Pods go `Terminating` one at a time |
+| 3 | Press `i` (or `e`), set the image to `nginx:1.27-does-not-exist` | New Pod `ErrImagePull`/`ImagePullBackOff`; old Pods keep running; `:deploy` `UP-TO-DATE` stays below `READY` |
+| 4 | Diagnose task 3 without kubectl: `d` on the failing Pod | `Events:` show `Failed to pull image` |
+| 5 | Recover: `e` on `web`, set the image back to `nginx:1.27-alpine`, save | Rollout completes; the broken ReplicaSet scales to `0` (`z` on the Deployment) |
+| 6 | On a `web` Pod, `s` for a shell, run `wget -qO- localhost \| head -n 4`, `exit` | NGINX welcome HTML |
+| 7 | `Shift-F` on a `web` Pod, accept port `80` with local port `18080`; `curl -sI localhost:18080` in another terminal | `HTTP/1.1 200 OK` |
+| 8 | `:pf`, select the forward, `Ctrl-D` | The forward disappears; `curl` now fails |
+| 9 | `:deploy`, `s` on `web`, scale back to `2` | `READY 2/2` |
+
+Then run `kubectl --context kind-apollo11-sandbox -n practice rollout history deploy/web` and match each revision to a task above. For side-by-side k9s and Headlamp tasks with `kubectl` confirmation, and to diagnose a hidden Stage 1 fault using only k9s, see [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md).
+
+## Make it yours: config, aliases, plugins
+
+```yaml
+# ~/.config/k9s/config.yaml (excerpt): read-only unless launched with --write
+k9s:
+  readOnly: true
+```
+
+```yaml
+# ~/.config/k9s/aliases.yaml: type :dp instead of :deployments
+aliases:
+  dp: apps/v1/deployments
+  es: discovery.k8s.io/v1/endpointslices
+```
+
+```yaml
+# ~/.config/k9s/plugins.yaml: Shift-D on a Pod starts a busybox debug container targeting the selected container
+plugins:
+  debug-busybox:
+    shortCut: Shift-D
+    description: Debug (busybox)
+    scopes: [containers]
+    command: kubectl
+    background: false
+    confirm: true
+    args: [debug, -it, -n, $NAMESPACE, --context, $CONTEXT, $POD, --image=busybox:1.36.1, --target=$NAME, --, sh]
+```
+
+- **Plugins run `kubectl` with your kubeconfig user**, so they bypass `readOnly`. Mark anything that mutates with `confirm: true` and `dangerous: true` (hidden in read-only mode).
+- Restart k9s after editing these files. `k9s info` prints the paths on your machine.
+
+:::caution[Unverified]
+The plugin above follows the documented `plugins.yaml` schema (`$NAMESPACE`, `$CONTEXT`, `$POD`, `$NAME` in the `containers` scope) but was not run against the pinned k9s release.
+:::
 
 ## Configuration and troubleshooting
 
@@ -235,11 +297,13 @@ Logs:              ~/.local/state/k9s/k9s.log
 |---|---|---|
 | `k9s` fails to start after `kind delete cluster` | `current-context` in `~/.kube/config` is unset or deleted | Pass `k9s --context kind-apollo11` or run `kubectl config use-context kind-apollo11` |
 | CPU and MEM columns show `n/a` | Metrics API is not installed yet in Stages 1–6 | Normal until Stage 7 installs `metrics-server` |
-| `:ctx` switch affects `kubectl` in other shells | `k9s` updated `current-context` in `~/.kube/config` | Re-check `kubectl config current-context` or isolate shells with `export KUBECONFIG=...` |
+| `k9s` shows a different cluster than `kubectl` in another shell | You switched with `:ctx` (session-only), or the shells have different `KUBECONFIG` values | Always launch with `--context`; read the `Context:` header |
+| A key from this page does nothing | Read-only mode hides mutating keys, or your release differs | Check the header for read-only, `k9s version`, then `?` |
+| `Shift-F` forward stops working | The Pod was replaced (forwards target one Pod) | `:pf`, delete it, forward the new Pod |
 
 ## Switch to the sandbox and Stage 2+ namespaces
 
-- **Sandbox (`apollo11-sandbox`):** Press `:ctx`, select `kind-apollo11-sandbox`, press `Enter`, then `:deploy` + `0` (all namespaces) to view `practice`. Run `kubectl config current-context` afterwards to check whether `k9s` updated `~/.kube/config`, or launch a separate session with `k9s --context kind-apollo11-sandbox`.
+- **Sandbox (`apollo11-sandbox`):** Press `:ctx`, select `kind-apollo11-sandbox`, press `Enter`, then `:deploy` + `0` (all namespaces) to view `practice`. Run `kubectl config current-context` in another terminal afterwards: on `v0.51` it is unchanged, because the switch only affects this k9s session. If your release behaves differently, prefer launching a separate session with `k9s --context kind-apollo11-sandbox`.
 - **Stage 2+ note:** From Stage 2 onward, `apollo-airlines` splits into `apollo-airlines-apps` and `apollo-airlines-ui`; use `0` (all namespaces) or `:pods apollo-airlines-apps`.
 
 ## Check yourself
@@ -254,6 +318,23 @@ Open `:svc` and press `d` on the Service to check whether `Endpoints:` is `<none
 <summary>Does `k9s --readonly` prevent a user from reading Secrets or allow safe use of an admin kubeconfig?</summary>
 
 No. `--readonly` only disables mutating keystrokes in the `k9s` TUI. Your `kubeconfig` user still determines what `kube-apiserver` returns, and `:secrets` + `x` still decodes base64 Secrets.
+</details>
+
+## Operator challenges
+
+1. Without leaving k9s, find which Deployments in `apollo-airlines` read the Secret `apollo-airlines-secrets`, and which ServiceAccount each of them runs as.
+2. In k9s only, find the `deployment.kubernetes.io/revision` of the ReplicaSet currently serving `search`, and how many old ReplicaSets it keeps.
+3. Save the last 5 minutes of logs from both `booking` Pods to files, without typing a `kubectl` command.
+4. Solve at least one fault in the k9s-only round of [Debug broken workloads, Task 4](../operate/debugging-workloads.md#task-4-multi-tool-rounds-with-fault-drillsh-kubectl-k9s-headlamp).
+
+<details>
+<summary>How to check / solutions</summary>
+
+1. `:secrets`, select `apollo-airlines-secrets`, `u` (UsedBy) lists the Pods; `Shift-J` on a Pod and again on its ReplicaSet reaches the Deployment; `y` on a Pod shows `serviceAccountName`. Check with `kubectl get deploy -n apollo-airlines -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.serviceAccountName}{"\n"}{end}'`.
+2. `:deploy`, select `search`, `z` (ReplicaSets), select the one with `READY 2`, `y` and read `metadata.annotations`. The number of ReplicaSets listed (minus one) is the history kept, capped by `revisionHistoryLimit` (default `10`).
+3. `:pods`, `/booking`, `l` on each Pod, `3` (last 5m), `Ctrl-S`. k9s prints the file path (under its screen-dumps directory; `k9s info` shows it).
+4. `bash stages/stage1/scripts/fault-drill.sh --verify` is the check.
+
 </details>
 
 **Next:** [Headlamp](./headlamp) repeats these checks in a graphical UI with a live relationship map.

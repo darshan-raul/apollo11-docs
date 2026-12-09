@@ -53,7 +53,8 @@ If you already created it in the [Architecture](./learn/cluster/architecture) ch
 Read [`kind-config.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition/kind-config.yaml) first:
 
 ```yaml
-# kind-config.yaml (trimmed)
+# kind-config.yaml (trimmed: omits apiServerAddress/apiServerPort 6443,
+# the node-image pin, the kubeadm node-label patch and an unused extraMount)
 kind: Cluster
 name: apollo11                          # context becomes kind-apollo11
 networking:
@@ -72,7 +73,8 @@ nodes:
 ```
 
 ```bash
-kind create cluster --config stages/ignition/kind-config.yaml
+# Skips creation if you already created the cluster in "Architecture and the basic flow"
+kind get clusters | grep -qx apollo11 || kind create cluster --config stages/ignition/kind-config.yaml
 kubectl config current-context                 # kind-apollo11
 kubectl get nodes -L node-role,workload
 docker ps --filter label=io.x-k8s.kind.cluster=apollo11 --format '{{.Names}}'
@@ -82,6 +84,7 @@ docker ps --filter label=io.x-k8s.kind.cluster=apollo11 --format '{{.Names}}'
 - **What kind is:** "Kubernetes in Docker". Each node is a Docker container with a kubelet and container runtime inside it.
 - **Why the port mappings now:** kind can only map host ports when the cluster is created. Stage 2's NodePort and Traefik substages need them, so they are set up front.
 - **Why the `workload: app` label:** Stages 4 and 7 use it to steer where Pods are placed.
+- **Which Kubernetes version:** `kubectl version` (Server Version) and `docker inspect apollo11-control-plane --format '{{.Config.Image}}'`. The node image decides the version; kind clusters are not upgraded in place, you delete and recreate them. See [Operate kind clusters](./operate/kind-operations.md#task-2-change-something-you-can-only-set-at-create-time).
 - **Compared with Launchpad:** still one physical machine. If the Docker host stops, every "node" stops. kind teaches the roles, not real availability.
 - **Small machine?** Use `stages/ignition/kind-config-single.yaml` instead (context `kind-apollo11-dev`), which creates 1 control-plane node labeled `node-role=control-plane,workload=app`. Never run both clusters at once: their host ports overlap. `kind-apollo11-dev` works for Ignition and Stage 1–2 basics, whereas Stage 3's multi-worker `cordon` proof (`verify.sh`) skips on single-node, and Stage 4's placement/topology-spread checks and Stage 7's multi-worker scaling labs assume the 2-worker `kind-apollo11` cluster.
 
@@ -247,6 +250,7 @@ docker exec "$NODE" crictl logs "$CID"                       # raw container log
 docker exec "$NODE" crictl inspect "$CID" | grep -E 'exitCode|reason|oomKilled' -i | head -n 5
 ```
 
+- **Why images must be loaded:** `docker build` writes to your host's Docker store, but each kind node has its **own** containerd store. `kind load docker-image <image> --name apollo11` copies an image into every node; rebuilding on the host does not update the nodes until you load again. [Operate kind clusters](./operate/kind-operations.md#task-3-load-a-locally-built-image) shows the `ErrImageNeverPull` → load → `Running` sequence.
 - **When to use it:** verifying `kind load docker-image` placed an image inside a worker (`crictl images`), or reading `crictl logs` / `crictl inspect` exit codes and OOM status when the control plane is unreachable.
 
 ### Step 6: Read the evidence in order
@@ -361,7 +365,8 @@ kubectl get pod apollo-shell      # NotFound
 
 | You see | Likely cause | First command |
 |---|---|---|
-| `kind create cluster` fails on ports | Launchpad still running, or the other kind variant exists | `docker ps`; `kind get clusters` |
+| `kind create cluster` fails on ports | Launchpad still running, the other kind variant exists, or another local cluster holds 6443 / 30080–30084 / 30443 | `docker ps`; `kind get clusters`; `ss -ltnp \| grep -E ':(6443\|3008[0-4]\|30443)\b'` |
+| `node(s) already exist for a cluster with the name "apollo11"` | The cluster was already created (for example in the Architecture chapter) | `kind get clusters`; keep it, or `kind delete cluster --name apollo11` to start fresh |
 | `too many open files` or `fsnotify` errors on 3-node Linux cluster | Host `inotify` watches/instances exhausted by 3 nodes | `sysctl fs.inotify.max_user_watches fs.inotify.max_user_instances`; raise with `sudo sysctl -w fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512` |
 | Partial or failed cluster leaves stale node containers | Interrupted `kind create cluster` | `kind delete cluster --name apollo11`, or remove leftovers with `docker rm -f apollo11-control-plane apollo11-worker apollo11-worker2` |
 | Context is not `kind-apollo11` | Another cluster is selected | `kubectl config use-context kind-apollo11` |
@@ -418,5 +423,7 @@ kubectl get pods                                                # No resources f
 - How to tell a scheduling problem from an image problem from an app crash with one `kubectl get pod -o wide`.
 - Why killing the process raised the restart count but kept the UID.
 - Why the deleted Pod stayed deleted, and what kind of object would bring it back.
+
+**Operate it yourself:** [Operate kind clusters](./operate/kind-operations.md) covers image loading, versions, log export, lost contexts and writing your own kind config, with break-and-fix drills.
 
 **Next:** [Stage 1: Liftoff](./stage-1) wraps this Pod in a Deployment, so a deleted Pod comes back, and moves all of Apollo onto the cluster.

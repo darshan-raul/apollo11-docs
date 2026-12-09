@@ -142,7 +142,7 @@ In the walkthrough you will:
 - **Build & deploy** the upgraded `search` service with Redis cache-aside, `metrics-server`, `search-hpa`, `PriorityClass`es, and (outside dev) `search-vpa` (`updateMode: "Off"`) via Helm (227 checks) or Kustomize (216 checks).
 - **Inspect** `X-Cache: MISS` → `HIT` headers, `cache_hits_total` / `cache_misses_total` counters in Prometheus, `cache.get` child spans in Tempo, and live HPA target utilization.
 - **Break & stress** the system using `stages/stage7/k6/search.js`, `stages/stage7/k6/capacity.js`, and `scripts/scaling-lab.sh` in reversible experiments: (1) drive sustained in-cluster `wget` load to watch `search` autoscale `1 → 3 → 1` and see which workers the new Pods land on, and (2) interrupt Redis to prove `search` degrades gracefully to uncached responses and lazily reconnects.
-- **Operate** the tools beyond the scripts: break and fix `search-hpa`, add an HPA to `flight`, act on VPA advice, and watch toleration and affinity under scale-out in [Operate: HPA and VPA](../operate/hpa-and-vpa.md); write and run your own k6 scenario in [Operate: k6 load tests](../operate/k6.md).
+- **Operate** the tools beyond the scripts: break and fix `search-hpa`, add an HPA to `flight`, act on VPA advice, work a capacity worksheet, and watch toleration and affinity under scale-out in [Operate: HPA and VPA](../operate/hpa-and-vpa.md); read script anatomy, `--summary-export` results, and write and run your own k6 scenario in [Operate: k6 load tests](../operate/k6.md).
 - **Recover** cleanly and verify metrics, replicas, and cluster state return to baseline.
 
 **Start reading:** [Measurement baseline](../learn/scaling/measurement-baseline).

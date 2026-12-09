@@ -18,8 +18,8 @@ Before tuning anything, lock every variable except one and record a repeatable *
 Kubernetes autoscaling and `kubectl top` rely on a short-lived, in-memory pipeline rather than a time-series database:
 
 1. **`cAdvisor` (inside `kubelet`):** Reads container CPU and memory cgroup counters directly on each worker node.
-2. **`kubelet` Summary API (`/stats/summary`):** Exposes each node's latest container and Pod usage over HTTPS.
-3. **`metrics-server` (in-memory store):** Scrapes every node's `/stats/summary` every `15s` (`--metric-resolution=15s`) and keeps only the most recent sample window in RAM—never persisting historical series to disk or an external TSDB.
+2. **`kubelet` resource-metrics endpoint (`/metrics/resource`):** Exposes each node's latest container and Pod CPU/memory over HTTPS.
+3. **`metrics-server` (in-memory store):** Scrapes every node's `/metrics/resource` every `15s` (`--metric-resolution=15s`) and keeps only the most recent sample window in RAM—never persisting historical series to disk or an external TSDB.
 4. **`kube-apiserver` (`v1beta1.metrics.k8s.io`):** Registers `metrics-server` as an aggregated API so `kubectl top` and HPA read live utilization via the standard Kubernetes API.
 
 Stage 6's Prometheus stores long-term history for Grafana dashboards and SLO alerts; `metrics-server` stays lightweight in memory so the control plane can poll current CPU/memory every 15 seconds. (In `kind`, `metrics-server` passes `--kubelet-insecure-tls` because kind kubelets serve self-signed certificates that omit node `InternalIP` SANs.)
@@ -40,7 +40,7 @@ How a load generator schedules requests determines whether it reveals queueing c
 `stages/stage7/k6/search.js` controls four things one `curl` misses:
 
 - **Fixed arrival rate (open-loop):** Starts `50` requests/s for `2m` so queueing delay accumulates honestly instead of easing off like a closed-loop worker pool.
-- **Warmup excluded:** `setup()` hits the 6 seeded routes first so cold startup doesn't skew the 2-minute window.
+- **Warmup separated:** `setup()` hits the 6 seeded routes first so the cache keys exist before measuring. Those 6 requests are not iterations, but k6 still records them as `http_req_*` samples. The Apollo11 scripts now scope the HTTP thresholds to `{scenario:search}` so the warm-up does not count (post-pin; at the course pin the unscoped thresholds include them, which is negligible at 6 000 requests). Read the `{ scenario:search }` rows of the summary.
 - **Payload assertions:** `checks: ['rate==1']` verifies every reply actually contains flight data (and `X-Cache` matches `EXPECT_CACHE`), so a fast error never looks like high speed.
 - **Local acceptance gate vs SLO:** `p(95)<200` ms is only a local experiment pass/fail gate — never treat laptop `kind` latency as a production capacity guarantee.
 
@@ -57,6 +57,14 @@ kubectl get deploy metrics-server -n kube-system
 kubectl get apiservice v1beta1.metrics.k8s.io
 kubectl top pods -n apollo-airlines-apps -l app=search
 ```
+
+```text
+NAME                      CPU(cores)   MEMORY(bytes)
+search-75d78747dd-xcmh2   4m           23Mi
+```
+
+- `CPU(cores)` is real use in millicores; `MEMORY(bytes)` is the working set. Divide CPU by the Pod's request (`100m` for `search`) to get the number the HPA sees: `4m` = `4%`.
+- Useful variants: `kubectl top pods -n apollo-airlines-apps --sort-by=cpu`, `kubectl top pods -l app=search --containers -n apollo-airlines-apps`, `kubectl top nodes` (percent of **allocatable**, not of requests).
 
 Wait ~30 seconds if `kubectl top` says metrics are not available yet; `metrics-server` scrapes kubelets every `15s`. If `kubectl top` or `search-hpa` still fails, inspect the aggregated API registration, logs, and container flags:
 
@@ -97,12 +105,14 @@ k6 prints a summary table to stdout after each run and exits `0` on pass or `99`
 
 | Output metric / field | What it tells you |
 |---|---|
-| `http_req_duration` (`avg`, `p(90)`, `p(95)`) | End-to-end HTTP request time (wait + response transfer); `search.js` and `capacity.js` gate on `p(95)<200` ms |
+| `http_req_duration` (`avg`, `p(90)`, `p(95)`) | End-to-end HTTP request time (wait + response transfer); `search.js` and `capacity.js` gate on `p(95)<200` ms. The indented `{ scenario:search }` row excludes `setup()` requests |
 | `http_req_waiting` | Time waiting for the first response byte (TTFB); isolates server/DB processing from body download |
 | `http_req_failed` | Fraction of HTTP/network errors; threshold is `rate<0.01` |
 | `iterations` | Total completed requests during the measured window (excluding `setup()`) |
 | `dropped_iterations` | Iterations k6 could not start at the target arrival rate because `maxVUs` saturated (`count==0` required) |
 | `vus` / `vus_max` | Active concurrent virtual users vs. the `maxVUs` cap (`100` in `search.js`, `200` in `capacity.js`) |
+
+Exit code `107` means the script itself failed, most often `setup()` calling `fail()` because `SEARCH_DATE` has no seeded flights. Script anatomy, real annotated summaries, and the `--summary-export` JSON (where `true` under `thresholds` means **failed**) are covered in [Operate: k6 load tests](../../operate/k6.md#task-7-read-the-built-in-summary---summary-export-json-and-real-stage-7-runs).
 
 Both Stage 7 k6 scripts read environment variables so you can adjust runs without editing JavaScript:
 

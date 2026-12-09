@@ -9,7 +9,7 @@ description: "Basic shell habits, the pinned Apollo11 Git checkout and learner-w
 :::info[What you will learn]
 - Read shell commands safely and verify your working directory before mutating anything.
 - Verify the pinned `Apollo11` checkout and keep your exercises inside the git-ignored `learner-work/stageN/work/` folders.
-- Read and write basic YAML (indentation, maps, lists, and string quoting) on a real 15-line Apollo snippet.
+- Read and write basic YAML (indentation, maps, lists, and string quoting) on a trimmed 15-line Apollo snippet.
 :::
 
 ## Shell
@@ -79,7 +79,7 @@ YAML is a structured text format used across Docker Compose and Kubernetes. You 
 3. **`- item` is a list (array):** A leading hyphen marks one element in a list.
 4. **`#` starts a comment:** Everything after `#` on that line is ignored.
 
-Here is a real 15-line excerpt from `stages/launchpad/docker-compose.yml` showing all four rules together:
+Here is a trimmed 15-line excerpt (keys reordered and some omitted) based on `stages/launchpad/docker-compose.yml` showing all four rules together:
 
 ```yaml
 services:                    # map of service names

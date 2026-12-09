@@ -150,4 +150,6 @@ In this module you will:
 On `kind`, the `standard` `StorageClass` (`rancher.io/local-path` provisioner) creates a directory inside a single worker node container. It survives Pod deletion while the claim and node exist, but it does **not** provide replication, multi-node failover, or recovery if the node container or PVC is destroyed.
 :::
 
+After the walkthrough, practise the day-two work in [Operate PostgreSQL, Redis and PVCs](../operate/postgres-and-pvcs.md): health queries, capacity, running `pg-backup`, copying data off the cluster, an in-place restore, safe StatefulSet changes, Redis AOF repair, and break-and-fix drills. The optional [CloudNativePG lab](../labs/cloudnativepg) shows what a database operator automates on top of this.
+
 **Start reading:** [Volume lifetimes](../learn/storage/volume-lifetimes).

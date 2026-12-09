@@ -67,14 +67,14 @@ spec:
 
 ## Known structural defects on disk
 
-Seven concrete defects verified in `stages/eks/` block it from being a runnable stage:
+Seven concrete defects in `stages/eks/` (six verified on disk, plus mixed v20/v21 module arguments) block it from being a runnable stage:
 
 1. **Missing directory (`scripts/apply-workloads.sh:105`):** Runs `kubectl apply -f "${STAGE3_DIR}/k8s/serviceaccounts/"`, which does not exist (`ServiceAccount` manifests in Stage 3 live in `stages/stage3/k8s/config/`).
 2. **Placeholder frontend URLs & HTTP-only Gateway (`scripts/apply-workloads.sh:70-79`, `terraform/gateway/gateway.yaml:14-16`):** Bakes `http://identity.nip.io` (without the NLB address) into the `frontend` bundle before NLB provisioning, and `gateway.yaml` only configures HTTP port `80` with no TLS listener.
 3. **Un-isolated kubeconfig & missing account guard (`scripts/up.sh:57`):** Mutates `~/.kube/config` via `aws eks update-kubeconfig`, and none of the scripts enforce an `APOLLO11_AWS_ACCOUNT` allowlist.
 4. **Broken cleanup path & substring ENI sweep (`scripts/down.sh:57,119,129-133`):** `down.sh` changes directory (`cd "$TF_DIR"`) at line 57 and then invokes `./scripts/ebs-sweep.sh` at line 119, breaking the relative path; `down.sh:129-133` also still sweeps EC2 network interfaces by `*${CLUSTER_NAME}*` description substring.
 5. **No Stage 4–8 hardening:** Ports Stage 2 set 5 + Stage 3 manifests without probes, resource limits, PDBs, Helm packaging, observability, autoscaling, or Stage 8 security controls.
-6. **Root module never declares its modules (`terraform/outputs.tf:20-52`, `terraform/providers.tf:10-16`):** Terraform loads only the `.tf` files in the working directory. The root references `module.eks` and `module.vpc`, but no root file has a `module` block, and the `cluster/`, `network/`, `storage/` and `gateway/` sub-directories are never called. `terraform validate` therefore fails with `Reference to undeclared module`, and `up.sh`'s `terraform apply` cannot build the cluster.
+6. **Root module never declares its modules (`terraform/outputs.tf:20-52`, `terraform/providers.tf:10-16`):** Terraform loads only the `.tf` files in the working directory. The root references `module.eks` and `module.vpc`, but no root file has a `module` block, and the `cluster/`, `network/`, `storage/` and `gateway/` sub-directories are never called. `terraform validate` therefore fails with `Reference to undeclared module`, and `up.sh`'s `terraform apply` cannot build the cluster. See [Infrastructure and ownership](./learn/cloud/infrastructure-and-ownership#read-only-terraform-inspection-stageseksterraform).
 7. **Mixed `terraform-aws-modules/eks` v20/v21 argument names (`terraform/cluster/eks.tf`, verify):** The file pins `~> 21.0` and uses v21 names (`name`, `kubernetes_version`, `endpoint_public_access`), but also v20 names (`cluster_addons`, `cluster_security_group_additional_rules`) that v21 renamed to `addons` and `security_group_additional_rules`. It would fail validation once defect 6 is fixed.
 
 ## What changes in the cloud
@@ -98,7 +98,11 @@ sed -n '1,157p' stages/eks/scripts/down.sh
 # init downloads providers from registry.terraform.io)
 terraform -chdir=stages/eks/terraform fmt -check -recursive
 terraform -chdir=stages/eks/terraform init -backend=false
-terraform -chdir=stages/eks/terraform validate
+terraform -chdir=stages/eks/terraform validate   # expected to fail: root references module.eks/module.vpc
+                                                 # declared in sub-directories it never calls (see Infrastructure and ownership)
+# When inspecting an existing workspace with state:
+# terraform -chdir=stages/eks/terraform state list
+# terraform -chdir=stages/eks/terraform output
 ```
 
 Expected `validate` result: **failure**, which is defect 6 (excerpt, unverified):

@@ -81,7 +81,7 @@ Look at `stages/stage3/k8s/apps/identity-db/identity-db-sts.yaml`:
               mountPath: /var/lib/postgresql/data
 ```
 
-A freshly formatted Linux filesystem often has a `lost+found` folder at its root. If Postgres pointed `PGDATA` directly at `/var/lib/postgresql/data`, `initdb` can refuse to initialize a non-empty root directory. Setting `PGDATA=/var/lib/postgresql/data/pgdata` puts Postgres inside a clean subfolder on the volume.
+`initdb` refuses to initialize a directory that is not empty. A freshly formatted block volume (EBS, Persistent Disk) has a `lost+found` folder at its root, so pointing `PGDATA` at the mount root fails there. kind's `local-path` volume is a plain directory with no `lost+found`, so Stage 3 would start either way. The subdirectory is there so the same manifest works on block volumes, and so anything else placed at the mount root cannot break the empty-directory check. Setting `PGDATA=/var/lib/postgresql/data/pgdata` puts Postgres inside a clean subfolder on the volume.
 
 *(Stage 3 moves the **databases** onto PVCs, while application workloads like `booking` and `frontend` remain stateless Deployments with no persistent volume mounts.)*
 
@@ -112,7 +112,7 @@ Inside a container, `/var/lib/postgresql/data` looks like a normal directory (`o
     {
       question: "Why does Stage 3 set PGDATA=/var/lib/postgresql/data/pgdata instead of mounting straight into PGDATA?",
       options: [
-        "To prevent filesystem metadata like lost+found at the volume root from breaking Postgres initdb's empty-directory check.",
+        "To keep filesystem metadata like lost+found at a block volume's root from breaking Postgres initdb's empty-directory check (and to keep the manifest portable beyond kind).",
         "Postgres refuses to run without 'pgdata' in the path.",
         "It doubles PostgreSQL disk speed."
       ],

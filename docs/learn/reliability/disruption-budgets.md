@@ -83,13 +83,28 @@ kubectl get pdb -A
 # Safely drain the worker node not running booking-db-0, then return it to scheduling:
 DB_NODE=$(kubectl get pod booking-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
 NODE=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx "$DB_NODE" | head -n1)
-kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --dry-run=server   # preview: PDB checks run, nothing changes
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --timeout=180s
 kubectl uncordon "$NODE"
 ```
 
-Before draining, list what lives on the node: `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide`. Any of `identity-db-0`, `flight-db-0` or `redis-0` on `$NODE` is evicted immediately (no PDB) and stays `Pending` until `kubectl uncordon`, because its local-path volume cannot leave the node. "Safe" here means safe for `booking` and `frontend`, not for the single-replica databases.
+Before draining, list what lives on the node: `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide`.
 
-Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED DISRUPTIONS: 1` before and after draining (`--ignore-daemonsets` skips node agents like `kindnet`/`kube-proxy`, and `--delete-emptydir-data` permits evicting Pods with ephemeral `emptyDir` scratch volumes).
+Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED DISRUPTIONS: 1` before and after draining (`--ignore-daemonsets` skips node agents like `kindnet`/`kube-proxy`, and `--delete-emptydir-data` permits evicting Pods with ephemeral `emptyDir` scratch volumes). `--timeout` makes a wedged drain exit non-zero instead of retrying forever; the node stays cordoned until you `uncordon` it.
+
+- **`kubectl cordon` vs `kubectl drain`:** `cordon` only marks the node unschedulable (running Pods stay); `drain` cordons and then evicts. Cordon first when you want to watch the node empty on your own schedule.
+- **What else leaves the node:** the drain also evicts any of `flight-db`, `identity-db` or `redis` that run on `$NODE`. They have no PDB, and their `local-path` volumes are pinned to that node, so their replacements stay `Pending` (`volume node affinity conflict`) and the matching service fails readiness until you `uncordon`. Picking the node without `booking-db-0` protects only booking's database—not the other single-replica databases.
+- **Never `--disable-eviction` for maintenance:** it deletes Pods directly and skips every PDB.
+
+## PDB fields worth knowing
+
+| Field | Use |
+|---|---|
+| `minAvailable` (int or %) | Absolute floor of Ready Pods. Stage 4's choice |
+| `maxUnavailable` (int or %) | How many may be down at once. Keeps allowing one eviction at any replica count, so it suits HPA-scaled workloads and never freezes at 1 replica the way `minAvailable: 1` does |
+| `unhealthyPodEvictionPolicy: AlwaysAllow` | Lets drains evict Pods that are already not Ready, so a crash-looping replica cannot wedge node maintenance (default `IfHealthyBudget` counts them against the budget) |
+
+`status.currentHealthy`, `desiredHealthy`, `expectedPods` and `disruptionsAllowed` (`kubectl describe pdb`) are the four numbers to read: allowed = healthy − desired, never below 0.
 
 ## Diagnosing a hung `kubectl drain`
 
@@ -101,7 +116,7 @@ Confirm `booking-pdb` and `frontend-pdb` both show `MIN AVAILABLE: 1`, `ALLOWED 
 
 A worked break-and-fix version (scale `booking` to 1, watch the drain retry, read `describe pdb`, restore) is in [Operate drains, disruptions and probe failures, Task 3](../../operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget).
 
-*(You will trigger a live HTTP `429` eviction block and tackle all 5 blind faults in `scripts/fault-drill.sh` in Steps 7–8 of the [Stage 4 walkthrough](../../stage-4).)*
+*(You will trigger a live HTTP `429` eviction block and tackle all 5 blind faults in `scripts/fault-drill.sh` in Steps 7–8 of the [Stage 4 walkthrough](../../stage-4). To wedge a drain yourself, rewrite `booking-pdb` with `maxUnavailable`, and practise the full node-maintenance workflow, see [Operate drains, disruptions and probe failures](../../operate/drains-and-disruptions.md#rewrite-booking-pdb-with-maxunavailable-and-unhealthypodevictionpolicy).)*
 
 ## Check your understanding
 

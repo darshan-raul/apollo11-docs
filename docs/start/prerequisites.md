@@ -44,13 +44,15 @@ Prefer one command for host checks, workspace syncing, multi-node `kind` lifecyc
 The pinned course baseline (`18c887e6c2dde6f86cccc521686c636d0e3c3f34`) does **not** include `cli/`—on that checkout, run `./prep.sh`, `kind`, and each stage's `scripts/*.sh` directly. `cli/` was added in commit `6cf135f` on `main`.
 :::
 
-To build `apollo`, check out `main` (or `6cf135f` or newer) inside `Apollo11` (or a separate worktree) and install the binary:
+To build `apollo`, use a separate worktree on `main` so your lab checkout stays on the pinned commit the walkthroughs quote:
 
 ```bash
 cd Apollo11
-git checkout main                 # cli/ requires commit 6cf135f or newer
-cd cli && make install            # builds & installs ~/.local/bin/apollo
+git worktree add ../Apollo11-cli main   # cli/ requires commit 6cf135f or newer
+cd ../Apollo11-cli/cli && make install  # builds & installs ~/.local/bin/apollo
 ```
+
+Checking out `main` in your lab clone also works, but moves every stage folder off the pin.
 
 Every `apollo` subcommand echoes each underlying command it executes (`→ ...`), and accepts `--dry-run` to preview without mutating anything:
 

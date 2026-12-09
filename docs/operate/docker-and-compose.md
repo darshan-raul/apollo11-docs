@@ -44,6 +44,13 @@ The commands and expected output on this page were written against `stages/launc
   | Volume | `<project>_<volume>` | `launchpad_booking-db-data` |
 
 - **Fault injection without editing tracked files:** Tasks 7–10 put each fault in a small override file under `/tmp` and pass it with a second `-f`. Compose merges the files in order and resolves relative paths from the first file's folder. To undo a fault, run `docker compose up -d <service>` with the base file only. Compose sees the config differs and recreates the container.
+- **Three layers you operate:** `docker compose up -d` is idempotent and selective—it hashes each service's resolved config into a container label and recreates only services whose definition or image changed. Validate the merged YAML before touching containers with `docker compose config --quiet && echo valid` (or list active services/profiles with `docker compose config --services` and `--profiles`).
+
+  | Layer | What it is | Your main commands | What it does not do |
+  |---|---|---|---|
+  | **Compose file** | Desired state for a project (`launchpad`): services, networks, volumes | `docker compose config`, `git diff` | Nothing runs until `up` reads it |
+  | **Compose CLI** | Diffs the file against containers labelled `com.docker.compose.project=launchpad` | `up`, `ps`, `logs`, `exec`, `down` | No background reconcile loop: removing a container does not recreate it ([Launchpad Step 8](../launchpad.md#step-8-see-what-restart-always-does-and-does-not-do)) |
+  | **Docker daemon** | Runs containers, applies `restart:` policies, runs healthchecks, owns images and build cache | `docker inspect`, `docker system df`, `docker events` | Knows nothing about the Compose file |
 
 ## Task 1: Containerise `search` from scratch
 
@@ -211,6 +218,7 @@ booking-cache   1         …   ~20–30MB         (Alpine + one binary)
 ```
 
 - **`--target builder`** stops at the named stage. Use it to debug a failing build stage.
+- **`touch` is not enough:** BuildKit keys `COPY` layers on file content, not modification time, so `touch main.go` leaves every step `CACHED`. Change file contents to test invalidation.
 - **`docker history`** lists one row per instruction. `COPY` and `RUN` rows have a size. `ENV`, `EXPOSE`, `USER` and `CMD` rows are `0B` because they only change image config.
 - **The `ENV DATABASE_URL` in `code/booking/Dockerfile:22` is visible to anyone who pulls the image.** It holds only a local default password, and Compose overrides it at runtime. Stage 5 removes it.
 - **`--no-cache`** forces every step to run. Use it when a `RUN apk add` or `go mod download` must fetch fresh packages.
@@ -240,7 +248,8 @@ Expected: exactly one container ID changed (booking's).
 
 - **`--build`** rebuilds the image before starting. Without it, `up` reuses the existing `launchpad-booking` image.
 - **`--no-deps`** stops Compose from also starting or recreating booking's `depends_on` services.
-- `docker compose build booking` followed by `docker compose up -d booking` does the same thing in two steps.
+- `docker compose build booking` followed by `docker compose up -d booking` does the same thing in two steps. To update a pulled base image tag (such as `redis:7-alpine`), run `docker compose pull redis && docker compose up -d redis`.
+- Inspect running processes inside a service without opening a shell using `docker compose top <svc>`.
 
 **Change configuration.** Compose has three commands that look alike but do different things:
 
@@ -408,6 +417,14 @@ Read the last health probe directly:
 docker inspect -f '{{json .State.Health}}' launchpad-booking-1 | jq '{Status, FailingStreak, last: .Log[-1].Output}'
 ```
 
+Common healthcheck outputs and what they prove:
+
+- `503 Service Unavailable`: the probe tool ran and reached the process, but `/readyz` failed a dependency check (check upstream services).
+- `connection refused`: the app is not listening yet or exited.
+- `executable file not found`: the probe binary (e.g. `wget`) is missing from the image.
+- Timeout: the app is hung or overloaded.
+- **`depends_on: condition: service_healthy`** only orders the *first* start. A dependency becoming unhealthy later does not stop dependents.
+
 Exit codes you will see:
 
 | Code | Meaning | Typical Launchpad cause |
@@ -425,6 +442,8 @@ When the container restarts too fast to `exec` into, start a shell with the same
 ```bash
 docker compose run --rm --no-deps --entrypoint sh <svc>
 ```
+
+If `exec` fails with `exec: "sh": not found` on a minimal image without a shell, run tools already inside the image (`docker compose exec <svc> wget …`) or attach a helper container on the project network (`docker run --rm --network launchpad_apollo-airlines busybox …`).
 
 ## Task 7: Fault — a container that exits immediately
 
@@ -693,14 +712,18 @@ If it fails:
 
 ```bash
 docker system df
-docker image prune            # dangling (untagged) images only
-docker builder prune          # BuildKit cache; the next build is slower
-docker image prune -a         # every image no container uses (re-pulls and rebuilds later)
+docker compose down --rmi local            # removes project containers, network, and locally built images
+docker image prune                         # dangling (untagged) images only
+docker builder prune --filter until=72h    # BuildKit cache older than 3 days (or omit --filter to clear all)
+docker image prune -a                      # every image no container uses (re-pulls and rebuilds later)
 docker volume ls
 ```
 
 | Command | Removes | Safe during the course? |
 |---|---|---|
+| `docker compose down` | Containers, project network (keeps images and named database volumes) | Yes |
+| `docker compose down -v` | Containers, network, **and named volumes** | **No**, destroys database rows |
+| `docker compose down --rmi local` | Containers, network, locally built images (keeps pulled images and volumes) | Yes |
 | `docker image prune` | Untagged leftovers from rebuilds | Yes |
 | `docker builder prune` | Build cache | Yes; costs build time |
 | `docker image prune -a` | Images not used by any container, including stopped stages' images | Yes, but kind node images and `apollo11/*` builds must be pulled or rebuilt |
@@ -708,6 +731,39 @@ docker volume ls
 | `docker system prune -a --volumes` | Everything unused, including **named database volumes** of stopped stacks | **No**: this is `down -v` for every project at once |
 
 - Run `docker compose down` (without `-v`) before pruning images. A running stack keeps its images, but stopped containers also keep theirs.
+- **Docker Desktop (macOS/Windows):** the disk and memory limits that apply to `df` and builds are the Docker Desktop VM's (**Settings → Resources**), not the host's.
+
+## Task 13: Optional services with Compose profiles
+
+`dozzle` (a container log viewer) defines `profiles: ["tools"]`, so a plain `docker compose up -d` or `docker compose config --services` skips it.
+
+```bash
+docker compose config --profiles                    # tools
+docker compose --profile tools up -d dozzle         # http://localhost:8085
+docker compose --profile tools ps dozzle
+docker compose --profile tools rm -sf dozzle
+```
+
+- **Security note:** `dozzle` mounts `/var/run/docker.sock` read-only. Marking the socket file `:ro` does **not** make the Docker API read-only; any process that can speak to that socket can control the daemon. That is why `dozzle` is opt-in via a profile.
+
+## Break and fix
+
+Restore with `git restore docker-compose.yml && docker compose up -d --wait` unless a challenge says otherwise.
+
+1. **Second `search` instance without a rebuild.** Add a service `search-2` to `docker-compose.yml` that reuses the `launchpad-search` *image* (no second build), listens on host port `8093`, and passes the same hardening and healthcheck as `search`.
+2. **Isolate Redis.** Put `redis` on a new Compose network `cache` that only `notification` joins, while everything else in Launchpad stays healthy.
+3. **Trace a dependency failure without logs.** Run `docker compose stop flight-db`. Using only `docker inspect` `.State.Health` data (no `docker compose logs`), identify which services turn unhealthy and in what order. Restore with `docker compose start flight-db`.
+4. **Reclaim space without losing database rows.** Free Launchpad's locally built images and build cache without deleting `identity-db-data`, then prove the volume and its rows survive a restart.
+
+<details>
+<summary>How to check / solutions</summary>
+
+1. Add under `services:` a block with `image: launchpad-search`, `ports: ["8093:8083"]`, and the same `environment`, `read_only`, `tmpfs`, `security_opt`, `cap_drop`, `healthcheck`, `networks`, and `depends_on` as `search`. Check: `docker compose up -d --wait search-2 && curl -s localhost:8093/readyz` returns `200` and `docker compose ps search-2` shows `(healthy)`. Using `image:` instead of `build:` avoids building a second copy.
+2. Add `networks: { cache: {} }` at the top level; set `redis.networks: [cache]` and `notification.networks: [apollo-airlines, cache]`. Check: `docker compose exec notification wget -qO- localhost:8084/readyz` succeeds, and `docker compose exec booking getent hosts redis` returns nothing (exit `2`).
+3. `flight-db` stops → `flight`'s `/readyz` returns `503` → `search` and `booking` (which call `flight`'s readiness) follow. `.State.Health.Log[-1].Output` shows `503` for each and `FailingStreak` climbs from `flight` first; `identity`, `notification` and `frontend` stay healthy.
+4. Run `docker compose down --rmi local` then `docker builder prune`. Check: `docker volume ls | grep identity-db-data` still lists the volume; `docker compose up -d --build --wait` and the identity row query from [Launchpad Step 6](../launchpad.md#step-6-see-which-data-survives-a-restart-and-a-recreate) still return your user.
+
+</details>
 
 ## Check yourself
 
@@ -745,6 +801,18 @@ The frontend's JavaScript was built with `VITE_FLIGHT_URL=http://localhost:8081`
 <summary>You re-push a different image as <code>apollo/booking:0.1.0</code>. Which reference still gives you the original?</summary>
 
 The digest, `localhost:5001/apollo/booking@sha256:…`. Tags are movable pointers; a digest is the content hash.
+</details>
+
+<details>
+<summary>A service shows <code>Up 2 minutes (unhealthy)</code>. Is the process dead?</summary>
+
+No. The process is still running, and the healthcheck command is failing. Read `.State.Health.Log[-1]` to see whether the probe hit connection refused, could not run, timed out, or got an error status such as `503` from `/readyz`.
+</details>
+
+<details>
+<summary>Which <code>down</code> flag destroys database rows?</summary>
+
+`-v` removes named volumes, which hold the Postgres data. `--rmi local` removes locally built images only.
 </details>
 
 Related: [Launchpad walkthrough](../launchpad.md) · [Process, image, and container](../learn/containers/process-image-container.md) · [Images and runtime configuration](../learn/containers/images-and-configuration.md) · [Networks and clients](../learn/containers/networks-and-clients.md) · [State and dependencies](../learn/containers/state-and-dependencies.md)

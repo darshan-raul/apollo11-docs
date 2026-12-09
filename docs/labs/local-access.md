@@ -227,4 +227,4 @@ Changing clusters or regenerating the TLS Secret (`generate-certs.sh --rotate`) 
 - Remove the marked `# Apollo11 lab` line from `/etc/hosts` if you added it. Remove the imported lab certificate from the browser's Authorities list, or delete the dedicated test profile. Removing the extracted file alone does not revoke browser trust.
 - Run the installed stage's documented teardown when finished with the stage.
 
-For failures, check the [networking troubleshooting flow](../troubleshooting) and the stage's `Gateway` listener and `HTTPRoute` `Accepted`/`ResolvedRefs` conditions before changing application code.
+For failures, check the [networking troubleshooting flow](../troubleshooting), [Operate the edge: Ingress, Gateway routes and TLS](../operate/ingress-and-gateway.md) (Envoy access log, listener status, `openssl s_client`) and the stage's `Gateway` listener and `HTTPRoute` `Accepted`/`ResolvedRefs` conditions before changing application code.

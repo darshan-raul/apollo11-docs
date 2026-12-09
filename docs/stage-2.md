@@ -10,6 +10,7 @@ sidebar_label: "Stage 2: Guidance (Networking)"
 - Repo folder: [`stages/stage2`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition) and the workloads from [Stage 1](./stage-1). Stage 1 must be torn down first.
 - **Namespaces change here:** `apollo-airlines-apps` (APIs, databases, Redis) and `apollo-airlines-ui` (frontend). Stage 1's `apollo-airlines` is not reused.
+- Operating the tools on your own: [Operate the edge](./operate/ingress-and-gateway.md) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md).
 - Concepts behind this stage: [Pod networks and CNI](./learn/networking/pod-network-and-cni) · [Service control and data paths](./learn/networking/service-control-and-data-paths) · [DNS and namespaces](./learn/networking/dns-and-namespaces) · [NodePort](./learn/networking/nodeport) · [Ingress and TLS](./learn/networking/ingress-and-tls) · [MetalLB LoadBalancer](./learn/networking/metallb-and-loadbalancer) · [Gateway API](./learn/networking/gateway-api)
 :::
 
@@ -108,6 +109,7 @@ kubectl get svc -n apollo-airlines-apps        # all ClusterIP
 - **What a namespace is:** a boundary for names. Two objects can share a name if they live in different namespaces. Quotas, RBAC and NetworkPolicies are also set per namespace.
 - **Why split here:** the UI and the backends have different owners, different risks and (from Stage 8) different network rules. A namespace is the cheapest boundary to draw early.
 - **Why two copies of config:** a Pod can only read ConfigMaps and Secrets from its own namespace. That restriction is the point: the UI namespace never holds `POSTGRES_PASSWORD`.
+- **In a UI:** in [k9s](./flight-deck/k9s), press `0` for all namespaces or run `:pods apollo-airlines-apps`; in [Headlamp](./flight-deck/headlamp), set the namespace filter to both `apollo-airlines-apps` and `apollo-airlines-ui`. The Map view groups objects by namespace.
 - **Compared with Stage 1:** all ten Services remain `type: ClusterIP` across the two new namespaces (with Redis probe delays tuned); external exposure is layered on separately in Substages 2–5. (There is no `k8s/networkpolicies/` folder in Stage 2, so no traffic between Pods is restricted. Policy is deliberately deferred to Stage 8, which installs Calico. Whether the default `kindnet` CNI enforces a `NetworkPolicy` depends on your kind release; see [Pod networks and CNI](./learn/networking/pod-network-and-cni#networkpolicy-on-kind).)
 
 ### Step 3: Substage 1, find services by name across namespaces
@@ -224,7 +226,7 @@ spec:
 ```
 
 - **What happens:** every request arrives at the same port. Traefik reads the `Host` header and picks the Service. `identity/flight/booking/search` return `200`. `nonexistent` returns `404`.
-- **Reading a 404 from Traefik:** the 404 is Traefik's own reply: no backend was contacted. It has two causes. Either no rule matched the host, or the matching Service has **no ready endpoints**. Traefik's Ingress provider drops such backends by default (`allowEmptyServices: false`), so they look like unknown hosts. With `--providers.kubernetesingress.allowEmptyServices=true`, the second case returns `503` instead. Stage 2's DaemonSet does not set that flag, so check the EndpointSlice whenever Traefik says 404 for a host that has an Ingress. Envoy Gateway (substage 5) keeps the two cases apart: `404` for no route, `503` for no ready endpoints.
+- **Reading a 404 from Traefik:** the 404 is Traefik's own reply: no backend was contacted. It has two causes. Either no rule matched the host, or the matching Service has **no ready endpoints**. Traefik's Ingress provider drops such backends by default (`allowEmptyServices: false`), so they look like unknown hosts. With `--providers.kubernetesingress.allowEmptyServices=true`, the second case returns `503` instead. Stage 2's DaemonSet does not set that flag, so check the EndpointSlice whenever Traefik says 404 for a host that has an Ingress. Envoy Gateway (substage 5) keeps the cases apart: `404` for no route, `500` for an unresolved backend, and `503` for no ready endpoints.
 - **TLS:** [`generate-certs.sh`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh) makes one self-signed `*.apollo.local` certificate and stores it as `apollo-tls-secret` in **both** namespaces, because each Ingress can only reference a Secret in its own namespace. Traefik decrypts at the edge and talks plain HTTP to the Pods. This is **TLS termination**.
 - **Default certificate fallback (dual-namespace caveat):** if `apollo-tls-secret` is missing, Traefik doesn't refuse the connection—it serves `TRAEFIK DEFAULT CERT` instead. Because Traefik pools certificates across namespaces, triggering that fallback in an observation run requires deleting `apollo-tls-secret` in **both** `apollo-airlines-apps` and `apollo-airlines-ui`; deleting only one copy leaves `*.apollo.local` active. `curl -k` hides the fallback, so inspect the issuer line (`subject:` / `issuer:`):
   ```bash
@@ -386,7 +388,7 @@ spec:
 ```
 
 - **What happens:**
-  - `apply.sh` first deletes Traefik and the Ingresses. MetalLB stays.
+  - `apply.sh` first deletes Traefik and the Ingresses (Ingresses in both namespaces, then the `traefik` Service, DaemonSet, IngressClass, ClusterRoleBinding, ClusterRole and ServiceAccount; the manual list is in [`05-envoy-gateway/README.md`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage2/k8s/substages/05-envoy-gateway/README.md)). MetalLB stays.
   - It installs Envoy Gateway (server-side apply, because the Gateway API CRDs are too large for client-side apply).
   - The controller sees the Gateway, creates an Envoy Deployment and a `LoadBalancer` Service in `envoy-gateway-system`, and MetalLB gives it an IP.
   - Each HTTPRoute becomes Envoy config, pushed live without restarting the proxy.
@@ -396,6 +398,7 @@ spec:
   - `HTTPRoute/frontend` lives in `apollo-airlines-ui` next to its Service, so it only needs `allowedRoutes`. `08-httproute-cross-ns-refgrant.yaml` (`HTTPRoute/frontend-cross-ns` in `apollo-airlines-apps`, `cross-ns.apollo.local` → `apollo-airlines-ui/frontend:3000`) actively exercises `apollo-gateway-grant`: deleting `01a-referencegrant.yaml` flips `frontend-cross-ns` to `ResolvedRefs=False` (`RefNotPermitted`) and returns HTTP `500` on `cross-ns.apollo.local`, while `frontend.apollo.local` keeps returning `200`.
 - **Standard filters without annotations (`09-httproute-https-redirect.yaml`):** `HTTPRoute/https-redirect` binds only to `sectionName: http` and uses Gateway API's built-in `RequestRedirect` filter (`scheme: https`, `statusCode: 301`) on `redirect.apollo.local`. Envoy answers at the edge with `301` `Location: https://redirect.apollo.local/` without touching a backend Pod or controller-specific Ingress annotations.
 - **Status is per object:** GatewayClass `Accepted`; Gateway `Accepted` and `Programmed` (the data plane is live); each route reports `Accepted` and `ResolvedRefs` per parent. A route pointing at a wrong port shows `ResolvedRefs=False`, and requests get a 5xx (Envoy returns 500). Ingress had nothing like this.
+- **In a UI:** k9s lists Gateway API objects like any CRD (`:gateways`, `:httproutes`; `Ctrl-A` shows every available view). Headlamp shows them under Gateway (beta) or Network, depending on the release.
 - **One certificate:** the Gateway terminates TLS for every hostname with one Secret in its own namespace. With Ingress, each namespace needed its own copy.
 - **Compared with substage 4:** same MetalLB address model, same hostnames. What changed is *who owns what*, and that every hop now reports its own status. This Gateway + MetalLB pair is the edge in [Stage 3](./stage-3) and every stage after it.
 
@@ -444,7 +447,7 @@ bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11
 bash stages/stage2/scripts/fault-drill.sh --restore --context kind-apollo11
 ```
 
-Available drill IDs (`--inject-id <name>`): `wrong-selector` (backend `503`/`500` while Pods stay `Running`), `bad-route-port` (frontend `500` while backends stay healthy), `missing-tls-secret` (HTTPS handshake failure while HTTP `80` stays `200`), and `missing-refgrant` (`cross-ns.apollo.local` `500` with `RefNotPermitted` while `frontend.apollo.local` works).
+`--list` prints the four drill IDs. Run `--inject` before reading them: the drill is only useful if you do not know which fault you got. The script prints the observed symptom; work out the broken object from status, events and the Envoy access log. Unguided practice beyond these four faults (listener restrictions, CoreDNS outage, MetalLB subnet mismatch, wrong certificate content, canary routing) is in [Operate the edge](./operate/ingress-and-gateway.md#break-and-fix) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md#break-and-fix).
 
 ## When something looks wrong
 
@@ -467,8 +470,12 @@ Work along the request path: name → Service → endpoints → edge address →
 | Route `Accepted=False` | Listener's `allowedRoutes` rejects its namespace | `kubectl get httproute <name> -n <ns> -o yaml` → `status.parents` |
 | Route `ResolvedRefs=False` | Wrong Service name/port, or missing `ReferenceGrant` | Same as above; check `reason` |
 | TLS error, or issuer `TRAEFIK DEFAULT CERT` | Certificate Secret missing, or stale CA on your side | Gateway listener conditions; `curl -v` issuer line |
+| `curl -k` works, `curl --cacert` fails (exit 60) while listener is `ResolvedRefs=True` | Secret exists but holds a certificate for other names | `openssl s_client -connect $GW:443 -servername identity.apollo.local` → subject/SAN |
+| `EXTERNAL-IP` assigned but unreachable from the host | Pool outside the kind subnet, or Docker Desktop | `docker network inspect kind`; `curl` from `apollo11-control-plane` |
+| Edge returns `503` while route conditions are all `True` | Backend has no ready endpoints (route status checks references, not endpoints) | EndpointSlice; Envoy access log `response_flags` (`UH`) |
+| Everything by name fails, ClusterIPs work | CoreDNS down | `kubectl get endpointslice -n kube-system -l kubernetes.io/service-name=kube-dns` |
 
-More in the [troubleshooting page](./troubleshooting). To practise each row yourself (new hosts, TLS, route-attachment failures, Envoy logs, MetalLB, CoreDNS), use [Operate the edge](./operate/ingress-and-gateway) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services).
+More in the [troubleshooting page](./troubleshooting). To practise each row yourself (new hosts, TLS, route-attachment failures, Envoy access logs and `config_dump`, MetalLB, CoreDNS query logging), use [Operate the edge](./operate/ingress-and-gateway.md) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md).
 
 ## What this stage does not solve yet
 

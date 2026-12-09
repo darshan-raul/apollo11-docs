@@ -26,6 +26,7 @@ The commands on this page were written against the Stage 6 chart and scripts at 
 - **Run from:** the `Apollo11` repo root, with `export KUBE_CONTEXT=kind-apollo11`.
 - **Work folder:** `learner-work/stage6/work/live/` (git-ignored).
 - **Tools:** `promtool` comes from the repo's `mise.toml`. `amtool` does not, but the Alertmanager image includes it, so these tasks run it with `kubectl exec`.
+- **How Apollo wires Alertmanager:** `Deployment/alertmanager` (v0.28.1, 1 replica) reads `ConfigMap/alertmanager-config` at `/etc/alertmanager` (not an Operator `Alertmanager` resource; no `AlertmanagerConfig` CRDs; no config-reloader sidecar). State lives under `--storage.path=/data` on `emptyDir`, and clustering is disabled (`--cluster.listen-address=`). The default route groups by `[alertname, namespace]` with `group_wait: 5s`, `group_interval: 10s`, `repeat_interval: 1h`, and `send_resolved: true`, delivering to `Deployment/alert-receiver` (`GET /` returns the last 100 webhook payloads as JSON). UI: `http://localhost:19093`.
 
 ```bash
 mkdir -p learner-work/stage6/work/live
@@ -44,6 +45,10 @@ kubectl get prometheusrule -n apollo-observability
 curl -s localhost:19090/api/v1/rules | jq -r '.data.groups[] | .name as $g | .rules[] | "\($g) \(.type) \(.name) \(.health)"'
 curl -s localhost:19090/api/v1/alertmanagers | jq -r '.data.activeAlertmanagers[].url'
 amtool config routes show
+amtool config show | head -10
+amtool alert query
+curl -s localhost:19093/api/v2/status | jq -r '.config.original'
+kubectl -n apollo-observability logs deploy/alertmanager --tail=20 | grep -i 'notify' || echo "no notify errors"
 ```
 
 Expected:
@@ -62,6 +67,7 @@ Routing tree:
 └── default-route  receiver: lab
 ```
 
+- **Between a rule and a payload:** (1) `expr` true → **Pending**; true for the full `for:` → **Firing** (Prometheus re-sends firing alerts about once a minute). (2) Alertmanager **inhibits**, **silences**, or **routes** to a receiver. (3) Alerts sharing `group_by` labels batch together: first payload after `group_wait`, changes after `group_interval`, unchanged repeats after `repeat_interval`. (4) When the rule clears, a `resolved` payload is sent (`send_resolved: true`).
 - **Health `ok`** means the expression evaluated without error. It says nothing about whether the alert would ever fire.
 - **A gap in the shipped rules:** `ApolloServiceDown` is `up == 0`. If a ServiceMonitor is deleted, `up` has no series at all, so the alert never fires. You fix that gap in Task 2.
 
@@ -176,6 +182,7 @@ last_payload
 ```
 
 - **Two payloads, not one:** the route groups by `alertname` and `namespace`, so each alert name is its own group and its own webhook call. See both with `curl -s localhost:18090/ | jq -c '.[-2:][] | [.alerts[].labels.alertname]'`.
+- **On-demand alternative:** for quick routing practice without deleting a `ServiceMonitor`, apply a synthetic `PrometheusRule` with `interval: 10s` and `expr: vector(1)` (for example `PracticeRootCause` with `severity: critical, lab: practice` and `PracticeSymptom` with `severity: warning, lab: practice`). Delete the rule afterwards and wait for `resolved` payloads.
 - **`ApolloServiceDown` stays inactive** the whole time. This is the gap from Task 1.
 - **Do not restore the ServiceMonitor yet.** Task 4 needs the alerts to keep firing.
 
@@ -199,6 +206,7 @@ ApolloSearchMetricsMissing active []
 ```
 
 - **The receiver gets nothing new for the silenced alert**, but Prometheus still shows it as `firing`.
+- **The same in the UI:** open `http://localhost:19093`, go to **Alerts → Silence** on the alert row (pre-fills matchers) → set duration, creator, comment → **Create**; expire early under **Silences → Expire**.
 - **Expiring the silence does not resend at once.** This alert was already delivered before the silence. When the silence ends, Alertmanager waits for `repeat_interval` (1h in Stage 6) before it notifies again about an unchanged group. To see a silence hold back the *first* notification instead, create it while the alert is still `pending`.
 
 Now restore the target and watch the alerts resolve:
@@ -250,28 +258,43 @@ receivers:
         send_resolved: true
 ```
 
-Apply, wait for the file to update, validate and reload:
+Validate and test routing against the Pod's writable `/data` *before* touching the cluster ConfigMap:
+
+```bash
+kubectl exec -i -n apollo-observability deploy/alertmanager -- sh -c 'cat > /data/candidate.yml' < learner-work/stage6/work/live/alertmanager.yml
+amtool check-config /data/candidate.yml
+amtool config routes test --config.file=/data/candidate.yml severity=warning service=search
+amtool config routes test --config.file=/data/candidate.yml severity=critical
+amtool config routes --config.file=/data/candidate.yml
+```
+
+Apply, wait for the kubelet to refresh `/etc/alertmanager/alertmanager.yml` (up to ~1 minute), confirm the mounted file updated, and reload via `POST /-/reload`:
 
 ```bash
 kubectl create cm alertmanager-config -n apollo-observability \
   --from-file=alertmanager.yml=learner-work/stage6/work/live/alertmanager.yml --dry-run=client -o yaml | kubectl apply -f -
 sleep 70
-kubectl exec -n apollo-observability deploy/alertmanager -- amtool check-config /etc/alertmanager/alertmanager.yml
-kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload
+kubectl exec -n apollo-observability deploy/alertmanager -- grep -c 'name: lab-warning' /etc/alertmanager/alertmanager.yml   # 1 = file updated
+curl -sX POST localhost:19093/-/reload && echo reloaded
+# or inside the Pod: kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload
 kubectl exec -n apollo-observability deploy/alertmanager -- wget -qO- http://127.0.0.1:9093/metrics | grep config_last_reload_successful
-amtool config routes test severity=warning service=search
-amtool config routes test severity=critical
+curl -s localhost:19093/api/v2/status | jq -r '.config.original' | grep -A3 'routes:'
 ```
 
 Expected:
 
 ```text
-Checking '/etc/alertmanager/alertmanager.yml'  SUCCESS
-...
-alertmanager_config_last_reload_successful 1
+Checking '/data/candidate.yml'  SUCCESS
 lab-warning
 lab
+...
+1
+reloaded
+alertmanager_config_last_reload_successful 1
 ```
+
+- A rejected config leaves the old config running and logs the error (`kubectl -n apollo-observability logs deploy/alertmanager --tail=5`). `kubectl rollout restart deploy/alertmanager` also loads the new file, but drops all silences.
+- Any re-apply of the chart overwrites a `kubectl` ConfigMap edit. To keep a change permanently, edit `ConfigMap/alertmanager-config` in `stages/stage6/helm/apollo11/templates/observability/alerting.yaml` and re-run your install path (`signals-lab.sh apply <substage> helm`, or `apply.sh --mode helm --env dev --skip-build`).
 
 Repeat Task 3 (delete the search ServiceMonitor). Then:
 
@@ -307,6 +330,8 @@ ApolloSearchMetricsMissing suppressed inhibitedBy=["<fingerprint>"]
 
 No new `lab-warning` payload arrives. Prometheus still shows both alerts as `firing`: inhibition, like a silence, acts only in Alertmanager.
 
+- **`equal` label gotcha:** `equal` treats a label *missing* on both alerts as equal. If you wrote `equal: [lab]` for practice rules that carry `lab`, a firing critical alert with no `lab` label (such as `ApolloServiceDown`) would also mute every chart warning that lacks `lab`. Always pick `equal` labels that every target alert carries, such as `namespace` or `service`.
+
 **Restore** the target (Task 4) and the original routing:
 
 ```bash
@@ -319,6 +344,39 @@ kubectl delete -f learner-work/stage6/work/live/learner-alerts.yaml
 
 A Helm upgrade or a re-run of `signals-lab.sh` also puts the original ConfigMap back. You still need the reload, or a `kubectl rollout restart deploy/alertmanager -n apollo-observability`.
 
+## Break and fix
+
+:::caution[Unverified]
+These drills were written from the Stage 6 chart and Alertmanager v0.28 documentation and have not yet been captured from a live run.
+:::
+
+All reversible: restore the chart config (`alertmanager.orig.yml`) and reload, and expire any test silences.
+
+1. **Payload anatomy.** From a single `alert-receiver` payload (`curl -s localhost:18090/ | jq '.[-1]'`), name the fields that tell you the receiver, the group, whether it is firing or resolved, and which labels formed the group key.
+2. **Grouping (`group_by`).** Change `group_by` so `ApolloSearchTargetMissing` and `ApolloSearchMetricsMissing` (or two practice alerts sharing `lab`) arrive in **one** webhook payload instead of two. Prove it from `alert-receiver`, then restore.
+3. **Team route with fan-out (`continue: true`).** Add a `team="payments"` route that delivers to `lab` *and* still lets the same alert reach `critical` (or `lab-warning`). Test it with `amtool config routes test` against `/data/candidate.yml` *before* applying.
+4. **Silence by regex.** Create one silence that matches every `ApolloSearch*` alert (`alertname=~"ApolloSearch.*"`), and nothing else. Prove both alerts are suppressed, then expire it.
+5. **Silence survives restart?** Predict whether a silence survives `kubectl rollout restart deploy/alertmanager -n apollo-observability`, check with `amtool silence query`, and explain from the Deployment spec.
+
+<details>
+<summary>How to check / solution</summary>
+
+1. `.receiver` (route's receiver name), `.groupKey` and `.groupLabels` (labels from `group_by`), `.status` (`firing`/`resolved`, also per alert in `.alerts[].status`), `.commonLabels`, `.alerts[].startsAt`/`.endsAt`.
+2. `group_by: [service]` (both `ApolloSearch*` alerts carry `service="search"`; the default `[alertname, namespace]` splits them because their names differ). Check: `curl -s localhost:18090/ | jq '.[-1].alerts | length'` → `2`. Restore the original ConfigMap and reload.
+3. Add before the `critical` / `lab-warning` route:
+
+   ```yaml
+   - matchers: ['team="payments"']
+     receiver: lab
+     continue: true
+   ```
+
+   `amtool config routes test --config.file=/data/candidate.yml team=payments severity=warning` prints both `lab` and `lab-warning`. Without `continue: true` it prints only `lab` (first match wins).
+4. `amtool silence add 'alertname=~"ApolloSearch.*"' --duration=10m --author=learner --comment=regex`. Check: `amtool alert query --silenced` lists both `ApolloSearch*` alerts while other alerts stay active. Expire with `amtool silence expire <ID>`.
+5. No: `--storage.path=/data` is an `emptyDir`, recreated when the Pod restarts, so `amtool silence query` returns empty afterwards. Production Alertmanagers persist `/data` on a PVC and run 2–3 replicas gossiping silences (`--cluster.*`); Apollo disables clustering with `--cluster.listen-address=`.
+
+</details>
+
 ## If it fails
 
 | You see | Likely cause | First command |
@@ -326,8 +384,9 @@ A Helm upgrade or a re-run of `signals-lab.sh` also puts the original ConfigMap 
 | Your rule is missing from `/api/v1/rules` | `PrometheusRule` not in `apollo-observability`, or missing `app.kubernetes.io/part-of: apollo-airlines` | `kubectl get prometheusrule -n apollo-observability --show-labels` |
 | Rule present, `health` is `err` | PromQL error at evaluation | `curl -s localhost:19090/api/v1/rules \| jq '.. \| .lastError? // empty'` |
 | Alert stays `pending` | The condition cleared before `for:` ended | Query the `expr` repeatedly in the UI |
-| Firing in Prometheus, nothing at the receiver | Silenced, inhibited, still in `group_wait`, or Alertmanager not discovered | `curl -s localhost:19093/api/v2/alerts`; `curl -s localhost:19090/api/v1/alertmanagers` |
-| ConfigMap changed, routing unchanged | No reload, or the kubelet had not updated the file yet | `wget -qO- --post-data= http://127.0.0.1:9093/-/reload` in the Pod; compare `curl -s localhost:19093/api/v2/status \| jq -r .config.original` |
+| Firing in Prometheus, nothing at the receiver | Silenced, inhibited, still in `group_wait`, misrouted, delivery failing, or Alertmanager not discovered | `amtool alert query`; `curl -s localhost:19090/api/v1/alertmanagers`; `kubectl logs deploy/alertmanager -n apollo-observability --tail=20 \| grep -i notify` |
+| Alert reached the wrong receiver | Route order or matcher mismatch | `amtool config routes test <label>=<value> ...` |
+| ConfigMap changed, routing unchanged | No reload, or the kubelet had not updated the file yet | `curl -sX POST localhost:19093/-/reload`; compare `curl -s localhost:19093/api/v2/status \| jq -r .config.original` |
 | Reload returns an error | Invalid YAML | `amtool check-config /etc/alertmanager/alertmanager.yml` in the Pod |
 | Silences vanished | The Alertmanager Pod restarted; silences live on `emptyDir` | `kubectl get pod -n apollo-observability -l app=alertmanager` |
 | `promtool test rules` says it cannot find `rules.yaml` | The test file is not next to the rule file | Put both in one folder |
@@ -356,4 +415,10 @@ The Operator plus the `config-reloader` sidecar reload Prometheus when rules cha
 <summary>Why did the promtool test check the alert at 9m rather than 2m?</summary>
 
 In a unit test, a missing sample is not a staleness marker. PromQL keeps returning the last value for up to 5 minutes, so `absent()` only becomes true after that lookback, and `for: 1m` adds another minute.
+</details>
+
+<details>
+<summary>An alert is Firing in Prometheus and the receiver got nothing. Name three Alertmanager-side causes.</summary>
+
+A matching silence, an inhibition by another firing alert, or routing to a receiver whose delivery fails (or not yet past `group_wait`). Also: a ConfigMap edit that was never reloaded.
 </details>

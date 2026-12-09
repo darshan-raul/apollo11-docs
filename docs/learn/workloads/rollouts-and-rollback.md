@@ -43,6 +43,69 @@ Watch what happened:
 
 *(You will run the full broken-image rollout and `kubectl rollout undo` drill on `search` (`apollo11/search:missing-stage1-demo`) in Step 8 of the [Stage 1 walkthrough](../../stage-1).)*
 
+## Hands-on: read history, roll back to a chosen revision, batch edits
+
+Plain `rollout undo` only goes one step back. Operators pick a revision on purpose, and leave a note on each change so `history` is readable.
+
+```bash
+# Label the next change; kubectl copies this annotation into the revision's ReplicaSet
+kubectl annotate deploy/search -n apollo-airlines kubernetes.io/change-cause="try missing tag" --overwrite
+kubectl set image deploy/search search=apollo11/search:missing-stage1-demo -n apollo-airlines
+kubectl rollout history deploy/search -n apollo-airlines
+kubectl rollout history deploy/search -n apollo-airlines --revision=<n> | grep -E 'Image|change-cause'   # <n>: the revision just before yours
+kubectl get deploy search -n apollo-airlines \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+```
+
+```text
+# revision numbers depend on how many rollouts search has had (the walkthrough drill and verify.sh add some)
+REVISION  CHANGE-CAUSE
+3         <none>
+4         try missing tag
+    Image:	apollo11/search:latest
+Available=True MinimumReplicasAvailable
+Progressing=True ReplicaSetUpdated
+```
+
+- **`--revision=N`** prints that revision's Pod template, so you can see what you would roll back to before you do it. Revision numbers only grow; a template you roll back to moves to a new number and disappears from its old one.
+- **`Progressing`** turns to `False` with reason `ProgressDeadlineExceeded` after `progressDeadlineSeconds` (default `600`). Until then a stuck rollout still says `True`; read the new Pods, not the condition.
+
+Roll back to a specific revision, then check that only one ReplicaSet is scaled up:
+
+```bash
+kubectl rollout undo deploy/search -n apollo-airlines --to-revision=<n>
+kubectl rollout status deploy/search -n apollo-airlines
+kubectl get rs -n apollo-airlines -l app=search \
+  -o custom-columns='RS:.metadata.name,REV:.metadata.annotations.deployment\.kubernetes\.io/revision,DESIRED:.spec.replicas,IMAGE:.spec.template.spec.containers[0].image'
+```
+
+The ReplicaSet you rolled back to gets a **new, higher** revision number; Kubernetes does not reuse numbers. Old ReplicaSets are kept up to `spec.revisionHistoryLimit` (default `10`, not set in Stage 1).
+
+Batch two template edits into one rollout:
+
+```bash
+kubectl rollout pause deploy/search -n apollo-airlines
+kubectl set env deploy/search -n apollo-airlines ROLLOUT_DEMO=1
+kubectl set resources deploy/search -n apollo-airlines -c search --requests=cpu=10m
+kubectl get rs -n apollo-airlines -l app=search          # no new ReplicaSet yet
+kubectl rollout resume deploy/search -n apollo-airlines
+kubectl rollout status deploy/search -n apollo-airlines   # one new ReplicaSet for both edits
+```
+
+Put `search` back to the file's state: `kubectl apply -f stages/stage1/k8s/apps/search/search-dep.yaml`, then `kubectl rollout status deploy/search -n apollo-airlines`. The `change-cause` annotation on the Deployment stays (no file mentions it, see [Write and change workloads with kubectl](../../operate/kubectl-from-blank.md#task-5-three-way-merge-drift-and-server-side-apply)); remove it with `kubectl annotate deploy/search -n apollo-airlines kubernetes.io/change-cause-`.
+
+**k9s and Headlamp have no rollback button.** In both, rolling back means editing the image back or running `kubectl rollout undo`; k9s `z` on a Deployment lists its ReplicaSets with their revisions.
+
+### Try it yourself
+
+Without being told the commands: ship `apollo11/booking:does-not-exist` to `booking` with a change-cause, confirm passengers are unaffected, find the revision that last ran `apollo11/booking:latest`, roll back to exactly that revision, and prove `/readyz` returns 200 through the Service.
+
+<details>
+<summary>How to check</summary>
+
+`kubectl rollout history deploy/booking -n apollo-airlines` shows your change-cause; `--revision=<n>` shows which one has `apollo11/booking:latest`; `rollout undo --to-revision=<n>`; then `kubectl port-forward -n apollo-airlines svc/booking 18082:8082` and `curl -s localhost:18082/readyz` returns `{"status":"ok"}`. Finish with `kubectl apply -f stages/stage1/k8s/apps/booking/booking-dep.yaml` so the live object matches the file.
+</details>
+
 ## Quick troubleshooting & common traps
 
 | Symptom | Likely cause | First command to run |

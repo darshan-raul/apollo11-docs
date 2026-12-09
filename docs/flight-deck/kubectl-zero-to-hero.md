@@ -7,14 +7,15 @@ sidebar_label: "kubectl: zero to hero"
 # kubectl: zero to hero
 
 :::info[Page type · flight deck tutorial]
-- **Start state:** Stage 1 is running on `kind-apollo11` (namespace `apollo-airlines`). If you already tore it down: `bash stages/stage1/scripts/apply.sh --skip-build`.
-- **Builds on:** every command you ran in [Ignition](../ignition) and [Stage 1](../stage-1). This page explains the tool behind them.
-- **Next in the flight deck:** [Contexts and a second cluster](./contexts-and-clusters) · [k9s](./k9s) · [Headlamp](./headlamp)
+- **Start state:** Stage 1 is running on `kind-apollo11` (namespace `apollo-airlines`). If it is not, run `bash stages/stage1/scripts/apply.sh` (the first run builds and loads the six images; add `--skip-build` only if those images are already loaded into this kind cluster).
+- **Builds on:** every command you ran in [Ignition](../ignition) and the [Stage 1 walkthrough](../stage-1). Sections 5 and 7 refer to the walkthrough's failed-rollout drill on `search`, so do the walkthrough first.
+- **Time:** about an hour if you run every block.
+- **Next in the flight deck and operate runbooks:** [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) · [Contexts and a second cluster](./contexts-and-clusters) · [k9s](./k9s) · [Headlamp](./headlamp) · [Debug broken workloads](../operate/debugging-workloads.md)
 :::
 
 **You will be able to:** find any object in a cluster without memorising its fields, get exactly the column you need out of it, and check a change before it reaches the cluster.
 
-So far, `kubectl` commands have been handed to you one by one. This page explains the tool itself, so you can write your own commands. Every example runs against the Stage 1 airline. Sections 1–6 only read from the cluster; the final reversible drill creates and deletes its own isolated `kubectl-lab` namespace so `apollo-airlines` stays untouched.
+So far, `kubectl` commands have been handed to you one by one. This page explains the tool itself, so you can write your own commands. Every example runs against the Stage 1 airline. Sections 1–7 only read from the cluster (section 2 sets a default namespace on your kubeconfig context; section 6's `kubectl debug` adds an ephemeral container to one booking Pod). The final reversible drill creates and deletes its own isolated `kubectl-lab` namespace so `apollo-airlines` stays untouched. Changing objects is the subject of [Write and change workloads with kubectl](../operate/kubectl-from-blank.md).
 
 ## 1. What kubectl actually is
 
@@ -152,7 +153,7 @@ spec:
         resources: {}
 ```
 
-To practise writing objects from empty files with `kubectl explain` and `--dry-run=client`, see [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) and the `booking-lab` exercise in `Apollo11/learner-work/stage1/`.
+- **Authoring practice:** to write objects from empty files with `kubectl explain` and `--dry-run=client`, see [Write and change workloads with kubectl](../operate/kubectl-from-blank.md); to write Stage 1's `booking-lab` `ConfigMap`, `Deployment`, and `ClusterIP` `Service` from starter skeletons, see `Apollo11/learner-work/stage1/` (`bash learner-work/stage1/check.sh`).
 - **`get all` is not all.** It covers a fixed set (`Pod`, `Service`, `Deployment`, `ReplicaSet`, `Job`, ...). `ConfigMap`, `Secret`, `ServiceAccount`, and `EndpointSlice` are not in it.
 
 ## 4. Read: get, describe, and shaping output
@@ -276,7 +277,31 @@ curl -s localhost:18082/readyz
 ```bash
 BOOKING_POD=$(kubectl get pod -l app=booking -o jsonpath='{.items[0].metadata.name}')
 kubectl debug -it "$BOOKING_POD" --image=busybox:1.36.1 --target=booking -- sh
+# inside the debug shell:
+ps                                   # PID 1 is the booking binary: you share its process namespace
+wget -qO- http://127.0.0.1:8082/readyz; echo
+nslookup flight                      # cluster DNS as booking sees it
+exit
 ```
+
+```text
+# ps inside the ephemeral container (PIDs vary; the app runs as the non-root `apollo` user created in
+# stages/stage1/code/booking/Dockerfile, shown as a numeric UID because busybox has no matching /etc/passwd entry)
+PID   USER     TIME  COMMAND
+    1 100       0:00 /app/booking-service
+   23 root      0:00 sh
+   29 root      0:00 ps
+{"status":"ok"}
+```
+
+- **`--target=booking`** joins the `booking` container's process namespace, so `ps` shows its PID 1 and `/proc/1/root` exposes its filesystem. Without `--target` the debug container is isolated from the app's processes but still shares the Pod's network (so `127.0.0.1:8082` works either way).
+- **Ephemeral containers cannot be removed.** The Pod keeps the terminated `debugger-xxxxx` entry under `ephemeralContainers` until the Pod is replaced. On Stage 1 that is harmless; a `rollout restart` clears it.
+- **Debugging a Pod that crashes on start:** an ephemeral container cannot help if the main container keeps exiting. Make a copy instead and replace its command: `kubectl debug "$BOOKING_POD" -it --copy-to=booking-debug --container=booking -- sh`. The copy has no owner and no matching Service selector change, so delete it afterwards: `kubectl delete pod booking-debug`.
+- **Debugging a node:** `kubectl debug node/apollo11-worker -it --image=busybox:1.36.1` starts a Pod on that node with the host filesystem at `/host`. `chroot /host crictl ps | head` then lists the node's containers, the same view as `docker exec apollo11-worker crictl ps` in [Ignition](../ignition). The Pod is named `node-debugger-apollo11-worker-<suffix>`, runs in your current namespace, and stays after you exit: `kubectl get pods | grep node-debugger`, then `kubectl delete pod <name>`.
+
+:::caution[Unverified]
+The `ps` listing above is illustrative and was not captured from a live run at the pinned commit; process names and PIDs depend on the image.
+:::
 
 ## 7. Preview a change before making it
 
@@ -308,7 +333,7 @@ selfsubjectrulesreviews.authorization.k8s.io    []                              
 - **`--dry-run=server`** runs the request through validation, defaults and admission, then throws it away. `--dry-run=client` only checks the YAML locally.
 - **`auth can-i`** asks the API server whether a request would be allowed. With `--as` you can ask on behalf of a ServiceAccount, as in Stage 1's ServiceAccount check (Stage 1 defines zero `Role` or `RoleBinding` objects, so `booking` has only Kubernetes' built-in self-subject and discovery endpoints).
 
-The commands that *do* change things, for reference. Practise them in a scratch namespace or on the [sandbox cluster](./contexts-and-clusters), not on Apollo: [Write and change workloads with kubectl, Task 4](../operate/kubectl-from-blank.md#task-4-every-mutating-verb-and-which-ones-start-a-rollout) runs each one with expected output.
+The commands that *do* change things, for reference. Practise them in a scratch namespace or on the [sandbox cluster](./contexts-and-clusters), not on Apollo: [Write and change workloads with kubectl, Task 4](../operate/kubectl-from-blank.md#task-4-every-mutating-verb-and-which-ones-start-a-rollout) covers every mutating verb with expected output, the diff-first workflow, and how `apply` and Server-Side Apply decide what to change.
 
 | Command | What it changes |
 |---|---|
@@ -450,6 +475,46 @@ web-lab-7x4kp   IPv4          80      10.244.1.24,10.244.2.31       1m
 HTTP/1.1 200 OK
 ```
 
+## When kubectl itself fails
+
+Before blaming a workload, make sure the client reached the right API server in the right namespace.
+
+| You see | Likely cause | First command |
+|---|---|---|
+| `The connection to the server 127.0.0.1:6443 was refused` | The kind node containers stopped (Docker restarted) or the context points at a deleted cluster | `kubectl config current-context`; `docker ps -a --filter name=apollo11-control-plane`; `docker start apollo11-control-plane apollo11-worker apollo11-worker2` |
+| `error: current-context is not set` or `context "…" does not exist` | `kind delete cluster` removed the active context | `kubectl config get-contexts`; `kubectl config use-context kind-apollo11` |
+| `No resources found in default namespace.` | No `-n` and no namespace on the context | `kubectl config view --minify -o jsonpath='{..namespace}{"\n"}'`; add `-n apollo-airlines` |
+| `x509: certificate signed by unknown authority` or `Unauthorized` | Kubeconfig entry is stale after the cluster was recreated | `kind export kubeconfig --name apollo11` |
+| `Error from server (Forbidden)` | RBAC denies your user (not on the kind admin user; common on shared clusters) | `kubectl auth whoami`; `kubectl auth can-i <verb> <resource> -n <ns>` |
+| `port-forward`: `bind: address already in use` | Another forward (or a local process) holds the local port | `ss -ltnp 'sport = :8082'` (Linux) or `lsof -i :8082`; choose another local port, e.g. `18082:8082` |
+| `port-forward` prints `lost connection to pod` and exits | The one Pod it picked was deleted or replaced (rollout, self-healing) | Run it again; it resolves a new Ready Pod |
+| `error: unable to forward port because pod is not running` / `does not have any active Endpoint` | No Ready Pod behind the Service | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` |
+| `exec: "sh": executable file not found in $PATH` | The image has no shell | `kubectl debug -it <pod> --image=busybox:1.36.1 --target=<container> -- sh` |
+| `Warning: v1 Endpoints is deprecated` | You queried the old `endpoints` type | Use `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` |
+
+## Operator challenges
+
+Work these out yourself with the commands on this page, then open the answer. All are read-only against `apollo-airlines`.
+
+1. Print one line per Pod in `apollo-airlines`: Pod name, node, and the image of its first container, sorted by node.
+2. Which Deployments read `JWT_SECRET` from `apollo-airlines-secrets`? Answer with a single command, not by reading files.
+3. How many old ReplicaSets will `booking` keep for rollback, and which field controls it? Find the field without a search engine.
+4. Write one command that blocks until **every** Deployment in the namespace is `Available`, and fails after two minutes otherwise.
+5. Show every Warning event in the namespace from the last run of the Stage 1 walkthrough's failed `search` rollout, newest last. If there are none left (events expire after an hour by default), say why.
+
+<details>
+<summary>Answers</summary>
+
+1. `kubectl get pods -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,IMAGE:.spec.containers[0].image' --sort-by=.spec.nodeName`
+2. `kubectl get deploy -o json | jq -r '.items[] | select(any(.spec.template.spec.containers[].env[]?; .valueFrom.secretKeyRef.key=="JWT_SECRET")) | .metadata.name'` prints `booking`, `flight` and `identity` at the pinned commit (check against `grep -rl JWT_SECRET stages/stage1/k8s/apps`). In k9s, `:secrets`, select `apollo-airlines-secrets`, press `u` (UsedBy) to see the Pods instead.
+3. `kubectl explain deployment.spec | grep -i history` finds `revisionHistoryLimit`. Stage 1 does not set it, so `kubectl get deploy booking -o jsonpath='{.spec.revisionHistoryLimit}{"\n"}'` shows the API default, `10`.
+4. `kubectl wait --for=condition=Available deployment --all --timeout=120s`. Exit code `0` means all were Available; non-zero means at least one timed out.
+5. `kubectl events --types=Warning` (sorted, newest last), or `kubectl get events --field-selector type=Warning --sort-by=.lastTimestamp`. Look for `Failed`/`BackOff` on `search-…` Pods with `apollo11/search:missing-stage1-demo`. Events are kept for one hour by default (`kube-apiserver --event-ttl`), so an empty result after that is expected, not a bug.
+
+</details>
+
+For hidden faults you have to find on your own, continue to [Debug broken workloads](../operate/debugging-workloads.md).
+
 ## Check yourself
 
 <details>
@@ -470,4 +535,4 @@ No. `get all` covers a fixed list of types that doesn't include ConfigMaps, Secr
 `kubectl logs deploy/booking` picks one Pod. Select by label instead: `kubectl logs -l app=booking --prefix`. `--prefix` tags each line with the Pod it came from.
 </details>
 
-**Next:** [Contexts and a second cluster](./contexts-and-clusters): the one kubectl setting that decides *which* cluster all of the above hits.
+**Next:** [Write and change workloads with kubectl](../operate/kubectl-from-blank.md): the diff-first workflow for every command that modifies the cluster. Then [Contexts and a second cluster](./contexts-and-clusters): the one kubectl setting that decides *which* cluster all of it hits.

@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage2`, 5 progressive substages)
 - **Prerequisites:** [Stage 1 · Liftoff](./liftoff) (Deployments, ClusterIP Services, `kubectl` fluency)
-- **Estimated study time:** 4–5 hours (7 chapters + 5-substage progressive walkthrough)
+- **Estimated study time:** 5–6 hours (7 chapters + 5-substage progressive walkthrough + network and edge operator guide)
 - **Architectural shift:** Single-namespace ClusterIP + `kubectl port-forward` → two namespaces (`apollo-airlines-apps`, `apollo-airlines-ui`), CoreDNS cross-namespace resolution, MetalLB L2 external IPs, and Envoy Gateway API HTTPS routing (`*.apollo.local`)
 :::
 
@@ -108,6 +108,7 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
 | 5 | [Gateway API](../learn/networking/gateway-api) | Substage 5: Role-oriented Envoy Gateway edge (`Gateway`, `HTTPRoute`, `ReferenceGrant`) | 25 min |
 | 6 | [Pod networks and CNI](../learn/networking/pod-network-and-cni) | Under the hood: flat `10.244.0.0/16` Pod IPs, `kindnet`, and why `NetworkPolicy` waits for Stage 8 | 20 min |
 | 7 | [Service control path vs packet path](../learn/networking/service-control-and-data-paths) | Under the hood: `EndpointSlice` reconciliation vs. `kube-proxy` `iptables` NAT | 20 min |
+| Operate | [Operate the edge](../operate/ingress-and-gateway) & [MetalLB, CoreDNS and Services](../operate/load-balancer-dns-and-services) | After the walkthrough: CoreDNS logging, MetalLB L2, Envoy access log / `config_dump` / admin, writing HTTPRoutes, break-and-fix drills | 60–90 min |
 
 ## Hands-on walkthrough & lab track
 
@@ -128,9 +129,9 @@ Follow the [Stage 2 walkthrough](../stage-2) from `Apollo11/stages/stage2`.
 In the walkthrough you will:
 - **Build & progress** through `scripts/apply.sh --substage 1..5`, upgrading Apollo Airlines from internal-only DNS to full HTTPS routing over Envoy Gateway + MetalLB (`172.18.0.50–100`).
 - **Inspect** `EndpointSlice` addresses, CoreDNS resolution across `apollo-airlines-apps` and `apollo-airlines-ui`, MetalLB L2 IP assignment, and Envoy Gateway route attachment status.
-- **Break & recover** using the Substage 5 blind drill `scripts/fault-drill.sh` (`wrong-selector`, `bad-route-port`, `missing-tls-secret`, `missing-refgrant` via `--inject` / `--verify` / `--restore`), proving recovery with live `curl` requests to `*.apollo.local`.
+- **Break & recover** using the Substage 5 blind drill `scripts/fault-drill.sh` (`--inject` / `--verify` / `--restore`; inject before reading `--list`, so you diagnose from the symptom alone), proving recovery with live `curl` requests to `*.apollo.local`.
 
-After the walkthrough, practise operating the edge yourself:
+After the walkthrough, practise operating the edge yourself (including break-and-fix challenges):
 - [Operate the edge: Ingress, Gateway routes and TLS](../operate/ingress-and-gateway): add a host and a certificate, reproduce `NotAllowedByListeners`, a bad `parentRef` and `NoMatchingListenerHostname`, and read Envoy's access log and `config_dump`.
 - [Operate MetalLB, CoreDNS and Services](../operate/load-balancer-dns-and-services): an assigned-but-unreachable IP, pool exhaustion, a CoreDNS outage, a Corefile edit, and kube-proxy `REJECT` rules.
 

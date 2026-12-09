@@ -163,6 +163,10 @@ kubectl get deploy booking -n apollo-airlines-apps -o yaml | grep -E 'runAsNonRo
 | How we know it works | `docker logs` | `kubectl get` | `kubectl logs` | same | same | same | same | **metrics, logs, traces, SLO** | **+ load tests** |
 | Capacity | fixed | fixed | fixed replicas | fixed | fixed | **requests / limits** | per-env values | measured | **HPA, VPA advice** |
 
+## Practise it blind
+
+This page follows a booking that works. To prove you can diagnose one that doesn't, use the blind incident in [Operate the Collector, Loki and Tempo](./operate/otel-loki-tempo.md#break-and-fix). It uses `stages/stage6/scripts/fault-drill.sh`, which exists only in the Stage 6 snapshot, so run it on a Stage 6 install. It finishes with an evidence write-up in `learner-work/EVIDENCE_TEMPLATE.md`.
+
 ## Clean up
 
 Stop both port-forwards with `Ctrl+C` in their terminals, then tear down Stage 7:

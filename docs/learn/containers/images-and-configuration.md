@@ -142,7 +142,7 @@ USER nginx
 CMD ["nginx", "-g", "daemon off;"]
 ```
 
-When `RUN npm run build` runs, Vite replaces `VITE_*` variables with literal strings inside `/app/dist/assets/*.js`. By the time NGINX starts in Stage 2, Node is gone and the JavaScript bundle is static text. Passing `-e VITE_BOOKING_URL=...` at runtime has **zero effect**—to point the browser at a new URL (like an Ingress hostname in Stage 2), you have to rebuild `frontend` with new `--build-arg` values. Never put secrets in `VITE_*`: they are shipped to every visitor's browser.
+When `RUN npm run build` runs, Vite replaces `VITE_*` variables with literal strings inside `/app/dist/assets/*.js`. By the time NGINX starts in the final build stage, Node is gone and the JavaScript bundle is static text. Passing `-e VITE_BOOKING_URL=...` at runtime has **zero effect**—to point the browser at a new URL (like an Ingress hostname in Stage 2), you have to rebuild `frontend` with new `--build-arg` values. Never put secrets in `VITE_*`: they are shipped to every visitor's browser.
 
 ## Step 3: How Launchpad injects runtime config (`.env`)
 

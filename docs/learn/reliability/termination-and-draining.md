@@ -59,6 +59,8 @@ kill "$LOG_PID" 2>/dev/null || true
 
 Look for `"Received SIGTERM, shutting down gracefully"` ~5 seconds after `delete`, followed by clean exit `0`.
 
+The log proves the order of events, not that no request failed. To measure the effect, send continuous requests through the Gateway during `kubectl rollout restart deploy/booking`, count the status codes, then repeat with the `preStop` hook removed. That reversible exercise is Task 7 in [Operate drains, disruptions and probe failures](../../operate/drains-and-disruptions.md#task-7-measure-what-prestop-buys-during-a-rollout). Expect the difference to be small and machine-dependent: `preStop` narrows a race, it does not guarantee zero errors.
+
 ## Debugging Pods stuck in `Terminating`
 
 | What you see | How to check | Meaning & safe action |

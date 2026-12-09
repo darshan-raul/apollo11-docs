@@ -24,7 +24,7 @@ This mission creates a small `booking-evidence` database (`booking_evidence` tab
 |---|---|---|
 | **CNPG `Cluster` + `booking-lab-rw` Service** | Operator promotes a standby on primary Pod deletion and updates `booking-lab-rw` endpoints automatically | Does **not** migrate Stage 3–7 `booking-db` or guarantee zero data loss on abrupt failure |
 | **PostgreSQL async streaming replication** | Standby receives committed WAL continuously after the primary commits | Does **not** wait for standby flush before acknowledging writes (recent writes can be lost on sudden primary loss) |
-| **`pg_dump` + separate `booking_restore` DB** | Logical SQL dump is readable and restorable without touching the surviving source database | Does **not** provide physical WAL archiving, Point-in-Time Recovery (PITR), or an RPO measurement; the Velero backup/restore lab planned for Stage 9 is separate |
+| **`pg_dump` + separate `booking_restore` DB** | Logical SQL dump is readable and restorable without touching the surviving source database | Does **not** provide physical WAL archiving, Point-in-Time Recovery (PITR), or an RPO measurement; Velero backup/restore (planned for [Stage 9](../stage-9), not yet implemented) is separate |
 
 ## Manifest anatomy: `cluster.yaml`
 
@@ -110,15 +110,7 @@ kubectl -n apollo-data-lab exec "$primary" -- psql -U postgres -d booking -c 'TA
 kubectl -n apollo-data-lab exec "$primary" -- psql -U postgres -c 'SELECT application_name,state,sync_state FROM pg_stat_replication'
 ```
 
-*(Note: `Apollo11`'s `verify.sh` uses raw `kubectl` + `exec psql`, and `mise.toml` does not pre-install `kubectl-cnpg`. If you install the optional `kubectl cnpg` operator plugin separately, these shortcuts target the same `apollo-data-lab` mission cluster:)*
-
-```bash
-# Optional — requires the kubectl-cnpg plugin installed locally
-kubectl cnpg status booking-lab -n apollo-data-lab
-kubectl cnpg psql booking-lab -n apollo-data-lab -- -d booking -c 'TABLE booking_evidence'
-kubectl cnpg promote booking-lab booking-lab-2 -n apollo-data-lab
-kubectl cnpg logs cluster booking-lab -n apollo-data-lab
-```
+*(`Apollo11`'s `verify.sh` uses raw `kubectl` + `exec psql`, and `mise.toml` does not install `kubectl-cnpg`. The plugin is installed and used in [Operate the cluster by hand](#operate-the-cluster-by-hand) below.)*
 
 ```text
  reference  |     passenger
@@ -198,6 +190,213 @@ PASS: replicated row survived primary loss; logical backup restored separately.
 ```
 
 If the verifier fails, inspect `kubectl -n apollo-data-lab describe cluster booking-lab`, `kubectl -n apollo-data-lab get events --sort-by=.lastTimestamp`, and instance logs. Keep `backup.sql`; do not delete PVCs to make the operator appear healthy.
+
+## Operate the cluster by hand
+
+`verify.sh` proves failover and restore in one scripted run. This section covers the everyday operator work: reading status, connecting the way an application would, planned switchover, scaling, configuration changes, backups, and upgrades. Run it after `verify.sh`, in the same shell (with `KUBECONFIG="$PWD/.kubeconfig"`). After `verify.sh`, the primary is normally `booking-lab-2`, so always look it up rather than assuming.
+
+:::caution[Unverified]
+The commands in this section follow the CloudNativePG `1.30` documentation (the Helm chart `0.29.1` that `apply.sh` installs ships operator `1.30.1`). They were not run against the mission cluster for this page, and plugin output is abridged. If a field or flag differs, `kubectl explain cluster.spec.<field>` and `kubectl cnpg <command> --help` show what your version supports.
+:::
+
+### Install the `cnpg` plugin
+
+The plugin is a `kubectl` extension (a binary named `kubectl-cnpg` on your `PATH`). It reads the same kubeconfig and only talks to the Kubernetes API: it is a convenience layer over the `Cluster` resource, not a second control plane. Install the version that matches the operator:
+
+```bash
+# Option A: krew
+kubectl krew install cnpg
+# Option B: the project's install script, pinned to the operator version, into a directory on your PATH
+curl -sSfL https://github.com/cloudnative-pg/cloudnative-pg/raw/main/hack/install-cnpg-plugin.sh | sh -s -- -b "$HOME/.local/bin" v1.30.1
+kubectl cnpg version
+```
+
+### Read state
+
+```bash
+kubectl cnpg status booking-lab -n apollo-data-lab
+```
+
+The status report shows: cluster phase, current and target primary, each instance's role, WAL LSNs and replication lag, and streaming replication state. The same facts are on the resource itself:
+
+| What | Raw `kubectl` | Healthy |
+|---|---|---|
+| Overall phase | `kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.phase}'` | `Cluster in healthy state` |
+| Primary now, primary wanted | `-o jsonpath='{.status.currentPrimary} {.status.targetPrimary}'` | The same name twice. Different names = switchover or failover in progress |
+| Ready instances | `-o jsonpath='{.status.readyInstances}/{.spec.instances}'` | `2/2` |
+| Per-instance health | `-o jsonpath='{.status.instancesStatus}'` | All names under `healthy` |
+| Which Pod is primary | `kubectl -n apollo-data-lab get pods -L cnpg.io/instanceRole` | One `primary`, the rest `replica` |
+| Operator's view of events | `kubectl -n cnpg-system logs deploy/cnpg-cloudnative-pg --tail=50` | Reconcile messages, no repeated errors |
+| Replication from the primary | `pg_stat_replication` query in [Inspect, break, recover](#inspect-break-recover) | One row per standby, `state=streaming` |
+
+### Connect the way an application would
+
+`verify.sh` uses `exec … psql -U postgres` through the Pod's local socket. Applications instead connect over the network as the database owner, `booking`. The operator generated that user's credentials in the Secret `booking-lab-app` (keys `username`, `password`, `host`, `port`, `dbname`, `uri`, and others). No superuser Secret exists unless `spec.enableSuperuserAccess: true`.
+
+```bash
+kubectl -n apollo-data-lab get secret booking-lab-app -o jsonpath='{.data.uri}' | base64 -d; echo
+# postgresql://booking:<generated>@booking-lab-rw.apollo-data-lab:5432/booking
+
+PW=$(kubectl -n apollo-data-lab get secret booking-lab-app -o jsonpath='{.data.password}' | base64 -d)
+client() { kubectl -n apollo-data-lab run psql-client --rm -i --restart=Never \
+  --image=ghcr.io/cloudnative-pg/postgresql:17.5 --env PGPASSWORD="$PW" -- psql -U booking -d booking "$@"; }
+client -h booking-lab-rw -c 'TABLE booking_evidence'
+client -h booking-lab-ro -c "INSERT INTO booking_evidence VALUES ('RO-TEST', 'x')"
+```
+
+- The read through `booking-lab-rw` returns `APOLLO-001`.
+- The insert through `booking-lab-ro` fails with `ERROR: cannot execute INSERT in a read-only transaction`, because `-ro` only routes to standbys. That is the point of the role-split Services: send writes to `-rw`, and read-only work to `-ro`.
+
+### Planned switchover (promote)
+
+A **switchover** is a planned primary change: the operator demotes the old primary cleanly, so no committed write is lost. A **failover** is what `verify.sh` caused by deleting the primary Pod: unplanned, and with async replication it can lose the last unshipped writes.
+
+```bash
+NEW=$(kubectl -n apollo-data-lab get pods -l cnpg.io/cluster=booking-lab -L cnpg.io/instanceRole --no-headers | awk '$NF=="replica"{print $1; exit}')
+kubectl cnpg promote booking-lab "$NEW" -n apollo-data-lab
+kubectl -n apollo-data-lab get cluster booking-lab -w     # PRIMARY column changes; STATUS passes through "Switchover in progress"
+```
+
+- What the plugin does: it writes the new name into the `Cluster`'s `status.targetPrimary`. The operator sees `targetPrimary` ≠ `currentPrimary` and runs the switchover. Watching both fields (see [Read state](#read-state)) is how you follow any primary change, planned or not.
+- Writes through `booking-lab-rw` fail for a few seconds while the Service endpoint moves. Clients must reconnect.
+
+### Scale out and back
+
+```bash
+kubectl -n apollo-data-lab patch cluster booking-lab --type merge -p '{"spec":{"instances":3}}'
+kubectl -n apollo-data-lab get pods,pvc -l cnpg.io/cluster=booking-lab -w
+```
+
+- The operator creates a new PVC and a short-lived `booking-lab-3-join` Job, which clones the primary with `pg_basebackup`. Then `booking-lab-3` starts as a streaming standby.
+- With two workers, the third instance shares a node with another one. CNPG's default Pod anti-affinity is *preferred*, not required (`spec.affinity.podAntiAffinityType`).
+- Scale back with `instances: 2`. The operator removes a standby together with its PVC; it never removes the primary. Check which one went with `kubectl -n apollo-data-lab get pods,pvc`.
+
+### Change PostgreSQL configuration
+
+Postgres settings live in the `Cluster` spec, not in a file inside a Pod. The operator decides whether a change needs a reload or a restart:
+
+```bash
+kubectl -n apollo-data-lab patch cluster booking-lab --type merge \
+  -p '{"spec":{"postgresql":{"parameters":{"max_connections":"150"}}}}'
+kubectl -n apollo-data-lab get pods -l cnpg.io/cluster=booking-lab -w
+kubectl -n apollo-data-lab exec "$(kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.currentPrimary}')" -- psql -U postgres -tAc 'SHOW max_connections'
+```
+
+- `max_connections` needs a restart, so the operator restarts standbys first and the primary last. `spec.primaryUpdateMethod` decides whether the primary is restarted in place or switched over to an updated standby first, and `spec.primaryUpdateStrategy: supervised` makes it wait for you (`kubectl cnpg promote`). Check the defaults on your version with `kubectl explain cluster.spec.primaryUpdateMethod`.
+- Reload-only parameters (for example `log_min_duration_statement`) apply without restarts.
+- A `kubectl exec` and edit of `postgresql.conf` is overwritten by the operator. The `Cluster` resource is the only place to change configuration.
+
+### Backups the operator way (conceptual on kind)
+
+This lab uses `pg_dump`, a *logical* backup. CNPG's own backups are *physical*: a base backup plus continuous WAL archiving, which enables point-in-time recovery. They need somewhere to write that kind does not provide here:
+
+| Method | Needs | Status in this lab |
+|---|---|---|
+| Barman Cloud plugin (object store) | An S3-compatible bucket (S3, MinIO, GCS, Azure Blob) and the plugin installed next to the operator | Not installed |
+| `volumeSnapshot` | A CSI driver with `VolumeSnapshot` support | kind's `local-path` has none |
+
+The shape of the resources, for reading rather than applying (field names per CNPG `1.30` docs):
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata: {name: booking-lab-nightly, namespace: apollo-data-lab}
+spec:
+  schedule: "0 0 2 * * *"          # six fields: CNPG schedules include seconds
+  cluster: {name: booking-lab}
+  method: plugin                   # or volumeSnapshot
+  pluginConfiguration: {name: barman-cloud.cloudnative-pg.io}
+---
+# Recovery is a NEW Cluster bootstrapped from the backup, never an overwrite of the old one
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: booking-lab-restored, namespace: apollo-data-lab}
+spec:
+  instances: 2
+  storage: {size: 1Gi}
+  bootstrap:
+    recovery:
+      source: booking-lab-origin
+      # recoveryTarget: {targetTime: "2026-12-06 01:55:00+00"}   # point-in-time recovery
+  externalClusters:
+    - name: booking-lab-origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters: {barmanObjectName: booking-lab-store, serverName: booking-lab}
+```
+
+`kubectl cnpg backup booking-lab` creates a one-off `Backup`. In this lab it fails, because no backup method is configured. `kubectl get backups -n apollo-data-lab` is where you would watch `phase: completed`.
+
+### Upgrades and lifecycle
+
+| Change | How | Notes |
+|---|---|---|
+| Operator version | `helm upgrade cnpg cloudnative-pg --repo https://cloudnative-pg.github.io/charts --version <new> -n cnpg-system` | Read the release notes first. Instance Pods may be restarted to update the instance manager |
+| PostgreSQL minor (`17.5` → `17.x`) | Change `spec.imageName` | Rolling update, standbys first, primary per `primaryUpdateMethod` |
+| PostgreSQL major (`17` → `18`) | Not a rolling update | Use the documented major-upgrade path for your operator version, or a new `Cluster` with `bootstrap.initdb.import` from the old one |
+| Pause the whole database (keep PVCs) | `kubectl cnpg hibernate on booking-lab -n apollo-data-lab` / `off` | Deletes the Pods and keeps the data |
+| Remove the database | `kubectl delete cluster booking-lab -n apollo-data-lab` | Deletes Pods **and** PVCs. In this lab, `teardown.sh` removes the whole kind cluster anyway |
+
+### Troubleshooting
+
+| You see | Likely cause | First command |
+|---|---|---|
+| `STATUS` stuck at `Setting up primary` or `Waiting for the instances to become active` | Instance Pod `Pending` (PVC or scheduling) or crash looping | `kubectl -n apollo-data-lab get pods,pvc`; `kubectl -n apollo-data-lab describe pod <instance>` |
+| A standby `Pending` after a node went away | Its local-path PVC is pinned to that node | `kubectl get pv <pv> -o jsonpath='{.spec.nodeAffinity}'`. On real clusters, `kubectl cnpg destroy booking-lab <instance>` lets the operator rebuild that standby elsewhere from the primary |
+| `pg_stat_replication` empty on the primary | Standby not connected (still cloning, or failing) | `kubectl -n apollo-data-lab logs <standby> \| tail`; `kubectl cnpg status booking-lab` |
+| `currentPrimary` ≠ `targetPrimary` for minutes | Switchover or failover cannot complete | Operator logs (`kubectl -n cnpg-system logs deploy/cnpg-cloudnative-pg`); `kubectl -n apollo-data-lab get events --sort-by=.lastTimestamp` |
+| App `password authentication failed` | Using `postgres`/a guessed password over TCP | Use `booking-lab-app` Secret credentials |
+| Write fails `read-only transaction` | Connected to `-ro` or `-r` (or to a standby Pod directly) | Use `booking-lab-rw` |
+
+### Operator challenges
+
+Each challenge states a goal, not the steps. Everything here lives in the disposable mission cluster; `bash teardown.sh` then `bash apply.sh` resets it completely.
+
+**C1. Compare switchover and failover downtime.** Run a loop that inserts a timestamped row through `booking-lab-rw` once per second. Do a planned `promote`, then later delete the primary Pod. Which one had the longer write gap, and did either lose rows?
+
+<details>
+<summary>How to check / solution</summary>
+
+- Loop (in a client Pod with the app password): `while true; do psql -h booking-lab-rw -U booking -d booking -qtAc "INSERT INTO booking_evidence VALUES ('t-'||clock_timestamp(),'loop')" || echo FAIL; sleep 1; done`.
+- Count `FAIL` lines per event, and compare `SELECT count(*) FROM booking_evidence WHERE passenger='loop'` with the number of successful inserts.
+- Expect: both have a short gap of failed connections. A switchover loses no acknowledged rows. A failover *can* lose the last acknowledged rows under `async` replication, though with this light load you will often see none. That is why one clean run does not measure RPO.
+- Restore: `DELETE FROM booking_evidence WHERE passenger='loop';`.
+
+</details>
+
+**C2. Would this cluster survive losing a worker?** Without deleting anything, decide whether `booking-lab` keeps serving if the node holding the primary is destroyed, and what the operator could and could not do afterwards.
+
+<details>
+<summary>How to check / solution</summary>
+
+- `kubectl -n apollo-data-lab get pods -o wide` shows which node each instance runs on. `kubectl get pv -o custom-columns=PV:.metadata.name,CLAIM:.spec.claimRef.name,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]` shows where each PVC lives.
+- If the instances are on different workers: the standby is promoted, and `-rw` follows it, so the cluster serves. The lost instance's PVC is pinned to the dead node, so its Pod stays `Pending` until you remove that instance (`kubectl cnpg destroy`) and the operator clones a new standby on the surviving node.
+- If both instances share a node (possible because anti-affinity is only *preferred*), losing that node loses the database. The fix is `podAntiAffinityType: required`, plus enough nodes.
+
+</details>
+
+**C3. Make the cluster refuse to restart the primary on its own.** Change the configuration so that a restart-requiring parameter change updates the standbys but waits for you before touching the primary. Then complete the update yourself.
+
+<details>
+<summary>How to check / solution</summary>
+
+- Set `spec.primaryUpdateStrategy: supervised`, then change `max_connections`.
+- Standbys restart; the cluster phase reports that it is waiting for the user to act on the primary.
+- Finish with `kubectl cnpg promote booking-lab <updated-standby>`, or `kubectl cnpg restart booking-lab <primary>` to restart it in place. After a promote, the old primary restarts as a standby with the new setting.
+- Check: `SHOW max_connections` on every instance returns the new value. Restore: set `primaryUpdateStrategy: unsupervised` and the old parameter value.
+
+</details>
+
+**C4. Connect a "service" without using the superuser.** Create a Deployment (any `postgres` image running `sleep`) whose environment comes **only** from `booking-lab-app`, and show that it can read `booking_evidence` through `-rw`.
+
+<details>
+<summary>How to check / solution</summary>
+
+- `envFrom` does not fit the key names, so map them: `env: [{name: PGHOST, valueFrom: {secretKeyRef: {name: booking-lab-app, key: host}}}, …]` for `host`, `port`, `dbname`, `username` → `PGUSER`, `password` → `PGPASSWORD`. The `host` key holds `booking-lab-rw`.
+- Check: `kubectl -n apollo-data-lab exec deploy/<name> -- psql -c 'TABLE booking_evidence'` with no flags.
+- Restore: delete the Deployment.
+
+</details>
 
 ## Explain and clean up
 

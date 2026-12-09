@@ -70,12 +70,26 @@ users:
     client-key-data: DATA+OMITTED
 ```
 
+**Exec plugins (what you will see on cloud clusters).** Instead of a stored certificate, a `users` entry can name a command that `kubectl` runs to fetch a short-lived token on every request. The planned EKS track's `aws eks update-kubeconfig` writes one like this:
+
+```yaml
+users:
+- name: arn:aws:eks:eu-west-1:111122223333:cluster/apollo11
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: aws
+      args: [eks, get-token, --cluster-name, apollo11, --region, eu-west-1]
+```
+
+If that command is missing from `PATH` or its own credentials have expired, every `kubectl`, `k9s` and Headlamp call fails with an error from the plugin (for example `executable aws not found` or an expired-token message), not from Kubernetes. Fix the plugin's login, not the kubeconfig. (Account ID and Region above are placeholders.)
+
 ### What `kubeconfig` and contexts do NOT do
 
 | Mechanism | What it does | What it does NOT do |
 |---|---|---|
 | `context.namespace` | Sets a client-side default `-n` flag for `kubectl` | Does **not** enforce namespace isolation—any user with cluster-wide RBAC can still pass `-n kube-system` |
-| `kubectl config use-context` | Edits `current-context` in `~/.kube/config` on disk | Does **not** scope to one terminal; every open shell, `helm`, and `k9s` sees the change immediately |
+| `kubectl config use-context` | Edits `current-context` in `~/.kube/config` on disk | Does **not** scope to one terminal; every open shell and `helm` sees the change on its next command, and so does every newly started `k9s` without `--context` |
 | `users:` credential entry | Presents authentication material (`X.509` cert or token) to `kube-apiserver` | Does **not** grant authorization; `kube-apiserver` RBAC (`kubectl auth can-i`) still decides what is permitted |
 
 ## Running a second kind cluster side by side
@@ -209,7 +223,7 @@ KUBECONFIG=~/.kube/config:~/.kube/apollo11-sandbox.yaml kubectl config get-conte
 
 - **Merging rules:** files are read left to right; the first file defining a name wins, `current-context` comes from the first file that sets it, and `kubectl config use-context` writes to the first file in the list.
 
-You can also author, flatten, or remove individual entries in a kubeconfig file (shown here on a scratch file `/tmp/demo.kubeconfig` so `~/.kube/config` stays untouched):
+You can also author, flatten, or remove individual entries in a kubeconfig file (shown here on a scratch file `/tmp/demo.kubeconfig` so `~/.kube/config` stays untouched). The demo uses `--insecure-skip-tls-verify=true` only to avoid generating a CA: it turns off server authentication, so `kubectl` would send your token to anything that answers on that address. Never use it on a real cluster; use `--certificate-authority=<file>` (or `--embed-certs`) instead.
 
 ```bash
 kubectl --kubeconfig /tmp/demo.kubeconfig config set-cluster demo \
@@ -251,6 +265,18 @@ Refusing context kind-apollo11-sandbox; Stage 1 only owns kind-apollo11 or kind-
 ```
 
 Destructive scripts name the exact contexts they own (`kind-apollo11` or `kind-apollo11-dev`) and exit `2` on anything else.
+
+## When something looks wrong
+
+| You see | Likely cause | First command |
+|---|---|---|
+| `error: current-context is not set` | The active cluster was deleted (`kind delete cluster`) | `kubectl config get-contexts`; `kubectl config use-context kind-apollo11` |
+| `error: context "kind-apollo11-sandbox" does not exist` | Typo, or the context lives in a file not on `KUBECONFIG` | `kubectl config get-contexts`; `echo "$KUBECONFIG"` |
+| `The connection to the server 127.0.0.1:6443 was refused` | The kind node containers are stopped, or a kubeconfig entry points at an old port | `docker ps -a --filter name=apollo11-control-plane`; `kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'` |
+| `x509: certificate signed by unknown authority` | The cluster was recreated, the kubeconfig still holds the old CA | `kind export kubeconfig --name apollo11` |
+| `No resources found in default namespace.` on a cluster you know is busy | The context has no namespace set | `kubectl config view --minify -o jsonpath='{..namespace}'` |
+| A tool acts on a different cluster than your terminal | `KUBECONFIG` differs between shells, or the tool keeps its own selection (Headlamp, k9s) | Read the tool's context header; `kubectl config current-context` in that shell |
+| `getting credentials: exec: …` | An exec-plugin user (cloud cluster) cannot run its command or log in | Run the plugin command from the kubeconfig by hand |
 
 ## Common misconceptions
 

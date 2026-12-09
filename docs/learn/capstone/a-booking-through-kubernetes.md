@@ -366,7 +366,7 @@ Because the Pod object remained intact and only the container exited, the node's
 <summary>4. You want to know (a) whether <code>POST /api/bookings</code> error rates spiked across all replicas, (b) which downstream service added 800ms of latency to one slow booking, and (c) the exact PostgreSQL error string for that booking. Which signal answers each question?</summary>
 
 - **(a) Scope / aggregate rate:** **Prometheus metrics** (`http_requests_total` with `service="booking"` by `status`).
-- **(b) Location / hop-by-hop latency:** **Tempo distributed trace** (parent span in `booking` + child client spans to `identity`, `flight`, `booking-db`).
+- **(b) Location / hop-by-hop latency:** **Tempo distributed trace** (parent server span in `booking` + child client spans to `identity`, `flight` and `notification`. Booking's own SQL calls are **not** instrumented, so `booking-db` time appears as unexplained time inside booking's server span. Only `identity` emits DB spans, via Python `Psycopg2Instrumentor`).
 - **(c) Exact failure detail:** **Loki structured JSON logs** (`"service":"booking-service"`) filtered by the `trace_id` copied from the slow Tempo trace.
 </details>
 

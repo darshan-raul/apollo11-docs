@@ -59,14 +59,34 @@ Expected after the first reconcile:
 | `argocd/apollo11-staging` | `Synced` | `Healthy` | `Auto-Prune` |
 | `argocd/apollo11-prod` | `OutOfSync` | `Missing` (nothing applied yet) | `Manual` |
 
-Go deeper on one app:
+Go deeper on one app (or use `--port-forward --port-forward-namespace argocd` per command instead of a background `kubectl port-forward`):
 
 ```bash
-argocd app get apollo11-dev --grpc-web          # source, revision, conditions, resource tree
+argocd app get apollo11-dev --grpc-web                   # source, revision, conditions, resource tree
+argocd app get apollo11-dev --show-operation --grpc-web  # last sync phase, message, per-resource result
+argocd app get apollo11-dev --show-params --grpc-web     # Helm valueFiles and parameter overrides really in use
 argocd app manifests apollo11-dev --grpc-web | grep 'image:' | sort -u
 argocd app history apollo11-dev --grpc-web
 kubectl get application apollo11-dev -n argocd -o jsonpath='{.status.sync.revision}{"\n"}{.status.reconciledAt}{"\n"}'
 ```
+
+### Argo CD components and UI map
+
+| Component (namespace `argocd`) | Does | Look here when |
+|---|---|---|
+| `argocd-server` | UI (`https://localhost:8080`, user `admin`), API, CLI endpoint, auth | Login fails, UI unreachable |
+| `argocd-repo-server` | Clones Git, runs `helm template` / `kustomize build` | `ComparisonError`, render errors, wrong values |
+| `argocd-application-controller` | Diffs, computes Sync and Health, applies, self-heals | `SyncError`, apply conflicts, drift not reverted |
+| `argocd-redis` | Cache for rendered manifests and app state | Stale results (`--hard-refresh` clears the manifest cache) |
+| `argocd-applicationset-controller` | Generates Applications from templates | Only if you use `ApplicationSet` (Apollo does not) |
+
+| UI element | CLI equivalent |
+|---|---|
+| Applications tiles (sync + health badges) | `argocd app list --grpc-web` |
+| Resource tree (Application → Deployments → Pods) | `argocd app resources <app> --grpc-web`, `argocd app logs <app> --grpc-web` |
+| **App Diff** / **Sync** dialog (Prune, Dry run, partial checkboxes) | `argocd app diff <app> --grpc-web` / `argocd app sync <app> [--dry-run] [--prune] [--resource ...]` |
+| **Refresh** / **Hard Refresh** | `argocd app get <app> --refresh` / `--hard-refresh` |
+| **App Details** → Parameters / Conditions banner | `argocd app get <app> --show-params` / `kubectl get app <app> -n argocd -o jsonpath='{.status.conditions}'` |
 
 To see what Argo CD will render without asking Argo, repeat its parameters with `helm template`. This is the same render `argocd/scripts/validate.sh` checks:
 
@@ -100,6 +120,34 @@ kill %1
 | Stays `OutOfSync` on `apollo11-prod` | Prod has no `automated` block | Expected: a person syncs prod (Task 6) |
 | Replica change on prod not even `OutOfSync` | Prod lists `/spec/replicas` under `ignoreDifferences` | Expected: on-call may scale prod by hand |
 | A field you added (extra label) is not drift | Server-side diff only compares fields Git sets | Not a bug: Argo owns what Git declares |
+
+### Pausing self-heal and keeping intentional drift (`ignoreDifferences`)
+
+Pause self-heal during an experiment or incident without deleting the Application, then restore from Git:
+
+```bash
+argocd app set apollo11-dev --self-heal=false --grpc-web     # still auto-syncs Git commits, stops reverting live drift
+argocd app set apollo11-dev --sync-policy none --grpc-web    # fully manual
+kubectl apply -f stages/stage5/argocd/applications/dev.yaml  # restore (or re-run bootstrap.sh with your flags)
+```
+
+When an HPA (Stage 7) or on-call engineer owns `spec.replicas`, two settings work together:
+
+- **`ignoreDifferences`** strips `/spec/replicas` from the *comparison* so the app stays `Synced`.
+- **`RespectIgnoreDifferences=true`** (in `syncOptions`) also strips `/spec/replicas` from the *apply* so a sync touching the Deployment does not overwrite the live replica count back to Git's value.
+
+At the Stage 5/6 course pin, `apollo11-prod` sets `ignoreDifferences` on `/spec/replicas` without `RespectIgnoreDifferences=true` (added post-pin), so a manual prod sync that updates a Deployment resets replicas to `values-prod.yaml`. Stage 7's `dev`/`staging` Applications ([`stage7/argocd/applications/dev.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/argocd/applications/dev.yaml)) configure both for `Deployment/search`:
+
+```yaml
+syncPolicy:
+  syncOptions:
+    - RespectIgnoreDifferences=true
+ignoreDifferences:
+  - group: apps
+    kind: Deployment
+    name: search
+    jsonPointers: [/spec/replicas]
+```
 
 ## Task 3: Deliver a change through Git (fork route)
 
@@ -237,6 +285,11 @@ If `argocd app set` itself is rejected, the server enforced the project up front
 | `ComparisonError` | Render | `.status.conditions`, repo-server logs | Bad revision, chart error or schema rejection |
 | `InvalidSpecError` | Project | `argocd proj get apollo-airlines` | Destination or repo not allowed in the AppProject |
 | `rollback cannot be initiated when auto-sync is enabled` | Policy | `argocd app get <app>` | Pause automation (Task 4) or revert Git |
+| HPA-managed replicas keep resetting | Sync | `argocd app diff <app>` | Add `ignoreDifferences` and `RespectIgnoreDifferences=true` |
+| Sync `Failed`: `the server could not find the requested resource` | CRDs | `kubectl get crd \| grep gateway` | Install CRDs first (platform), or `SkipDryRunOnMissingResource=true` |
+| Sync `Failed` on a `PostSync` / `PreSync` hook | Hook | `argocd app get <app> --show-operation`; `kubectl logs job/<hook>` | Fix the hook Job and resync |
+| App or namespace stuck `Terminating` | Finalizer | `kubectl get app -n argocd` | `kubectl patch app <app> -n argocd --type merge -p '{"metadata":{"finalizers":null}}'` |
+| CLI hangs or `transport is closing` | gRPC | — | Pass `--grpc-web` and restart `kubectl port-forward` |
 
 **Rebuild everything to the known state** at any time by re-running the `bootstrap.sh` command you started with.
 
@@ -249,13 +302,18 @@ Prod runs 3 replicas of every app on top of dev and staging. Make sure the kind 
 :::
 
 ```bash
-argocd app diff apollo11-prod --grpc-web | head -40       # every object is new
+argocd app diff apollo11-prod --grpc-web | head -40       # every object is new (exit 1 = diff present)
+argocd app get apollo11-prod --show-params --grpc-web     # confirm Helm values files and parameters
+argocd app manifests apollo11-prod --source git --grpc-web | grep 'image:'   # prove rendered tags before syncing
 argocd app set apollo11-prod -p image.tag=latest -p image.pullPolicy=IfNotPresent --grpc-web
+argocd app sync apollo11-prod --dry-run --grpc-web        # server-side preview without changing the cluster
 argocd app sync apollo11-prod --grpc-web
 argocd app wait apollo11-prod --health --sync --timeout 600 --grpc-web
 kubectl scale deploy/booking -n apollo-airlines-prod-apps --replicas=4
 argocd app get apollo11-prod --grpc-web | grep 'Sync Status'    # still Synced: replicas are ignored in prod
 ```
+
+- **Manual sync options:** `--prune` is opt-in on manual syncs (dev/staging prune automatically via `automated.prune: true`). For an emergency single-object apply, use `argocd app sync apollo11-prod --resource apps:Deployment:booking --grpc-web`, then follow up with a full sync.
 
 ## Task 7: Author an Application
 
@@ -330,6 +388,42 @@ argocd proj remove-destination apollo-airlines https://kubernetes.default.svc ap
 argocd proj remove-destination apollo-airlines https://kubernetes.default.svc apollo-airlines-sandbox-ui --grpc-web
 ```
 
+### Sync phases, waves, hooks, and app-of-apps
+
+- **Waves and hooks:** `argocd.argoproj.io/sync-wave: "-1"` applies before default wave `0` and waits for health before advancing. `argocd.argoproj.io/hook: PreSync | Sync | PostSync | SyncFail` runs Jobs at each phase with cleanup via `argocd.argoproj.io/hook-delete-policy`.
+- **Helm hooks under Argo CD:** Argo maps `pre-install`/`pre-upgrade` → `PreSync`, `post-install`/`post-upgrade` → `PostSync`, and `helm.sh/hook-weight` → wave order, **and ignores `helm.sh/hook: test`**. Apollo's `templates/tests/smoke-test.yaml` therefore never runs under Argo CD; use a `PostSync` Job instead (a failed `PostSync` hook marks the sync `Failed` without rolling back):
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: booking-smoke
+  namespace: apollo-airlines-dev-apps
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: curl
+          image: curlimages/curl:8.11.1
+          args: ["-fsS", "http://booking:8082/healthz/ready"]
+```
+
+- **App-of-apps and sync windows:** because `bootstrap.sh` applies `applications/*.yaml` once with `kubectl`, changes to Application specs in Git do not self-apply unless a root Application (`apollo11-root`) watches `stages/stage5/argocd/applications` in namespace `argocd` under `project: default` (since `apollo-airlines` forbids `argoproj.io/Application`). Keep `automated.prune: false` on a root app so deleting a file does not cascade-delete an entire environment through `resources-finalizer`, and use `argocd app delete apollo11-root --cascade=false --grpc-web` if you remove the root app while keeping its children. For production change freezes, `project.yaml` includes a commented sync `deny` window example.
+
+### Lifecycle: upgrades, password rotation, and removal
+
+```bash
+bash stages/stage5/argocd/install.sh --version v3.5.2                  # online upgrade (or --fetch-bundle first for --offline)
+argocd account update-password --account admin --current-password "$ARGOCD_PASS" --grpc-web
+kubectl -n argocd delete secret argocd-initial-admin-secret             # remove bootstrap secret after rotating
+bash stages/stage5/argocd/scripts/teardown.sh --purge                   # removes Applications, namespaces, Argo CD and CRDs
+```
+
 ## Check yourself
 
 <details>
@@ -361,3 +455,5 @@ Apollo's Applications are applied by `bootstrap.sh`, not managed by an Argo CD a
 
 An `InvalidSpecError` condition naming the project and the disallowed namespace.
 </details>
+
+Related: [GitOps and ownership](../learn/delivery/gitops-and-ownership.md) · [Promotion and rollback](../learn/delivery/promotion-and-rollback.md) · [Operate GitHub Actions CI](./github-actions.md) · [Operate Helm](./helm.md)

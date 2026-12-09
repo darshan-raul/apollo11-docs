@@ -24,12 +24,14 @@ First, if Launchpad is still running, stop it so its Docker containers do not sh
 cd stages/launchpad && docker compose down && cd ../..
 ```
 
-Now create the `kind-apollo11` cluster. Every Ignition command runs from the `Apollo11` repo root:
+Now create the `kind-apollo11` cluster. Run this from the `Apollo11` repo root, like every Ignition command; it skips creation if the cluster already exists:
 
 ```bash
-kind create cluster --config stages/ignition/kind-config.yaml
+kind get clusters | grep -qx apollo11 || kind create cluster --config stages/ignition/kind-config.yaml
 kubectl get nodes -o wide
 ```
+
+- **Why the guard:** `kind create cluster` is not idempotent. A second run fails with `node(s) already exist for a cluster with the name "apollo11"`. The [Ignition walkthrough](../../ignition) uses the same guarded command, so you can run both pages in either order.
 
 *(Low on RAM? You can use `stages/ignition/kind-config-single.yaml` for a 1-node `kind-apollo11-dev` cluster instead—just never run both at once, and note that Stages 4 and 7 assume 2 workers.)*
 

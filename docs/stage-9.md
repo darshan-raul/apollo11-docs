@@ -99,7 +99,9 @@ velero backup-location get
 velero backup create apollo11-pre-upgrade --include-namespaces apollo-airlines-apps,apollo-airlines-ui --wait
 velero backup get
 velero backup describe apollo11-pre-upgrade --details
-velero restore create --from-backup apollo11-pre-upgrade --wait
+velero restore create apollo11-rehearsal --from-backup apollo11-pre-upgrade \
+  --namespace-mappings apollo-airlines-apps:apollo-restore-apps --wait   # existing objects are skipped, so restore beside, not over
+velero restore describe apollo11-rehearsal --details
 
 # Step 9 — Read-only AWS billing-residue audit, scoped by ownership tag (cluster apollo11-dev)
 aws resourcegroupstaggingapi get-resources --region us-east-1 \

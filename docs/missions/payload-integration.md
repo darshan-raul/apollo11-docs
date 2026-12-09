@@ -118,8 +118,8 @@ Stage 5 does not change Apollo Airlines' application behavior. Instead, it wraps
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| 1 | [Rendering and Helm](../learn/delivery/rendering-and-helm) | Deploy Stage 5 via Helm (`values-dev/staging/prod.yaml`), `helm template`, `values.schema.json`, and release Secrets | 20 min |
-| 2 | [Kustomize comparison](../learn/delivery/kustomize-comparison) | Patch-driven `overlays/base/` + `overlays/{dev,staging,prod}/` without Go templates, and `compare-lab.sh` | 20 min |
+| 1 | [Rendering and Helm](../learn/delivery/rendering-and-helm) | Templates, value layering, `values.schema.json`, release Secrets, Helm 4 upgrades and rollback | 45 min |
+| 2 | [Kustomize comparison](../learn/delivery/kustomize-comparison) | Patch-driven `overlays/base/` + `overlays/{dev,staging,prod}/` without Go templates, and `compare-lab.sh` | 30 min |
 | 3 | [CI and image delivery](../learn/delivery/ci-and-image-delivery) | CI validation, Trivy scanning, numeric non-root UIDs, and immutable `sha-<commit>` GHCR tags | 20 min |
 | 4 | [GitOps and ownership](../learn/delivery/gitops-and-ownership) | Pull-based reconciliation with Argo CD (`OutOfSync` vs. `Degraded`) and self-healing manual `kubectl` drift | 20 min |
 | 5 | [Promotion and rollback](../learn/delivery/promotion-and-rollback) | Promote immutable tags across `dev` → `staging` → `prod`, `helm rollback`, and database rollback limits | 20 min |
@@ -151,9 +151,9 @@ The walkthrough runs scripts; these guides make you run each tool by hand, with 
 
 | Guide | What you practise |
 |---|---|
-| [Operate Helm](../operate/helm.md) | Hand-typed install, inspect, preview and roll out a values change, rollback, stuck `pending-upgrade`, template errors, authoring a value, installing a repo chart |
+| [Operate Helm](../operate/helm.md) | Hand-typed install, inspect, preview and roll out a values change, rollback, Helm 4 server-side apply conflicts, stuck `pending-upgrade`, template errors, authoring a value, installing pinned repo and OCI charts |
 | [Operate Kustomize](../operate/kustomize.md) | Render/diff/apply, writing strategic-merge and JSON 6902 patches, components, rollback without orphans, error drills |
-| [Operate GitHub Actions CI](../operate/github-actions.md) | Reading `main.yml`, running it in your fork, reading a failed run, GHCR publishing, changing the workflow |
-| [Operate Argo CD](../operate/argocd.md) | Login and status, delivering a change through Git, rollback with auto-sync on, `Degraded`/`ComparisonError`/AppProject drills, prod sync, authoring an Application |
+| [Operate GitHub Actions CI](../operate/github-actions.md) | Reading `main.yml`, running it in your fork, reading a failed run with `gh`, GHCR publishing, changing the workflow |
+| [Operate Argo CD](../operate/argocd.md) | Login and status, delivering a change through Git, rollback with auto-sync on, `Degraded`/`ComparisonError`/AppProject drills, prod sync, authoring an Application, hooks and app-of-apps |
 
 **Start reading:** [Rendering and Helm](../learn/delivery/rendering-and-helm).

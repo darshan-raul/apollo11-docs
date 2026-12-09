@@ -58,6 +58,38 @@ Look at `stages/stage4/k8s/apps/booking/booking-dep.yaml`:
 - During first-time initialization, the Postgres image runs a temporary server on the Unix socket only. `pg_isready` without `-h` connects through that socket, so readiness can pass before Postgres accepts TCP connections. `pg_isready -h 127.0.0.1` tests the real listener.
 - Without a `startupProbe`, liveness (`10s` delay, `10s × 3`) restarts a Postgres whose crash recovery takes longer than about 40 s. Large production databases add a `startupProbe` with a long budget.
 
+```yaml
+# stages/stage4/k8s/apps/booking-db/booking-db-sts.yaml (container, trimmed)
+livenessProbe:
+  exec:
+    command: ["pg_isready", "-U", "postgres", "-d", "booking"]   # exit code 0 = success
+  initialDelaySeconds: 10
+  periodSeconds: 10
+readinessProbe:
+  exec:
+    command: ["pg_isready", "-U", "postgres", "-d", "booking"]
+  initialDelaySeconds: 5
+  periodSeconds: 5
+```
+
+## Probe fields you will tune
+
+Every probe has one **handler** and the same timing fields. Fields left out take the defaults below, which is why `booking`'s YAML stays short.
+
+| Field | Default | What it controls |
+|---|---|---|
+| `httpGet` / `exec` / `tcpSocket` / `grpc` | — | Handler: HTTP status 200–399, command exit 0, TCP connect succeeds, gRPC health `SERVING` |
+| `initialDelaySeconds` | `0` | Wait after container start before the first probe |
+| `periodSeconds` | `10` | Interval between probes |
+| `timeoutSeconds` | `1` | How long one probe may take before it counts as a failure |
+| `failureThreshold` | `3` | Consecutive failures before the action (restart / unready) |
+| `successThreshold` | `1` | Consecutive successes to recover. Must be `1` for liveness and startup |
+
+- **`timeoutSeconds: 1` and CPU limits:** a Guaranteed Pod throttled at its CPU limit (see [Requests, limits and pressure](./requests-limits-and-pressure)) can take longer than 1 s to answer even a trivial `/healthz/live`. Liveness then restarts a process that was merely busy. If probes fail only under load, check `nr_throttled` before raising thresholds.
+- **`tcpSocket`** proves only that something accepts connections on the port. Use it for services with no health endpoint (for example `tcpSocket: {port: 6379}` for Redis), not as a readiness check for an app with dependencies.
+
+To write probes for a new service: start from how long it takes to start (startup budget = `periodSeconds × failureThreshold`), point liveness at a handler that checks only the process, and point readiness at the dependencies without which it cannot answer at all.
+
 ## Inspect probes live
 
 ```bash
@@ -77,6 +109,16 @@ kubectl exec -n apollo-airlines-apps deploy/identity -- python3 -c "import urlli
 When readiness fails, `EndpointSlice` drops the Pod IP from `ready: true` endpoints while `RESTARTS` stays `0`.
 
 *(You will run the full `kubectl scale sts/booking-db --replicas=0` drill—watching `booking` flip to `0/1 Running, RESTARTS 0` and return HTTP `503` without restart-looping—in Step 3 of the [Stage 4 walkthrough](../../stage-4).)*
+
+## Try it: write probes for `notification`
+
+Without looking at the repo, write the three probes for `notification` (Go, port `8084`, same `/healthz/{startup,live,ready}` handlers as `booking`; its readiness checks Redis). Then compare.
+
+<details>
+<summary>How to check / solution</summary>
+
+`stages/stage4/k8s/apps/notification/notification-dep.yaml` uses the same shape as `booking`: startup `periodSeconds: 5`, `failureThreshold: 6`; liveness `initialDelaySeconds: 15`, `periodSeconds: 10`, `failureThreshold: 3`; readiness `initialDelaySeconds: 5`, `periodSeconds: 5`, `failureThreshold: 3`, all `httpGet` on port `8084`. Confirm the live values with `kubectl describe pod -n apollo-airlines-apps -l app=notification | grep -E 'Startup:|Liveness:|Readiness:'` (the `describe` line also shows the defaulted `timeout=1s` and `success=1`). Prove readiness only gates traffic: `kubectl scale sts/redis -n apollo-airlines-apps --replicas=0` turns `notification` `0/1` with `RESTARTS 0`; scale back to `1`. For a blind version, `bash stages/stage4/scripts/fault-drill.sh --inject-id bad-readiness-path`.
+</details>
 
 ## Under the hood (optional)
 

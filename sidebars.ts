@@ -44,7 +44,6 @@ const sidebars: SidebarsConfig = {
       type: 'category', label: 'Stage 1 · Liftoff', collapsed: true,
       items: [
         'missions/liftoff',
-        'flight-deck/kubectl-zero-to-hero',
         'learn/workloads/services-and-readiness',
         'learn/workloads/configmaps-and-secrets',
         'learn/workloads/workload-identity-and-namespaces',
@@ -54,8 +53,9 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'stage-1', label: 'Stage 1 walkthrough'},
         {type: 'category', label: 'Operate: kubectl & debugging', collapsed: true, items: ['operate/kubectl-from-blank', 'operate/debugging-workloads', 'operate/k9s-and-headlamp']},
         {
-          type: 'category', label: 'Flight deck: clusters, k9s, Headlamp', collapsed: true,
+          type: 'category', label: 'Flight deck: kubectl, contexts, k9s, Headlamp', collapsed: true,
           items: [
+            'flight-deck/kubectl-zero-to-hero',
             'flight-deck/contexts-and-clusters',
             'flight-deck/k9s',
             'flight-deck/headlamp',

@@ -378,8 +378,10 @@ kubectl get pdb booking-pdb -n $NS      # ALLOWED DISRUPTIONS back to 1
 # Hands-on PDB drain drill on the worker node not running booking-db-0 (multi-worker kind-apollo11):
 DB_NODE=$(kubectl get pod booking-db-0 -n apollo-airlines-apps -o jsonpath='{.spec.nodeName}')
 NODE=$(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -vx "$DB_NODE" | head -n1)
-kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --dry-run=server   # preview only
+kubectl drain "$NODE" --ignore-daemonsets --delete-emptydir-data --timeout=180s
 # Watches Eviction API respect booking-pdb/frontend-pdb (HTTP 429 retries until replacement is Ready)
+kubectl get pods -n apollo-airlines-apps -o wide | grep -E 'Pending|db-|redis'   # any DB that lived on $NODE is Pending until uncordon
 kubectl uncordon "$NODE"
 kubectl get nodes                       # Ready again; replacement/DB Pods can schedule back
 ```
@@ -388,7 +390,9 @@ kubectl get nodes                       # Ready again; replacement/DB Pods can s
 - **What you see:** the first eviction succeeds. The second is refused (HTTP 429) until the replacement is Ready. Traffic through the Gateway keeps flowing, because one booking Pod is always ready.
 - **What a PDB does not stop:** `kubectl delete pod`, scaling down, a node crash, an OOM kill. None of these use the Eviction API. A PDB is a rule for planned maintenance, not a promise of uptime.
 - **Why only booking and frontend:** they are the services passengers notice first. Stage 5 makes PDBs a per-environment choice.
-- **What the drain does to the databases:** the drill avoids `booking-db-0`'s node, but `identity-db-0`, `flight-db-0` or `redis-0` may still be on `$NODE`. They have no PDB, so they are evicted at once, and their local-path volumes pin them to `$NODE`, so they stay `Pending` (`volume node affinity conflict`) until `kubectl uncordon`. Identity, flight or notification readiness fails for that time. Check with `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide` before you drain.
+- **What the drain does to the databases:** choosing the node without `booking-db-0` protects booking's data path only; `identity-db-0`, `flight-db-0` or `redis-0` may still be on `$NODE`. They have no PDB, so they are evicted at once, and their `local-path` volumes pin them to `$NODE`, so they stay `Pending` (`volume node affinity conflict`) and their services report not ready until `kubectl uncordon`. Check with `kubectl get pods -n apollo-airlines-apps -l tier=data -o wide` before you drain.
+- **Watch it live:** in [k9s](./flight-deck/k9s), `:pods` with `o` (Show Node) shows Pods leaving the node, and `:nodes` shows the cordoned node as `SchedulingDisabled`.
+- **Why `--timeout`:** a drain blocked by a PDB retries forever. With a timeout it exits non-zero and leaves the node cordoned, so a script or a human notices.
 - **Practising failures:** a drain that hangs on a PDB, a database stranded by a drain, and a startup-probe failure are worked through in [Operate drains, disruptions and probe failures](./operate/drains-and-disruptions.md).
 
 ### Step 8: Blind troubleshooting (`fault-drill.sh`)
@@ -419,11 +423,13 @@ Available drill IDs (`--inject-id <name>`): `bad-readiness-path`, `bad-liveness-
 | `Pending`, `FailedScheduling … Insufficient cpu/memory` | Requests don't fit on any node | `kubectl describe node <node>` → Allocated resources |
 | `OOMKilled`, exit code 137 | Container used more than its memory limit | `kubectl get pod <pod> -n apollo-airlines-apps -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'` (use `.state.terminated.reason` for `restartPolicy: Never` Pods) |
 | Pod takes exactly its grace period to stop | App ignores SIGTERM, killed by SIGKILL | `kubectl logs <pod>` for the SIGTERM line |
-| `kubectl drain` hangs | A PDB allows 0 disruptions (too few ready replicas) | `kubectl get pdb -A`; `kubectl describe pdb <name> -n <ns>` ([runbook](./operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget)) |
-| A database Pod `Pending` after a drain, `volume node affinity conflict` | Its local-path PV lives on the cordoned node | `kubectl uncordon <node>` |
+| `kubectl drain` hangs | A PDB allows 0 disruptions (too few ready replicas) | `kubectl get pdb -A`; `kubectl describe pdb <name> -n <ns>` (Current vs Desired healthy; [runbook](./operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget)) |
+| A database Pod `Pending` after a drain, `volume node affinity conflict` | Its `local-path` PV is pinned to the cordoned node | `kubectl uncordon <node>` |
+| Node still `SchedulingDisabled` after maintenance | Drain timed out or `uncordon` was skipped | `kubectl get nodes`; `kubectl uncordon <node>` |
+| `Preempted` event, a `notification` Pod gone | A critical Pod needed its room | `kubectl get events -A --field-selector reason=Preempted` |
 | Pod rejected: PriorityClass not found | `config/` not applied first | `kubectl get priorityclass` |
 
-The [troubleshooting page](./troubleshooting) has more.
+The [troubleshooting page](./troubleshooting) has more. To practise these controls beyond the walkthrough (wedging and unwedging a drain, rewriting a PDB, triggering preemption, breaking and repairing `search`'s spread rule, measuring `preStop`), use [Operate drains, disruptions and probe failures](./operate/drains-and-disruptions.md).
 
 ## What this stage does not solve yet
 

@@ -8,36 +8,40 @@ description: "Build a 3-file Kustomize overlay from scratch, read Apollo's dev/p
 *Stage 5 · Payload Integration*
 
 :::info[What you will build and learn]
-- Understand **Kustomize's build pipeline order** (`resources` → `generators` → `transformers` → `patches` → `validators`) and **Strategic Merge Patch vs. JSON 6902 Patch** *before* writing overlays.
+- Understand **Kustomize's build order** (`resources` → `generators` → `patches` → built-in transformers → `replacements`) and **Strategic Merge Patch vs. JSON 6902 Patch** *before* writing overlays.
 - Build a **3-file Kustomize overlay from scratch** (`/tmp/hello-kustomize`) and inspect generators/patches (`/tmp/kustomize-lab`).
 - Read Apollo's real Kustomize layout (`overlays/base/` + `overlays/{dev,staging,prod}/`) and know why `includeSelectors: false` is mandatory on labels.
-- Run `stages/stage5/scripts/compare-lab.sh` offline to verify parity with the Helm chart, and choose cleanly between Helm and Kustomize.
+- Run `stages/stage5/scripts/compare-lab.sh` offline to verify parity with the Helm chart, apply overlays without leaving orphans, and choose cleanly between Helm and Kustomize.
+:::
+
+:::tip[Operator practice]
+Error messages, pruning and **overlay challenges with solutions** are in [Operate Kustomize](../../operate/kustomize.md).
 :::
 
 ## How Kustomize thinks (vs. Helm)
 
 Helm parameterizes YAML with Go templates (`{{ .Values... }}`) and tracks release Secrets inside the cluster. **Kustomize** (built into `kubectl` via `kubectl apply -k` and `kubectl kustomize`) makes the opposite tradeoff: write **100% valid Kubernetes YAML** once as a `base`, then layer declarative overlays (`dev`, `staging`, `prod`) that transform or patch fields without a template engine. Because Kustomize is a **stateless YAML renderer**, it avoids template syntax entirely—at the cost of having no loops (`range`), no client-side schema gate like `values.schema.json`, and no cluster release history (`helm rollback`).
 
-### Kustomize build pipeline order
+### Kustomize build order
 
-Every `kustomization.yaml` is built in a fixed order. The built-in transformers run in the sequence kustomize's source defines, and `patches:` come **first** among them:
+Every `kustomization.yaml` is built in a fixed order, regardless of the order of keys in the file (`patches:` come **first** among the built-in transformers):
 
 ```text
-1. resources + components   (load base YAML, other kustomizations and components)
+1. resources + components   (load files, referenced bases/kustomizations recursively, and components)
       ↓
-2. generators               (create ConfigMaps/Secrets with 10-char content hashes)
+2. generators               (configMapGenerator / secretGenerator; names get a 10-char content hash)
       ↓
 3. patches:                 (strategic-merge and JSON 6902 patches listed under `patches:`)
       ↓
-4. namespace → namePrefix/Suffix → labels → annotations → replicas → images → replacements
+4. transformers             (namespace → namePrefix/Suffix → labels/annotations → replicas → images → replacements)
       ↓
 5. validators               (optional resource validation plugins)
 ```
 
-Two consequences:
+(`replacements` copy a field value from one object into others.) Two consequences you will hit:
 
-- **Transformers see generated objects.** Because generators run before the transformers, `labels:`, `namespace:` and name prefixes also apply to generated `ConfigMap`s and `Secret`s. Kustomize rewrites every matching `configMapRef` / `secretRef` in workloads to the hashed name.
-- **Patches see the base's names and values.** A patch targets `booking`, not `prod-booking`, even when the overlay sets `namePrefix: prod-`. A patch cannot match on the `environment` label or the GHCR image name the overlay adds, because those are applied afterwards.
+- **Transformers still reach generated objects.** Because generators run before transformers, `namespace:`, `labels:`, and name prefixes apply to generated `ConfigMap`s and `Secret`s too, and Kustomize rewrites every matching `configMapRef` / `secretRef` / volume reference in workloads to the hashed name.
+- **Target patches by the base's names and values**, not the final transformed output. Patches run **before** `namePrefix`, `namespace`, `labels`, and `images` are applied: a patch targets `booking`, not `prod-booking`, even when the overlay sets `namePrefix: prod-`, and cannot match on an `environment` label or GHCR image name added by the overlay. A `target:`-selector patch that matches nothing is **silently skipped** (no error), while a strategic-merge patch file naming a missing object fails with `no matches for Id` (checked with `kubectl kustomize`, kubectl `v1.36`, Kustomize `v5.8.1`).
 
 ### Strategic Merge Patch vs. JSON 6902 Patch
 
@@ -184,7 +188,7 @@ resources:
   - deploy.yaml
 EOF
 
-# 1. Strategic Merge Patch (matches learner-work/stage5/ overlays/prod/booking-patch.yaml)
+# 1. Strategic Merge Patch (same shape as the patch you write in learner-work/stage5 Task 4)
 cat <<'EOF' > /tmp/kustomize-lab/overlays/prod/booking-patch.yaml
 apiVersion: apps/v1
 kind: Deployment
@@ -274,10 +278,36 @@ kubectl apply -k stages/stage5/overlays/dev     # apply rendered overlay (requir
 kubectl delete -k stages/stage5/overlays/dev    # delete overlay resources (used by teardown.sh)
 ```
 
-## Components and rollback
+### Removing a resource: `apply -k` does not prune
 
-- **Component** (`kind: Component`, API `kustomize.config.k8s.io/v1alpha1`): a reusable bundle of resources and patches that several overlays opt into with `components:`. Apollo's prod-only `prod/pdb.yaml` is a natural candidate if staging should get the same PDBs.
-- **Rollback is "apply the old YAML", and that never deletes.** `kubectl apply -k` creates and updates; it does not remove objects that disappeared from the overlay. If a bad commit *added* a resource, reverting it and re-applying leaves that resource running. Delete it explicitly, use `kubectl apply --prune` with a careful label selector, or let Argo CD's `prune: true` handle it.
+`kubectl apply -k` creates and updates; it never deletes. If a commit removes or rolls back an object from an overlay, the old object stays in the cluster, and `kubectl diff -k` still exits `0` because it only compares objects that are in the render. Checked on a scratch namespace: after deleting a `ConfigMap` from the overlay, `apply -k` printed only `deployment.apps/web unchanged` and the `ConfigMap` was still there.
+
+| Way to remove it | Command | Trade-off |
+|---|---|---|
+| Delete it explicitly, then apply | `kubectl delete configmap <name> -n <ns>` | Simple; relies on someone remembering |
+| Label-based prune | `kubectl apply -k <overlay> --prune -l app.kubernetes.io/managed-by=kustomize` | Deletes **any** object with that label that is not in the render, so the label must be unique to this overlay |
+| ApplySet prune (alpha) | `KUBECTL_APPLYSET=true kubectl apply -k <overlay> -n <ns> --prune --applyset=<name>` | Records membership in a parent object; prints `configmap/<name> pruned` |
+| Let a controller own it | Argo CD `syncPolicy.automated.prune: true` ([GitOps and ownership](./gitops-and-ownership)) | The usual answer in production |
+
+Helm does not have this problem: the previous manifest in the Release Secret tells it what to delete.
+
+### More overlay tools
+
+- **`$patch: delete`** removes an object from the render (here, the `notification` Deployment only; its Service stays):
+  ```yaml
+  patches:
+    - patch: |-
+        $patch: delete
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: notification
+          namespace: apollo-airlines-apps
+  ```
+- **Components** (`kind: Component`, `apiVersion: kustomize.config.k8s.io/v1alpha1`) package an optional bundle of resources and patches, such as "PDBs on", that several overlays opt into with `components: [../../components/pdb]` instead of copying `pdb.yaml` into each overlay. Apollo's prod-only `prod/pdb.yaml` is a natural candidate if staging should get the same PDBs.
+- **`kustomize edit set image`** is how CI usually bumps an overlay's tag without hand-editing YAML: `cd overlays/prod && kustomize edit set image apollo11/booking=ghcr.io/darshan-raul/apollo11/stage5/booking:sha-<commit>` rewrites the `images:` entry. It needs the standalone `kustomize` binary (`mise.toml` installs it; `kubectl` embeds only the build step). Not run against this repo.
+- **`namePrefix` / `nameSuffix`** rename every object and rewrite references to them; remember that patches still target the original names.
+- **Version skew:** `kubectl version --client` prints the embedded Kustomize version (`v5.8.1` with kubectl `v1.36`); the standalone `kustomize` may be newer. Render with the one your pipeline uses.
 
 [Operate Kustomize](../../operate/kustomize.md) builds a PDB component, applies it, rolls it back and cleans up the orphans.
 
@@ -340,6 +370,26 @@ Never apply both Helm and Kustomize onto the same `apollo11` namespaces at once.
       ],
       answer: 0,
       explanation: "Pick one owner per release—always run teardown.sh before switching between Helm, Kustomize, and Argo CD."
+    },
+    {
+      question: "An overlay sets namePrefix: prod- and has a JSON 6902 patch with target name: prod-web. The render shows the patch had no effect and no error. Why?",
+      options: [
+        "Patches run before namePrefix, so the target must use the base name (web); a target that matches nothing is skipped silently.",
+        "JSON 6902 patches only work on CRDs.",
+        "namePrefix disables all patches."
+      ],
+      answer: 0,
+      explanation: "Kustomize applies patches before the namespace/prefix/label transformers. Target the base name."
+    },
+    {
+      question: "You delete a ConfigMap from overlays/dev and run kubectl apply -k overlays/dev. What happens to the live ConfigMap?",
+      options: [
+        "It is deleted automatically.",
+        "It stays: apply -k never prunes, and kubectl diff -k does not show it either. Delete it explicitly or use --prune.",
+        "kubectl refuses to apply."
+      ],
+      answer: 1,
+      explanation: "Kustomize has no record of what it applied before; only Helm's release record or a pruning controller (Argo CD) removes dropped objects."
     }
   ]}
 />

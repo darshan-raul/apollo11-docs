@@ -50,13 +50,22 @@ images:
 
 *(Reminder for Argo CD fork workflows: Argo CD only sees commits **pushed to your remote branch** matching `targetRevision`. Unpushed edits on your laptop never reach the cluster; see Step 6 of the [Stage 5 walkthrough](../../stage-5#step-6-argo-cd-git-applies-the-change).)*
 
-Because `apollo11-prod` uses manual sync, after merging the promotion PR and re-running `bootstrap.sh` you review the diff and approve the rollout with the `argocd` CLI. The tag must already exist in GHCR. The default `v1.0.0` has not been published, so syncing prod unchanged ends `Degraded` with `ImagePullBackOff`:
+Because `apollo11-prod` uses manual sync, after merging the promotion PR and re-running `bootstrap.sh` (at the course pin) you review the diff and approve the rollout with the `argocd` CLI. The tag must already exist in GHCR: the default `v1.0.0` has not been published, so syncing prod unchanged ends `Degraded` with `ImagePullBackOff`.
+
+:::caution[Unverified · post-pin change]
+Under Argo CD, a Helm `parameters` entry on the `Application` overrides every values file ([details](./gitops-and-ownership#where-a-helm-value-really-comes-from)). On the course pin `18c887e`, `applications/prod.yaml` still carries `image.tag=v1.0.0` as a parameter, so editing `values-prod.yaml` alone renders no diff. Post-pin, the Applications dropped `image.tag` so promotion PRs can edit `values-prod.yaml` directly; on a pinned checkout, confirm with `argocd app get apollo11-prod --show-params --grpc-web` or remove the parameter with `argocd app unset apollo11-prod -p image.tag --grpc-web`. This promotion flow has not been run end to end on a fork.
+:::
 
 ```bash
-argocd app diff apollo11-prod --grpc-web        # Verify only the promoted image tag/digest changed
-argocd app sync apollo11-prod --grpc-web        # Apply the approved promotion to prod
-argocd app wait apollo11-prod --health --sync --grpc-web
+argocd app get apollo11-prod --refresh --grpc-web   # pick up the merged commit now instead of within ~3 min
+argocd app diff apollo11-prod --grpc-web            # Expect only image: lines on the Deployments to change
+argocd app sync apollo11-prod --grpc-web            # Apply the approved promotion to prod
+argocd app wait apollo11-prod --health --sync --timeout 600 --grpc-web
 ```
+
+- **Promote only a tag that exists.** `values-prod.yaml` defaults to `v1.0.0`, which GHCR has only after a `v1.0.0` Git tag is pushed and CI publishes it. Syncing a missing tag gives `Synced` + `Degraded` (`ErrImagePull`). Check first: `docker buildx imagetools inspect ghcr.io/darshan-raul/apollo11/stage5/booking:<tag>`.
+- **CI does not write this commit.** `main.yml` stops at GHCR. A person (or a bot such as Renovate or Argo CD Image Updater, not used in Apollo) opens the promotion PR.
+- **dev and staging use `latest`**, so they do not prove a specific build; for a real build-once pipeline, promote the same `sha-<commit>` through `values-dev.yaml` → `values-staging.yaml` → `values-prod.yaml`.
 
 ## Choosing the right rollback mechanism
 
@@ -66,14 +75,26 @@ Using the wrong undo command under the wrong tool creates instant confusion. For
 |---|---|---|---|
 | **Raw `kubectl` (Stage 1–4)** | `kubectl rollout undo deploy/booking -n apollo-airlines-apps` | **One Deployment only** (`booking`) | Leaves other Deployments, ConfigMaps, and HTTPRoutes untouched |
 | **Plain Helm (`apply.sh --mode helm`)** | `helm rollback apollo11 1 -n apollo-airlines-apps --wait` | **Entire release** as new revision `N+1` | Your local `values-*.yaml` in Git still holds the bad tag until you fix Git too |
-| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync), or `argocd app rollback apollo11-prod <id>` | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift; on `auto-sync` apps (`dev`/`staging`), `argocd app rollback` is refused (`rollback cannot be initiated when auto-sync is enabled`): revert Git, or pause automation first |
+| **GitOps / Kustomize (`Argo CD` or `apply -k`)** | `git revert <bad-commit>` and push (then sync), or `argocd app rollback apollo11-prod <id>` | **Entire app + Git source of truth** | Never `kubectl edit` or `helm rollback` around Argo CD—`selfHeal` treats manual fixes as drift; on `auto-sync` apps (`dev`/`staging`), Argo CD **refuses** `argocd app rollback` (`rollback cannot be initiated when auto-sync is enabled`): revert Git, or pause automation first |
 
 For manual-sync production (`apollo11-prod`), inspect sync revisions and roll back via Argo CD CLI (then open a `git revert` PR so Git matches):
 
 ```bash
 argocd app history apollo11-prod --grpc-web
-argocd app rollback apollo11-prod 0 --grpc-web
+argocd app rollback apollo11-prod 0 --grpc-web     # 0 = the history ID to return to
+argocd app get apollo11-prod --grpc-web            # now OutOfSync: live is older than Git until the revert lands
 ```
+
+For auto-synced `apollo11-dev`/`apollo11-staging`, the order matters:
+
+```bash
+argocd app set apollo11-staging --sync-policy none --grpc-web     # 1. stop auto-sync, or rollback is refused
+argocd app rollback apollo11-staging <id> --grpc-web               # 2. restore the last good revision now
+git revert <bad-commit> && git push                                # 3. make Git match
+kubectl apply -f stages/stage5/argocd/applications/staging.yaml   # 4. re-enable automated sync (or rerun bootstrap.sh with your flags)
+```
+
+Usually step 3 alone is enough and faster to reason about: revert in Git and let auto-sync apply it. Use steps 1–2 when the revert cannot land quickly. Practise both in [Operate Argo CD, Task 4](../../operate/argocd.md#task-4-roll-back).
 
 Notice also how Helm numbers history: rolling back from revision `2` to revision `1` does **not** erase revision `2`—it appends revision `3` (`Rollback to 1`) so your audit trail stays intact.
 

@@ -30,6 +30,19 @@ ENVOY_SVC=$(kubectl -n envoy-gateway-system get svc \
 
 - **Docker Desktop (macOS/Windows):** `$GW` is not routable from your host. Run every `curl … $GW` from a node instead: `docker exec apollo11-control-plane curl …`.
 
+### Test from the right place
+
+Where you run a test decides what it proves:
+
+| Need | Tool | Command |
+|---|---|---|
+| Quick HTTP/DNS from the UI namespace | `curl-client` (Substage 1) | `kubectl exec -n apollo-airlines-ui curl-client -- curl -s http://identity.apollo-airlines-apps:8080/healthz` |
+| Full network toolbox in any namespace | `nicolaka/netshoot` | `kubectl run netshoot --rm -it -n apollo-airlines-ui --image=nicolaka/netshoot:v0.13 --restart=Never -- bash` |
+| Test inside an app Pod's network namespace | ephemeral container | `kubectl debug -it deploy/booking -n apollo-airlines-apps --image=nicolaka/netshoot:v0.13 --target=booking -- bash` |
+| Test from a node (host/Docker Desktop) | `docker exec` | `docker exec apollo11-control-plane curl -s -H "Host: identity.apollo.local" http://$GW/healthz` |
+
+Inside `netshoot`, useful checks include `dig +search +short booking.apollo-airlines-apps`, `nc -zv booking.apollo-airlines-apps 8082`, `curl -sv http://booking.apollo-airlines-apps:8082/readyz`, and `tcpdump -ni eth0 port 53 -c 20`. Note that `curl-client` runs `sleep 3600` under `restartPolicy: Always`, so `RESTARTS` climbing hourly is expected; ephemeral `kubectl debug` containers disappear only when the Pod is replaced (`kubectl rollout restart`).
+
 ## Task 1: IP assigned, but unreachable (missing `L2Advertisement`)
 
 MetalLB has two separate jobs. The **controller** writes an IP from `IPAddressPool/apollo-pool` into the Service status. The **speaker** answers ARP for that IP, but only for pools listed in an `L2Advertisement` (`apollo-l2` in `04-metallb/01-ip-pool.yaml`).
@@ -50,10 +63,11 @@ MetalLB has two separate jobs. The **controller** writes an IP from `IPAddressPo
    ```
    - `EXTERNAL-IP` still shows an address, so `kubectl get svc` looks healthy. The failure is at L2: nobody answers "who has 172.18.0.50?".
    - A timeout, not "refused", is the signature of an L2/ARP problem.
-2. Read the speaker side:
+2. Read the speaker side and check ARP from another node:
    ```bash
    kubectl logs -n metallb-system -l component=speaker --tail=30
    kubectl get l2advertisement -n metallb-system
+   docker exec apollo11-worker2 sh -c "ping -c1 -W1 $GW >/dev/null; ip neigh show $GW"   # compare MAC with announcing node's eth0
    ```
 3. Restore:
    ```bash
@@ -97,7 +111,9 @@ MetalLB has two separate jobs. The **controller** writes an IP from `IPAddressPo
    172.18.0.60
    ```
    - If the annotation names an address outside `apollo-pool` (for example `172.18.0.200`), the Service stays `<pending>` with `AllocationFailed`.
+   - Preview pool edits with `kubectl apply --dry-run=server -f 01-ip-pool.yaml` so MetalLB's validating webhook catches overlapping or malformed ranges first.
 3. Clean up: `kubectl delete svc extra-lb -n apollo-airlines-apps`.
+   - **MetalLB lifecycle *(unverified)*:** Apollo vendors upstream `metallb-native.yaml` (v0.14.5) as `04-metallb/00-metallb-native.yaml`. To upgrade, apply the newer manifest then re-apply the pool (CRs survive because CRDs remain). To uninstall, delete `IPAddressPool` and `L2Advertisement` before removing the manifest. Upstream also publishes a Helm chart (`metallb/metallb`).
 
 | If it fails | Likely cause | Check |
 |---|---|---|
@@ -177,16 +193,40 @@ kind runs CoreDNS as `deploy/coredns` in `kube-system` (2 replicas) behind `svc/
 |---|---|---|
 | `curl-client` is `Completed` | It runs `sleep 3600`, then restarts | `kubectl get pod curl-client -n apollo-airlines-ui`; wait for `Running` |
 | Lookups fail after the restore | CoreDNS Pods not Ready yet | `kubectl get pods -n kube-system -l k8s-app=kube-dns` |
+| Every name fails, even `kubernetes.default` | CoreDNS down or `kube-dns` has no endpoints | `kubectl get endpointslice -n kube-system -l kubernetes.io/service-name=kube-dns` |
+| Cluster names work, external names fail | Upstream `forward` target or internet unreachable | `docker exec apollo11-control-plane cat /etc/resolv.conf`; CoreDNS logs for `i/o timeout` |
+| Slow or intermittent lookups | Single CoreDNS replica, UDP conntrack races, or `ndots` amplification | Check replica count and enable `log` in the Corefile (Task 5) |
 
 ## Task 5: Edit the Corefile safely (query logging)
 
-1. Back up the Corefile, then add the `log` plugin:
+1. Back up the Corefile, read its plugins, then add `log`:
    ```bash
    kubectl get cm coredns -n kube-system -o jsonpath='{.data.Corefile}' > /tmp/Corefile.orig
    cat /tmp/Corefile.orig
    kubectl edit cm coredns -n kube-system      # add a line "log" directly under "errors", save
    ```
    - kind's Corefile includes the `reload` plugin, so CoreDNS loads the change within about 30–45 s, with no Pod restart.
+
+   Annotated default kind `Corefile`:
+
+   ```text
+   .:53 {                                   # serve every zone on port 53
+       errors                               # log errors to stdout
+       health { lameduck 5s }               # liveness on :8080/health
+       ready                                # readiness on :8181/ready
+       kubernetes cluster.local in-addr.arpa ip6.arpa {   # answer cluster names from the API
+          pods insecure
+          fallthrough in-addr.arpa ip6.arpa
+          ttl 30
+       }
+       prometheus :9153                     # metrics (scraped in Stage 6)
+       forward . /etc/resolv.conf           # everything else goes to the node's resolver
+       cache 30                             # cache answers 30 s
+       loop                                 # stop if forwarding loops back to itself
+       reload                               # re-read the Corefile when the ConfigMap changes
+       loadbalance                          # shuffle A records
+   }
+   ```
 2. Watch the real search walk produced by `ndots:5`:
    ```bash
    kubectl logs -n kube-system -l k8s-app=kube-dns -f --max-log-requests=2 &
@@ -261,6 +301,12 @@ exit=7
 - `exit=7` is "connection refused", returned at once.
 - A **timeout** to a Service points elsewhere: a NetworkPolicy, an L2/ARP problem (Task 1), or the wrong IP.
 - `booking`'s `/readyz` checks `notification`, so `booking` may briefly drop out of its EndpointSlice too. It recovers after the scale-up.
+- Inspect every endpoint's readiness directly and preview Service changes before applying:
+  ```bash
+  kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=search \
+    -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} ready={.conditions.ready} {.targetRef.name}{"\n"}{end}'
+  kubectl diff -f stages/stage2/k8s/apps/identity/identity-svc.yaml
+  ```
 
 ## Task 8: Create a Service yourself and find where it is reachable
 
@@ -279,6 +325,17 @@ host exit=7
 
 - `kubectl expose` copies the Deployment's selector (`app: notification`) and picks a random `nodePort`.
 - The port is open on every node but not on your laptop. kind only publishes the host ports listed in `kind-config.yaml` (`30080`–`30084`, `30443`).
+
+## Break and fix
+
+1. **C6 · Assigned IP, unreachable edge.** Change `IPAddressPool/apollo-pool` in `metallb-system` to `10.99.0.50-10.99.0.60`, then delete the Envoy proxy Service (`kubectl delete svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway`; the controller recreates it). Explain why the Gateway receives an IP and reports no error yet nothing answers on it.
+
+<details>
+<summary>How to check / solution</summary>
+
+The recreated Service receives `10.99.0.50` because MetalLB allocates from whatever pool you configure without checking the Docker bridge subnet. The speaker announces `10.99.0.50` via ARP on `172.18.0.0/16`, where no host routes `10.99.x.x` traffic. `docker network inspect kind -f '{{(index .IPAM.Config 0).Subnet}}'` shows the mismatch ("assigned" is not "reachable"). Restore: `kubectl apply -f stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml`, delete the Envoy proxy Service again so it pulls a `172.18.0.x` IP, and re-read `$GW`.
+
+</details>
 
 ## Check yourself
 
@@ -310,6 +367,12 @@ A syntax error can crash every CoreDNS Pod, which breaks DNS for the whole clust
 <summary>Calls to a ClusterIP fail instantly with "connection refused" while the Pods are <code>Running</code>. What does kube-proxy's behaviour suggest?</summary>
 
 The Service has no ready endpoints, so kube-proxy installed a `REJECT` rule. Check the selector and readiness through the EndpointSlice. A timeout would point to policy or routing instead.
+</details>
+
+<details>
+<summary>MetalLB assigned <code>172.18.0.50</code>, but your Mac cannot reach it. Is MetalLB broken?</summary>
+
+Not necessarily. On Docker Desktop the `kind` bridge lives inside a Linux VM that the host cannot route to directly. Test from a node with `docker exec apollo11-control-plane curl ...`; if that works, MetalLB is healthy.
 </details>
 
 Previous: [Operate the edge: Ingress, Gateway routes and TLS](./ingress-and-gateway).

@@ -70,10 +70,19 @@ Realistic startup excerpt (Pod suffix, node IP, and timestamps vary):
 NAME          READY   STATUS    RESTARTS   AGE   IP           NODE
 falco-xxxxx   1/1     Running   0          25s   10.244.0.5   apollo11-falco-control-plane
 
-...
-{"hostname":"falco-xxxxx","output":"...","rule":"","source":"internal",...}
-# Confirm rule file /etc/falco/rules.d/apollo.yaml loaded and modern_ebpf probe started cleanly.
+... Falco version: 0.x.y (x86_64)
+... Loading rules from:
+...    /etc/falco/falco_rules.yaml | schema validation: ok
+...    /etc/falco/rules.d/apollo.yaml | schema validation: ok
+... Opening 'syscall' source with modern BPF probe.
+... One ring buffer every '2' CPUs.
 ```
+
+:::caution[Unverified]
+The startup lines above show the shape of Falco 0.3x startup output. They were not captured from the pinned chart `9.2.1` run, so wording and versions vary. What matters: **both** rule files are listed as loaded with no schema error, and a line says the modern BPF probe opened. Startup messages are plain text even with `json_output: true`; only alerts are JSON.
+:::
+
+- **Two rule files load.** The chart ships Falco's default ruleset (`/etc/falco/falco_rules.yaml`), and `customRules` adds `/etc/falco/rules.d/apollo.yaml`. Files load in order, so the custom file can use and override the defaults' macros and rules. The defaults are why you may see alerts this mission never asked for, such as "Terminal shell in container" when you `kubectl exec -it`.
 
 Read the startup log and confirm rule loading and driver startup before interpreting an absence of alerts. Validate the custom rule file and inspect driver/drop telemetry directly inside the cluster:
 
@@ -85,7 +94,7 @@ kubectl -n falco exec daemonset/falco -c falco -- falco --validate /etc/falco/ru
 kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco | grep -Ei 'modern_ebpf|apollo\.yaml|drop|error'
 ```
 
-The mission's `values.yaml` does **not** enable Falco's metrics endpoint, so `:8765/metrics` is not served by default. To inspect drop counters, enable it as an explicit variant, then restore the verbatim values afterwards:
+The mission's `values.yaml` does **not** enable Falco's Prometheus metrics endpoint, so `:8765` serves only `/healthz` and `:8765/metrics` is not served by default. To inspect drop counters, enable metrics as an explicit variant for the session, then restore the verbatim values afterwards:
 
 ```bash
 helm upgrade falco falco --repo https://falcosecurity.github.io/charts --version 9.2.1 -n falco \
@@ -93,14 +102,15 @@ helm upgrade falco falco --repo https://falcosecurity.github.io/charts --version
 kubectl -n falco port-forward ds/falco 8765:8765 >/dev/null 2>&1 &
 PF_PID=$!
 sleep 3                                   # let the forward bind before curling
-curl -s http://127.0.0.1:8765/metrics | grep -E 'falcosecurity_.*(drop|n_evts)' | head
+curl -s http://127.0.0.1:8765/metrics | grep -E 'falcosecurity_.*(drop|n_evts)' | head -20
 kill $PF_PID 2>/dev/null || true
+# Return to the verified mission configuration:
 helm upgrade falco falco --repo https://falcosecurity.github.io/charts --version 9.2.1 -n falco \
   -f values.yaml --wait --timeout 5m
 ```
 
 :::caution[Unverified]
-The metrics variant was not part of the recorded October 22 run. Metric names vary by Falco version; look for counters containing `drop` and a total event count. If `port-forward ds/falco` is rejected, forward to the Pod name from `kubectl -n falco get pods` instead.
+The `metrics.enabled` variant and metric names (expect counters such as `falcosecurity_scap_n_drops_total` and `falcosecurity_scap_n_evts_total`, depending on Falco version) follow the Falco chart and documentation and were not part of the recorded October 22 run. If `port-forward ds/falco` is rejected, forward to the Pod name from `kubectl -n falco get pods` instead. Without metrics, the Falco log still prints periodic `syscall event drop` warnings when the kernel side drops events, so `grep -i drop` on the logs is the minimum check.
 :::
 
 If `modern_ebpf` cannot start on your kernel, retain the error and stop the experiment—do **not** silently switch drivers or report a detection pass (`teardown.sh` still works).
@@ -155,6 +165,113 @@ bash verify.sh
 ```
 
 Remove both marker files if interrupted.
+
+## Write and tune rules
+
+Detection work is mostly **tuning** the default ruleset so the alerts that remain are worth reading, plus a few **custom rules** for things only your platform knows about.
+
+### Rule-file anatomy
+
+| Item | Purpose | Example |
+|---|---|---|
+| `list` | Named set of values | `- list: apollo_shells`<br/>`  items: [sh, ash, bash]` |
+| `macro` | Named, reusable condition fragment | `- macro: apollo_marker_image`<br/>`  condition: container.image.repository endswith "busybox"` |
+| `rule` | `condition` (filter on event fields) + `output` (template with `%field`) + `priority` + `tags` | The existing `Apollo harmless marker` rule |
+| `exceptions` | Structured allow-list entries attached to a rule | Image/process pairs that are expected |
+| `override` | Modify an *existing* rule from a later file: `append` to `condition`/`exceptions`, or `replace` fields such as `enabled` or `priority` | Tune a default rule without editing `falco_rules.yaml` |
+
+- **Fields** come from the event (`evt.type`, `evt.dir`), process (`proc.name`, `proc.cmdline`, `proc.pname`), file descriptor (`fd.name`) and container (`container.id`, `container.image.repository`). List them inside the Pod with `kubectl -n falco exec ds/falco -c falco -- falco --list=syscall | less`.
+- **Without Kubernetes enrichment** (`collectors.kubernetes.enabled: false` here), `k8s.ns.name` and `k8s.pod.name` are empty. In production you enable it so an alert names the Namespace and Pod instead of a container ID you must map back with `crictl ps`. This mission turns it off to keep the dependency surface small.
+- **`priority`** orders alerts (`EMERGENCY` … `DEBUG`). Falco's `priority` setting drops everything below a minimum, which is a blunt tuning tool: it silences whole classes, not single noisy cases.
+
+### The workflow
+
+Edit `values.yaml` → `helm upgrade` → `falco --validate` and check the startup log → trigger the behaviour → read the JSON alert → restore with `cp values.yaml.bak values.yaml` and upgrade again → `bash verify.sh`.
+
+```bash
+cp values.yaml values.yaml.bak
+$EDITOR values.yaml        # add YAML under customRules.apollo.yaml
+helm upgrade falco falco --repo https://falcosecurity.github.io/charts \
+  --version 9.2.1 -n falco -f values.yaml --wait --timeout 5m
+kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml
+```
+
+:::caution[Unverified]
+The rule snippets in the challenges below use Falco's documented rules syntax (`override:` needs Falco 0.37 or later; chart `9.2.1` ships a newer engine). They were not run in the recorded mission. If `--validate` rejects one, read its error, which names the line and the unknown field or key.
+:::
+
+### Challenge 1: Detect a shell in the marker Pod
+
+Write a rule `Apollo shell spawned` that fires at `WARNING` when `sh` (or `ash`/`bash`) starts inside the BusyBox marker container, and prints the command line and parent process. It must not fire for the Falco Pod itself. Prove it with one `kubectl exec`, then restore.
+
+<details>
+<summary>How to check / solution</summary>
+
+Append under `customRules.apollo.yaml`, keeping the existing rule:
+
+```yaml
+    - list: apollo_shells
+      items: [sh, ash, bash]
+    - macro: apollo_marker_image
+      condition: container.image.repository endswith "busybox"
+    - rule: Apollo shell spawned
+      desc: A shell started inside the Apollo BusyBox marker container
+      condition: >
+        evt.type in (execve, execveat) and evt.dir = <
+        and container.id != host and proc.name in (apollo_shells) and apollo_marker_image
+      output: Apollo shell spawned (cmdline=%proc.cmdline parent=%proc.pname image=%container.image.repository container=%container.id)
+      priority: WARNING
+      tags: [apollo, training]
+```
+
+Trigger it and read the alert:
+
+```bash
+kubectl exec apollo-marker -- sh -c 'true'
+kubectl -n falco logs -l app.kubernetes.io/name=falco -c falco --since=1m | grep '"rule":"Apollo shell spawned"'
+```
+
+Expect a JSON line with `"priority":"Warning"` and `cmdline=sh -c true`. `container.id != host` excludes host processes. The image macro scopes the rule to the lab container. Restore and run `verify.sh`.
+
+</details>
+
+### Challenge 2: Tune a noisy default rule without editing it
+
+Run `kubectl exec -it apollo-marker -- sh`, type `exit`, and find the alert produced by Falco's **default** ruleset. Suppress that rule for BusyBox only, leaving it active for every other image. Prove both halves, then restore.
+
+<details>
+<summary>How to check / solution</summary>
+
+The interactive shell has a TTY, so the default `Terminal shell in container` rule fires (`"priority":"Notice"`). Override it from the custom file:
+
+```yaml
+    - rule: Terminal shell in container
+      condition: and not container.image.repository endswith "busybox"
+      override:
+        condition: append
+```
+
+After the upgrade, `kubectl exec -it apollo-marker -- sh` produces no new `Terminal shell in container` alert. To prove the rule still works elsewhere, run `kubectl run alpine-test --rm -it --image=alpine:3.20 -- sh`: it still alerts. Delete that Pod if it lingers.
+
+Prefer a narrow `append` or an `exceptions` entry over `enabled: false`: disabling removes the detection for every container.
+
+</details>
+
+### Challenge 3: Explain an absent alert
+
+Your shell rule from Challenge 1 stops firing after a teammate's change. List, in order, the four things you would check before concluding nothing happened.
+
+<details>
+<summary>How to check / solution</summary>
+
+1. The Falco Pod is running and the driver opened (startup log).
+2. The rule file loaded without errors (`falco --validate`; startup "schema validation: ok").
+3. The condition still matches the event: compare a field you can see (for example `container.image.repository`) with what the macro expects.
+4. No drops: check for `syscall event drop` log warnings or metrics.
+
+This is the same ladder as the mission's "Explain" questions, applied to your own rule.
+
+</details>
 
 ## Explain and clean up
 

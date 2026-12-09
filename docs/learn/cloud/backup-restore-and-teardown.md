@@ -21,7 +21,37 @@ Replicating storage across disks does **not** protect against an accidental `DRO
 - **RPO (Recovery Point Objective):** How much data loss you can tolerate (time since last completed snapshot).
 - **RTO (Recovery Time Objective):** How quickly a clean cluster or namespace can be restored and pass application health checks.
 
-To verify a Velero backup is real, restore into a clean environment/namespace in dependency order (StorageClass/PVCs + Databases → Secrets/Configs → Apps) and query the restored `booking` API for pre-outage bookings. A green `velero backup get` status alone proves nothing.
+### How Velero works
+
+| Piece | Role |
+|---|---|
+| `velero` server (Deployment in `velero`) | Runs backups and restores by talking to the Kubernetes API |
+| `BackupStorageLocation` (BSL) | Object storage (S3 bucket + prefix) where manifests and metadata go. Must be `Available` |
+| `VolumeSnapshotLocation` / CSI snapshots | How PV *data* is captured: a cloud/CSI snapshot of each EBS volume |
+| node-agent (Kopia) file-system backup | Alternative for volumes without snapshot support: copies files from inside the node |
+| `Backup` / `Schedule` / `Restore` CRs | The operations themselves. A `Schedule` creates Backups on a cron with a `--ttl` for expiry |
+
+- **What a backup contains:** the selected namespaces' API objects (JSON in S3), plus a snapshot or file copy of each PVC's data.
+- **Postgres is the hard part.** A volume snapshot of a running database is *crash-consistent*: equivalent to pulling the power. PostgreSQL normally recovers from its WAL, but that is a hope, not a guarantee. Two stronger options:
+  - **Pre-backup hooks**, a Pod annotation that runs a command before the snapshot:
+
+    ```yaml
+    # Planned / Illustrative — not yet in Apollo11
+    metadata:
+      annotations:
+        pre.hook.backup.velero.io/container: postgres
+        pre.hook.backup.velero.io/command: '["/bin/sh","-c","psql -U postgres -c CHECKPOINT"]'
+    ```
+
+  - **A logical dump** (`pg_dump`) to object storage, restored with `pg_restore` / `psql`. The [CloudNativePG mission](../../labs/cloudnativepg) shows a logical restore working.
+- **Restore semantics:**
+  - Velero restores resources in its own priority order (namespaces, CRDs, storage, Secrets and ConfigMaps before workloads), so you don't sequence them by hand.
+  - It **skips objects that already exist**. Restoring into the same cluster therefore needs either the namespace deleted first or `--namespace-mappings` into a fresh one.
+  - A restore can end `PartiallyFailed`. Always read `describe --details` and `logs`.
+
+### Rehearsing a restore (illustrative)
+
+To verify a Velero backup is real, restore it into a clean namespace (or cluster) and query the restored `booking` API for bookings made before the backup. A green `velero backup get` status alone proves nothing.
 
 ```bash
 # Planned / Illustrative — not yet in Apollo11 (requires Velero + S3 BackupStorageLocation)
@@ -31,12 +61,28 @@ velero backup create apollo11-pre-upgrade \
 velero backup get
 velero backup describe apollo11-pre-upgrade --details
 # Rehearse into a CLEAN namespace: a plain restore skips objects that already exist
-velero restore create --from-backup apollo11-pre-upgrade \
-  --namespace-mappings apollo-airlines-apps:apps-restored,apollo-airlines-ui:ui-restored --wait
+velero restore create apollo11-rehearsal --from-backup apollo11-pre-upgrade \
+  --namespace-mappings apollo-airlines-apps:apollo-restore-apps,apollo-airlines-ui:apollo-restore-ui --wait
+velero restore describe apollo11-rehearsal --details     # Phase: Completed (not PartiallyFailed); per-resource warnings
+velero restore logs apollo11-rehearsal | grep -iE 'error|warn'
+kubectl -n apollo-restore-apps get pods,pvc              # databases Ready, PVCs Bound to NEW volumes
+velero schedule create apollo11-nightly --schedule="0 2 * * *" \
+  --include-namespaces apollo-airlines-apps --ttl 168h0m0s
 ```
 
 - **Restore does not overwrite.** `velero restore create` puts objects back into their original namespaces and **skips** any that already exist, reporting them as warnings. Restoring over a live namespace neither rolls back data nor proves anything.
 - **A real rehearsal** either deletes the namespace first (incident simulation) or uses `--namespace-mappings` into a clean namespace. Then you query the restored data.
+
+| Failure | Symptom | First check |
+|---|---|---|
+| Storage location unreachable or IAM wrong | `velero backup-location get` shows `Unavailable`; backups `Failed` | Bucket name and region, plus the Velero ServiceAccount's IAM role (EKS Pod Identity) |
+| Snapshot of a PV in another AZ | Restored PVC `Pending` / Pod `FailedAttachVolume` | The volume's AZ vs the node's AZ |
+| Restored app can't log in to its DB | Secret restored, but the DB holds a different password (or the reverse) | Restore the Secret and the PVC from the **same** backup |
+| Duplicate-object warnings, nothing changed | Restored over existing objects, which Velero skipped | Use `--namespace-mappings` or delete the namespace first |
+
+:::caution[Unverified]
+Velero commands and flags follow upstream Velero 1.x documentation. Stage 9 is planned, and nothing here has run against Apollo.
+:::
 
 :::tip[Operate it: standalone lab, $0]
 [Operate: Velero backup and restore](../../operate/velero-backup-restore) runs this on a throwaway kind cluster with in-cluster MinIO. It covers a file-system volume backup, deleting the namespace, restoring and reading the data back, measuring RTO, showing that a restore over live objects is skipped, a `--namespace-mappings` rehearsal, and an `Unavailable` backup location.

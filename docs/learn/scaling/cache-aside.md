@@ -100,7 +100,9 @@ BASE_URL=http://localhost:18083 EXPECT_CACHE=on \
 
 kill $PF_PID 2>/dev/null || true
 
-jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
+jq '.metrics | {p95: (.["http_req_duration{scenario:search}"] // .http_req_duration)["p(95)"],
+  failed: (.["http_req_failed{scenario:search}"] // .http_req_failed).value,
+  hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
   baseline-summary.json optimized-summary.json
 ```
 

@@ -67,6 +67,56 @@ kubectl exec -n apollo-airlines deploy/booking -- printenv | grep -E 'PORT=|FLIG
 
 *(You will run the full hands-on `env-demo` mutation and rollout-restart drill in Step 8 of the [Stage 1 walkthrough](../../stage-1). To create ConfigMaps and Secrets yourself with `kubectl create --from-literal/--from-file` and compare volume vs env reload, see [Write and change workloads with kubectl](../../operate/kubectl-from-blank.md).)*
 
+## Try it: a mounted ConfigMap does update
+
+Environment variables never change in a running process, but files from a ConfigMap **volume** do. Prove the difference with a scratch ConfigMap and Pod (both deleted at the end):
+
+```bash
+kubectl create configmap mount-demo -n apollo-airlines --from-literal=GREETING=hello
+kubectl apply -n apollo-airlines -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: mount-demo, namespace: apollo-airlines}
+spec:
+  serviceAccountName: frontend
+  containers:
+    - name: demo
+      image: redis:7-alpine          # already loaded in Stage 1; any image with sh works
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "sleep 3600"]
+      env:
+        - {name: GREETING, valueFrom: {configMapKeyRef: {name: mount-demo, key: GREETING}}}
+      volumeMounts:
+        - {name: cfg, mountPath: /etc/demo}
+  volumes:
+    - {name: cfg, configMap: {name: mount-demo}}
+YAML
+kubectl wait --for=condition=Ready pod/mount-demo -n apollo-airlines --timeout=60s
+kubectl patch configmap mount-demo -n apollo-airlines --type merge -p '{"data":{"GREETING":"bonjour"}}'
+sleep 90     # the kubelet refreshes ConfigMap volumes on its sync loop (typically within a minute)
+kubectl exec -n apollo-airlines mount-demo -- sh -c 'echo "env=$GREETING file=$(cat /etc/demo/GREETING)"'
+kubectl delete pod mount-demo -n apollo-airlines --wait=false
+kubectl delete configmap mount-demo -n apollo-airlines
+```
+
+```text
+env=hello file=bonjour
+```
+
+The file changed, the environment variable did not. Apps that want live reload must read the file again (and a `subPath` mount never updates). Apollo's services read env vars, so every config change needs a rollout.
+
+## Change config and Secrets the operator way
+
+The full workflow (edit the file, `kubectl diff`, apply the ConfigMap **before** the Deployment that reads a new key, restart, prove with `printenv`, revert in reverse order) is a hands-on section of [Write and change workloads with kubectl](../../operate/kubectl-from-blank.md#task-6-reversible-configmap-rollout). The rules it teaches:
+
+- **Order:** add the key, then the consumer; on removal, remove the consumer first. The other way round strands new Pods in `CreateContainerConfigError`.
+- **Author Secrets with `kubectl create secret generic … --from-literal/--from-file --dry-run=client -o yaml`**, never by hand: `echo s3cr3t | base64` encodes a trailing newline into the password. `stringData` takes plain text, `data` takes base64.
+- **Rotation is coordinated:** `JWT_SECRET` is read by `identity`, `booking` and `flight`, so restart them together and expect old login tokens to stop working. `POSTGRES_PASSWORD` is read by Postgres only when it initialises an empty data directory, so changing the Secret alone breaks every `DATABASE_URL`.
+
+:::caution[Unverified]
+The mount-demo timing and output follow kubelet defaults (sync period plus cache TTL, usually under a minute) and were not captured from a recorded run.
+:::
+
 ## Quick troubleshooting & common traps
 
 | Symptom | Root cause | Diagnostic / Fix |

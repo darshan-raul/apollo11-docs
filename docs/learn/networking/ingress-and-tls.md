@@ -11,7 +11,7 @@ description: "Deploy Stage 2 Substage 3 (Traefik v3 Ingress + TLS), route by Hos
 - Understand how **SNI (Server Name Indication)** inside TLS `ClientHello` lets one `IP:443` serve multiple hostnames—and compare **TLS Termination** vs. **TLS Passthrough**.
 - Deploy Substage 3 (`Traefik v3` + `Ingress`) to replace five separate `NodePort`s with **one front door** routing by `Host` header.
 - Separate an **`Ingress`** (routing rules), **`IngressClass`**, and an **Ingress controller** (the actual proxy Pod).
-- Test HTTP routing and HTTPS TLS termination live, and read Traefik's `404` accurately (it can mean "no rule" or "no ready endpoints").
+- Test HTTP routing and HTTPS TLS termination live, see SNI choose a certificate with `openssl s_client`, and read Traefik's `404` accurately (it can mean either "no rule matched" or "no ready endpoints").
 :::
 
 With `NodePort`, every service needed its own port (`30080`–`30084`) and spoke plain unencrypted HTTP. An **Ingress controller** solves both: one reverse proxy Pod listens on shared ports, reads each request's `Host` header (`flight.apollo.local`), decrypts TLS centrally, and forwards plain HTTP to ready backend Pods. Stage 2 uses **Traefik v3.1** as its Ingress controller (not `ingress-nginx`).
@@ -100,8 +100,30 @@ nonexistent  404
 Look at what a Traefik `404` tells you when debugging. Traefik itself replied and contacted no backend, for one of two reasons:
 - **No rule matched** the host, as with `Host: nonexistent.apollo.local`, or the Ingress has another `ingressClassName`.
 - **The rule's Service has zero ready endpoints.** Traefik's Kubernetes Ingress provider drops such backends by default (`allowEmptyServices: false` in Traefik v3.1), so the host looks unknown.
+- **Traefik logs:** a missing Secret or Service shows up as a `level=error` line naming the Ingress; the `Ingress` object has no status field to tell you.
 
-Traefik returns `503` for an empty backend only when started with `--providers.kubernetesingress.allowEmptyServices=true`. Stage 2's DaemonSet (`01-traefik-daemonset.yaml`) does not set it. So when a host that has an Ingress returns `404`, check the backend's `EndpointSlice` before the Ingress. [Operate the edge, Task 3](../../operate/ingress-and-gateway#task-3-why-traefik-says-404-not-503-for-a-backend-with-no-pods-and-how-to-change-it) shows both behaviours. Envoy Gateway in Substage 5 separates the cases: `404` for no route, `503` for no ready endpoints.
+Traefik returns `503` for an empty backend only when started with `--providers.kubernetesingress.allowEmptyServices=true`. Stage 2's DaemonSet (`01-traefik-daemonset.yaml`) does not set it. So when a host that has an Ingress returns `404`, check the backend's `EndpointSlice` before the Ingress. [Operate the edge, Task 3](../../operate/ingress-and-gateway.md#task-3-why-traefik-says-404-not-503-for-a-backend-with-no-pods-and-how-to-change-it) shows both behaviours. Envoy Gateway in Substage 5 ([Gateway API](./gateway-api)) separates the cases: `404` for no route, `500` for an unresolved backend, `503` for no ready endpoints.
+
+### See SNI pick the certificate
+
+`curl` hides the handshake. `openssl s_client` shows which certificate the proxy presents for a given SNI name:
+
+```bash
+openssl s_client -connect 127.0.0.1:30443 -servername identity.apollo.local </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -ext subjectAltName
+openssl s_client -connect 127.0.0.1:30443 </dev/null 2>/dev/null | openssl x509 -noout -subject   # no SNI sent
+```
+
+```text
+subject=CN = *.apollo.local
+issuer=CN = *.apollo.local
+X509v3 Subject Alternative Name:
+    DNS:*.apollo.local, DNS:apollo.local
+```
+
+- `-servername` sets the SNI. With an SNI matching an Ingress `tls.hosts` entry, Traefik serves `apollo-tls-secret`. Without SNI (second command) Traefik may fall back to its default certificate; compare the subjects. *(Unverified: the no-SNI result depends on Traefik's default-certificate selection.)*
+- Self-signed means subject equals issuer. That is why clients need `--cacert` with this exact certificate.
+- The same commands work against the Envoy Gateway in Substage 5: `openssl s_client -connect $GW:443 -servername identity.apollo.local`.
 
 ## Inspect the `Ingress` manifest
 
@@ -177,7 +199,7 @@ bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --cont
         "Whether the TLS Secret exists, because HTTP requests on 30080 need it."
       ],
       answer: 0,
-      explanation: "Traefik's 404 covers both 'no rule matched' and 'rule matched but no ready endpoints'. Only with --providers.kubernetesingress.allowEmptyServices=true does the second case return 503."
+      explanation: "Traefik's 404 covers both 'no rule matched' and 'rule matched but no ready endpoints' (default allowEmptyServices=false). Check the EndpointSlice first; only with --providers.kubernetesingress.allowEmptyServices=true does an empty backend return 503."
     },
     {
       question: "Why does Substage 3 create apollo-tls-secret in BOTH apollo-airlines-apps and apollo-airlines-ui?",
@@ -192,6 +214,6 @@ bash stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --cont
   ]}
 />
 
-To add an Ingress for a new host yourself, break the IngressClass, and read Traefik's access log and dashboard, see [Operate the edge: Ingress, Gateway routes and TLS](../../operate/ingress-and-gateway).
+To add an Ingress for a new host yourself, break the `IngressClass`, read Traefik's access log and dashboard, or remove Traefik by hand, see [Operate the edge: Ingress, Gateway routes and TLS](../../operate/ingress-and-gateway.md).
 
 Next: [LoadBalancer Services and MetalLB](./metallb-and-loadbalancer) drops `30080`/`30443` by giving Traefik a real external IP on ports `80` and `443`.

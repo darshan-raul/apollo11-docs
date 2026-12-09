@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage1`, 197/197 verify checks)
 - **Prerequisites:** [Ignition](./ignition) — builds directly on [ReplicaSets](../learn/cluster/replicasets) and [Deployments](../learn/cluster/deployments)
-- **Estimated study time:** 3.5–4.5 hours (6 chapters + Stage 1 walkthrough + Flight Deck tools)
+- **Estimated study time:** 3.5–4.5 hours for the 6 chapters and the Stage 1 walkthrough, plus 3–5 hours for the flight deck tools and break-fix challenges
 - **Architectural shift:** One bare BusyBox Pod → all 10 Apollo Airlines workloads running in the `apollo-airlines` namespace as Deployments, ClusterIP Services, ConfigMaps, Secrets, ServiceAccounts, and bounded init Jobs
 :::
 
@@ -110,7 +110,7 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
-| — | [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) | Optional `kubectl` refresher (selectors, JSONPath, watches, dry-runs) before diving in | 20 min |
+| — | [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) | How `kubectl` works and how to write your own read commands (selectors, JSONPath, watches, debug, dry-runs). Needs Stage 1 running: skim it now, run it after the walkthrough | 60 min |
 | 1 | [Services and readiness](../learn/workloads/services-and-readiness) | Deploy Stage 1, inspect `ClusterIP` Services & `EndpointSlice`s, and prove broken selectors | 20 min |
 | 2 | [ConfigMaps and Secrets](../learn/workloads/configmaps-and-secrets) | Separate runtime URLs from credentials, `$(VAR)` order, and why Pods need a restart | 20 min |
 | 3 | [Namespaces and workload identity](../learn/workloads/workload-identity-and-namespaces) | Namespace boundaries and why Apollo disables default API tokens on all 13 ServiceAccounts | 15 min |
@@ -143,9 +143,10 @@ In this module you will:
 
 Once Stage 1 is running—and **before tearing it down**—try the daily cluster UIs against the live airline:
 
-1. [Contexts and a second cluster](../flight-deck/contexts-and-clusters) — preventing cross-cluster mistakes.
-2. [k9s](../flight-deck/k9s) — fast terminal UI for inspecting Apollo live.
-3. [Headlamp](../flight-deck/headlamp) — visual object-relationship graphs.
+1. [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) — read anything in the cluster with your own commands.
+2. [Contexts and a second cluster](../flight-deck/contexts-and-clusters) — preventing cross-cluster mistakes.
+3. [k9s](../flight-deck/k9s) — fast terminal UI: inspect Apollo live, then operate a sandbox Deployment.
+4. [Headlamp](../flight-deck/headlamp) — graphical UI: relationship map, logs, shell, scale and restart.
 
 ### Operate on your own
 
@@ -156,4 +157,4 @@ The flight deck only inspects. These runbooks make you change and fix things:
 - [Operate kind clusters](../operate/kind-operations.md) — kind configs, port mappings, `kind load`, node logs.
 - [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md) — scale, edit, shell, port-forward and diagnose from the UIs.
 
-**Start reading:** [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) (or jump straight into [Services and readiness](../learn/workloads/services-and-readiness)).
+**Start reading:** [Services and readiness](../learn/workloads/services-and-readiness) to deploy Stage 1 first (the flight deck pages assume it is running), or skim [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero).

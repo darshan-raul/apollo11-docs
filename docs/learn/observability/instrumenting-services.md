@@ -20,6 +20,7 @@ Stage 6 instruments all five Apollo backends (`booking`, `flight`, `search`, `no
 |---|---|---|---|
 | **Metrics** | **Pulled** by Prometheus | `GET /metrics` (`:8080`–`:8084`) | Prometheus scrapes every `30s` |
 | **Traces** | **Pushed** asynchronously by OTel SDK | OTLP gRPC (`otel-collector.apollo-observability.svc.cluster.local:4317`) | OTel Collector → Tempo |
+| *(OTLP metrics)* | *Pushed every `15s` by the Go SDKs' `PeriodicReader`* | *Same Collector endpoint* | *Collector `metrics` pipeline → `debug` exporter only: printed, not stored. Prometheus scraping stays the source of record* |
 | **Logs** | **Written** to `stdout` | Single-line JSON (`timestamp`, `level`, `service`, `request_id`, `trace_id`, `span_id`, `message`) | `kubelet` log API → Alloy DaemonSet → Loki |
 
 ## Pull vs. Push: why Prometheus scrapes `/metrics` (and when Pushgateway fits)
@@ -69,6 +70,38 @@ Notice two crucial engineering choices in those 15 lines:
 Stage 6 separates two IDs that Stage 5 used to overload:
 - **`request_id` (`X-Request-ID`):** Edge/application correlation string logged on every hop.
 - **`trace_id` & `span_id` (OpenTelemetry):** Generated/read by `otelgin.Middleware("booking")` via the W3C **`traceparent`** header (`00-<trace_id>-<span_id>-01`). Whenever `booking` calls `identity`, `flight`, or `notification`, `addTraceparent(req)` injects the active `SpanContext` into outbound HTTP headers so downstream services join the same trace instead of starting disconnected root traces.
+
+## Anatomy of the OpenTelemetry SDK setup
+
+`otelgin.Middleware` only works because `initOTEL` in [`booking/main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage6/code/booking/main.go) registered a global tracer provider first. Each line decides something you will later debug:
+
+```go
+// stages/stage6/code/booking/main.go (trimmed)
+endpoint := getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector:4317")
+res, _ := resource.New(ctx, resource.WithAttributes(semconv.ServiceName(serviceName)))  // -> resource.service.name in TraceQL
+traceExporter, _ := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpoint(endpoint), otlptracegrpc.WithInsecure())
+tp = sdktrace.NewTracerProvider(
+    sdktrace.WithBatcher(traceExporter),        // buffer spans, export in the background
+    sdktrace.WithResource(res),
+    sdktrace.WithSampler(sdktrace.AlwaysSample()), // keep 100% (lab traffic)
+)
+otel.SetTracerProvider(tp)
+otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+    propagation.TraceContext{}, propagation.Baggage{}))                                    // reads/writes traceparent + baggage
+// ...and main() defers tp.Shutdown(ctx) with a 5 s timeout to flush buffered spans on SIGTERM
+```
+
+| Piece | What it decides | Failure you'd see |
+|---|---|---|
+| **Resource** (`service.name`) | The name every span carries. Here the code passes `"booking"`. The chart also sets `OTEL_SERVICE_NAME`, but Go's `resource.New` reads env vars only with `resource.WithFromEnv()`, so the code value wins | `unknown_service:<binary>` in Tempo when no name is set |
+| **Exporter** (OTLP gRPC, insecure) | Where spans go: `OTEL_EXPORTER_OTLP_ENDPOINT`, set by `templates/apps/*.yaml` to the Collector Service | No spans at all. The app keeps serving and logs an export error |
+| **Batcher** (`BatchSpanProcessor`) | Spans queue in memory and leave in batches, off the request path | Spans dropped when the queue fills during a long Collector outage |
+| **Sampler** | Which traces are recorded. `AlwaysSample` = all | With a ratio sampler, "missing" traces are expected |
+| **Propagator** | The header format used between hops | A disconnected trace: a downstream service starts its own root |
+| **Shutdown** | Flushes the batch on exit | The last spans before a Pod stops are lost |
+
+- **Go vs Python:** the Go services instrument by hand: `otelgin` for incoming requests, plus a manual client span in `callService`. `identity` (Python) uses **auto-instrumentation**. In `identity/main.py`, `FastAPIInstrumentor`, `RequestsInstrumentor` and `Psycopg2Instrumentor` patch the libraries, which is why only identity's traces contain database spans.
+- **Adding your own span** follows the same shape as `callService`: `ctx, span := otel.Tracer("booking-service").Start(ctx, "reserve-seat")`, `defer span.End()`, then `span.SetAttributes(attribute.String("flight.id", id))` or `span.AddEvent("seat.reserved")`. A flight ID is fine as a span attribute (one trace) but never as a metric label (one series per value). [Operate the Collector, Loki and Tempo](../../operate/otel-loki-tempo.md#break-and-fix) walks through rebuilding and finding it.
 
 ## Inspect live metrics and JSON logs from `booking`
 

@@ -29,6 +29,14 @@ Written against kind's `kind.x-k8s.io/v1alpha4` config format and the Apollo11 f
 - Stage 1 running on `kind-apollo11` is needed only for Task 3.
 - Record your kind version: `kind version`. Recent kind releases (v0.24+) ship kindnet with NetworkPolicy support; older releases ignore policies.
 
+| Piece | What it is | Where to look |
+|---|---|---|
+| **Node** | One Docker container from `kindest/node` running systemd, containerd and kubelet | `docker ps --filter label=io.x-k8s.kind.cluster=apollo11` |
+| **Node image** | `kindest/node:vX.Y.Z`, which sets the Kubernetes version | `docker inspect apollo11-control-plane --format '{{.Config.Image}}'` |
+| **Image store** | Each node's own containerd store, separate from your host Docker store | `docker exec apollo11-worker crictl images` |
+| **kubeconfig entry** | Context `kind-apollo11` in `~/.kube/config` | `kubectl config get-contexts` |
+| **Port mappings** | Host ports forwarded into the control-plane container at creation (6443, 30080–30084, 30443) | `docker port apollo11-control-plane` |
+
 ## Task 1: Write a two-node cluster config from scratch
 
 Create `/tmp/apollo11-ops.yaml` yourself. The table lists only the fields you need. Check each against `stages/ignition/kind-config.yaml`, which uses the same format.
@@ -107,9 +115,21 @@ Try adding a second `extraPortMappings` entry to `/tmp/apollo11-ops.yaml` and re
 ERROR: failed to create cluster: node(s) already exist for a cluster with the name "apollo11-ops"
 ```
 
-- kind has no "update cluster". Node containers, their port mappings and mounts are fixed when Docker creates them.
+- kind has no "update cluster". Node containers, their port mappings and mounts are fixed when Docker creates them. (If you need a fixed API server port alongside `apollo11`'s `6443`, set `networking.apiServerPort: 6444` in the kind config before creation.)
 - That is why `stages/ignition/kind-config.yaml` maps Stage 2's ports (30080–30084, 30443) on day one.
 - To change them: `kind delete cluster --name apollo11-ops`, edit, create again. Everything inside the cluster is lost.
+
+**Versions and upgrades (`upgrade = recreate`):**
+
+```bash
+kind version                                                   # CLI version
+kubectl version                                                # Server Version = Kubernetes version
+docker inspect apollo11-control-plane --format '{{.Config.Image}}'
+docker exec apollo11-control-plane kubelet --version
+```
+
+- A node's Kubernetes version comes from the `image:` field in the kind config (or the default node image compiled into your `kind` binary if `image:` is omitted).
+- Upgrading Kubernetes in kind means deleting the cluster, changing `image:` (to a `kindest/node` tag built for your `kind` release), recreating the cluster, and re-applying your workloads from Git.
 
 ## Task 3: Load a locally built image
 
@@ -129,8 +149,12 @@ docker exec apollo11-worker crictl images | grep search # :dev1 and :latest
 kubectl -n apollo-airlines rollout status deploy/search # completes; the kubelet retries the pull and finds the image
 ```
 
-- `kind load docker-image` copies the image from your Docker daemon into **every node** of the named cluster (use `--nodes` to choose).
-- The Pod spec says `imagePullPolicy: IfNotPresent`, so the kubelet uses the copy on the node and never contacts a registry.
+- `kind load docker-image` copies the image from your Docker daemon into **every node** of the named cluster (use `--nodes` to choose). Verify every node received it with:
+  ```bash
+  for n in $(kind get nodes --name apollo11); do echo "$n: $(docker exec "$n" crictl images | grep -c apollo11/search)"; done
+  ```
+- A new worker added later does not inherit previously loaded images, and a single-node cluster uses `--name apollo11-dev` (each stage's `build-images.sh` follows your current context unless you pass `CLUSTER=` or `--cluster`).
+- The Pod spec says `imagePullPolicy: IfNotPresent`, so the kubelet uses the copy on the node and never contacts a registry. With `imagePullPolicy: Never`, a missing image fails immediately with `ErrImageNeverPull` instead of trying Docker Hub (`ErrImagePull`).
 
 Now the trap. Rebuild under the **same** tag and load it again:
 
@@ -142,6 +166,12 @@ kubectl -n apollo-airlines get pods -l app=search                 # same Pods, s
 
 - Nothing restarted. The Deployment's Pod template did not change, so there was no rollout. Running containers keep the image they started with.
 - `kubectl rollout restart deploy/search` creates new Pods, which use the new image already on the node. With `:latest` and `imagePullPolicy: Always` the kubelet would try Docker Hub instead and fail.
+- Compare host vs node vs running Pod digests when you suspect a stale image:
+  ```bash
+  docker image inspect apollo11/search:dev1 --format '{{.Id}}'
+  docker exec apollo11-worker crictl inspecti apollo11/search:dev1 | jq -r .status.id
+  kubectl -n apollo-airlines get pod -l app=search -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\n"}'
+  ```
 - Unique tags per build (`dev1`, `dev2`, or a Git SHA, as Stage 5's CI does) avoid both problems.
 
 Restore Stage 1:
@@ -164,6 +194,8 @@ kubectl config use-context kind-apollo11-ops
 kind get nodes --name apollo11-ops
 docker exec apollo11-ops-worker crictl ps                  # containers on that node
 docker exec apollo11-ops-worker systemctl status kubelet --no-pager | head -n 5
+docker exec apollo11-ops-control-plane journalctl -u kubelet --no-pager | tail -20
+kind export kubeconfig --name apollo11-ops                  # restore a lost/overwritten context
 kind export logs /tmp/apollo11-ops-logs --name apollo11-ops
 ls /tmp/apollo11-ops-logs/apollo11-ops-worker/             # kubelet.log, containerd.log, containers/, pods/
 grep -m3 -i 'error' /tmp/apollo11-ops-logs/apollo11-ops-worker/kubelet.log
@@ -171,6 +203,13 @@ grep -m3 -i 'error' /tmp/apollo11-ops-logs/apollo11-ops-worker/kubelet.log
 
 - Use `kind export logs` when the API server is unreachable or a node is `NotReady`. `kubectl logs` needs a working API server and kubelet.
 - `crictl` speaks to containerd directly ([Ignition walkthrough](../ignition.md#node-level-runtime-debugging-with-crictl)).
+- **After a host reboot or Docker restart:** node containers restart under Docker's restart policy, can get new container IPs, and take a few minutes to become `Ready`. If nodes stay `NotReady` or the API server refuses connections, collect logs with `kind export logs` and recreate; for a learning cluster, recreating is faster than repairing.
+
+| You see | Likely cause | First command |
+|---|---|---|
+| `The connection to the server 127.0.0.1:6443 was refused` | Node containers stopped, or Docker restarted | `docker ps -a --filter label=io.x-k8s.kind.cluster=apollo11`; `docker start apollo11-control-plane apollo11-worker apollo11-worker2` |
+| Context `kind-apollo11` missing | `~/.kube/config` overwritten or `KUBECONFIG` points elsewhere | `kind export kubeconfig --name apollo11` |
+| `too many open files` on Linux | inotify limits with 3 nodes | [Ignition troubleshooting](../ignition.md#when-something-looks-wrong) |
 
 ## Task 5: Two clusters, one delete
 
@@ -188,6 +227,23 @@ rm -rf /tmp/apollo11-ops.yaml /tmp/apollo11-ops-logs
 - Always pass `--name` to `kind delete cluster`. Without it kind deletes the cluster named `kind`.
 - Deleting a cluster removes its kubeconfig entries. If it was the current context, `current-context` is left empty and every tool fails until you switch.
 - More on contexts: [Contexts and a second cluster](../flight-deck/contexts-and-clusters.md).
+
+## Break and fix
+
+Run these on `apollo11-ops` before deleting it in Task 5 (or recreate it with `kind create cluster --config /tmp/apollo11-ops.yaml` if you already ran Task 5's cleanup).
+
+1. **Selective node load (`ErrImageNeverPull`).** Tag `busybox:1.36.1` as `apollo11/demo:dev`, run a Pod using `--image-pull-policy=Never` on `apollo11-ops-worker` (`nodeSelector: {disk: ssd}`) to observe `ErrImageNeverPull`, then load the image **only** into `apollo11-ops-worker` and prove `apollo11-ops-control-plane` still does not have it.
+2. **Recover a deleted context.** Run `kubectl config delete-context kind-apollo11-ops`, then restore access without recreating the cluster.
+3. **Broken node evidence.** Stop `apollo11-ops-worker` (`docker stop apollo11-ops-worker`), find the node condition and status in `kubectl`, collect a log bundle with `kind export logs`, and recover the node.
+
+<details>
+<summary>How to check / solutions</summary>
+
+1. Load with `kind load docker-image apollo11/demo:dev --name apollo11-ops --nodes apollo11-ops-worker`, then delete and recreate the Pod. Check: `docker exec apollo11-ops-worker crictl images | grep apollo11/demo` matches while `docker exec apollo11-ops-control-plane crictl images | grep apollo11/demo` does not. Delete the demo Pod when done.
+2. Run `kind export kubeconfig --name apollo11-ops`. Check: `kubectl --context kind-apollo11-ops get nodes`.
+3. After about 40 s `kubectl --context kind-apollo11-ops get nodes` shows `apollo11-ops-worker` as `NotReady`, and `kubectl describe node apollo11-ops-worker` shows `NodeStatusUnknown`. `kind export logs /tmp/ops-broken-logs --name apollo11-ops` captures control-plane logs while the stopped node's section is missing or partial. `docker start apollo11-ops-worker` returns the node to `Ready`. Clean up `/tmp/ops-broken-logs`.
+
+</details>
 
 ## Check yourself
 
@@ -207,4 +263,16 @@ The running Pods still use the image they started with, and the Pod template did
 <summary>A node is `NotReady` and `kubectl logs` hangs. Where do you look?</summary>
 
 `kind export logs` (or `docker exec <node> journalctl -u kubelet`) gives the kubelet and containerd logs straight from the node container.
+</details>
+
+<details>
+<summary>How do you upgrade a kind cluster from one Kubernetes version to another?</summary>
+
+You do not upgrade in place. Change the node `image:` in the kind config, delete the cluster, recreate it, and re-apply your workloads from Git.
+</details>
+
+<details>
+<summary>Why does Apollo's kind config open ports 30080–30084 and 30443 in Ignition, when nothing uses them until Stage 2?</summary>
+
+Port mappings can only be set at creation. Opening them early avoids deleting and recreating the cluster when Stage 2 adds NodePorts and Traefik.
 </details>

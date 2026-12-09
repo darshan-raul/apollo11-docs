@@ -20,14 +20,18 @@ on a local Docker or Kubernetes environment.
 | `k9s` | [Flight deck](../flight-deck/k9s) after Stage 1, then any stage (optional) | Yes (`latest`) |
 | Headlamp desktop app | [Flight deck](../flight-deck/headlamp) after Stage 1, then any stage (optional) | No (not installed by `prep.sh`) |
 | `argocd` | Stages 5–7 GitOps demos | Yes (`latest`) |
+| `gh` (GitHub CLI) | Stage 5 CI inspection and fork pipeline ([Operate GitHub Actions](../operate/github-actions.md)), optional | No (`mise use -g gh` or cli.github.com) |
+| `actionlint` | Linting workflow edits on your fork, optional | No (`mise use -g actionlint`) |
 | `k6` | Stage 7 load testing | Yes (`latest`) |
 | `trivy` | Stage 5/8 vulnerability scanning | Yes (`latest`) |
 | `task`, `k3d`, `minikube` | Task runner and alternative local clusters | Yes (`latest`) |
 | `go`, `promtool`, `shellcheck`, `yq` | Local CI (`test/ci.sh`) and Stage 6 rule fixtures | Yes (pinned: Go `1.27.3`, promtool `3.15.0`, shellcheck `0.11.0`, yq `4.54.1`) |
+| `amtool` | Stage 6 Alertmanager routing tests and silences ([Operate alerting](../operate/alerting.md)), optional | No: the Alertmanager image ships it, so `kubectl -n apollo-observability exec deploy/alertmanager -- amtool …` needs no install |
 | Bash 4+, Python 3 / PyYAML, OpenSSL | Stage 2–7 TLS scripts, Stage 6–7 trace checks, `test/ci.sh` | No (OS package manager) |
 | `awscli`, `terraform` | Optional AWS/EKS track (`stages/eks`) | On demand (`mise use -g awscli terraform`) |
 | Node 20+ / npm | Running this docs site only | No |
 
+- `k6` is resolved from `Apollo11/mise.toml`, so run it from inside the `Apollo11` directory (outside it the mise shim reports "No version is set for shim: k6"). Check with `k6 version`; the course pages were checked against `v2.3.0`.
 - Windows: use WSL2 consistently.
 - macOS includes Bash 3.2, which cannot run the trace verifier's `mapfile`. Install Bash 4+ with your package manager and check `bash --version` before Stage 6. `prep.sh` does not install Bash, Python, or OpenSSL.
 
@@ -43,7 +47,8 @@ Resource requirements scale across the stages (see `Apollo11/README.md`):
 | Stage 6 | `kind-apollo11` or `kind-apollo11-dev` | 8 GB / 16 GB | 4 / 6 cores (quiet host) | `dev` supported; pass `--without-observability` to cut from 18+ pods to the 10-pod baseline |
 | Stage 7 | 3-node `kind-apollo11` | 8 GB / 16 GB (`>= 4 GiB` free headroom) | 4 / 6 cores (quiet host) | **Partial**: `--env dev` runs on 1 node (`--with-vpa` adds `Off`-mode VPA), but `scaling-lab.sh` and `DoNotSchedule` spread need `>= 2` workers |
 
-- Keep ~20 GB free disk for container images, kind nodes, and build caches.
+- **Docker Desktop (macOS/Windows):** kind nodes run inside the Docker Desktop VM, so the VM's memory, CPU and disk limits (**Settings → Resources**), not the host's totals, are the real ceiling. Raise them to at least the "Rec" column above.
+- Keep ~20 GB free disk for container images, kind nodes, and build caches. `docker system df` shows what is using it; see [Reclaim disk without losing data](../operate/docker-and-compose.md#task-12-reclaim-disk-without-losing-data).
 - For Stages 6–7, use a quiet host and avoid concurrent `docker build` jobs during load measurements (host load above 30 caused startup timeouts on a 6-core / 16 GB test host).
 
 ## Prepare the verified workspace
@@ -98,6 +103,7 @@ k9s version
 
 `prep.sh` installs `mise`, activates it in your shell profile, and installs the tools from `mise.toml` into your global `mise` configuration:
 - **12 CLI tools follow `"latest"`:** `kubectl`, `kind`, `helm`, `jq`, `kustomize`, `k9s`, `argocd`, `k6`, `trivy`, `task`, `k3d`, and `minikube`. Record actual versions with your results (`k9s version`, `kubectl version --client`).
+- **Helm major version:** the course assumes **Helm 4** (`helm version` prints `v4.x`; CI pins `v4.3.1`). On Helm 3, use `--atomic` instead of `--rollback-on-failure`, expect client-side apply instead of server-side apply conflicts, and do not regenerate `overlays/base/generated.yaml` (Helm 3 emits different whitespace and `test/generated.py --check` fails).
 - **4 CI and validation tools are pinned in `mise.toml`:** `go = "1.27.3"`, `promtool = "3.15.0"`, `shellcheck = "0.11.0"`, and `yq = "4.54.1"`. *(Hosted GitHub Actions CI in `.github/workflows/main.yml` additionally pins `Helm v4.3.1`, `kubectl v1.37.1`, and `Trivy v0.75.0` per `docs/ci-images.md`.)*
 - **Not managed by `mise.toml`:** Docker Engine / Docker Desktop (must be installed separately), Python 3 / PyYAML, Bash 4+, and OpenSSL. AWS CLI and Terraform are optional and installed on demand (`mise use -g awscli terraform`).
 
@@ -159,15 +165,22 @@ When recording a Break/Recover experiment or fault drill, copy `learner-work/EVI
 
 ```bash
 kind get clusters
+k3d cluster list 2>/dev/null; minikube profile list 2>/dev/null || true
 kubectl config current-context
 docker ps
+# Launchpad ports (3000, 8080-8084)
 docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(3000|808[0-4])->' || true
-ss -ltn | grep -E ':(3000|808[0-4])\s' || true          # Linux: any listener, Docker or not
+ss -ltn 2>/dev/null | grep -E ':(3000|808[0-4])\s' || true          # Linux: any listener, Docker or not
 # macOS: lsof -nP -iTCP -sTCP:LISTEN | grep -E ':(3000|808[0-4]) ' || true
+
+# kind ports: API server 6443, NodePorts 30080-30084 and 30443 (stages/ignition/kind-config.yaml)
+docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(6443|3008[0-4]|30443)->' || true
+ss -ltn 2>/dev/null | grep -E ':(6443|3008[0-4]|30443)\b' || true    # macOS: lsof -iTCP:6443 -sTCP:LISTEN
 ```
 
 - No clusters listed is fine. An old `apollo11` cluster: inspect it or delete it deliberately.
-- The last two commands print nothing: Launchpad ports are free. The `docker ps` line finds containers. The `ss`/`lsof` line also finds host processes, such as a local dev server on 3000 or a Java app on 8080. Identify the holder (`ss -ltnp 'sport = :8080'` or `lsof -nP -iTCP:8080 -sTCP:LISTEN`) before stopping it.
+- Any other kind, k3d or minikube cluster (both are installed by `mise.toml`) can hold 6443 or the NodePorts and make `kind create cluster` fail with `port is already allocated`. Stop or delete it first, or note it so you recognise the error.
+- Port commands print nothing: the Launchpad and kind ports are free. Output means something holds them: the `docker ps` lines find containers, and `ss`/`lsof` also find host processes such as a local dev server on 3000 or a Java app on 8080. Identify the holder (`ss -ltnp 'sport = :8080'`, `lsof -nP -iTCP:8080 -sTCP:LISTEN`, or an existing `apollo11` cluster holding kind ports) before stopping it. See [Operate kind clusters: Break and fix](../operate/kind-operations.md#break-and-fix).
 - `apply` success = API accepted the objects. It says nothing about scheduling, endpoints, telemetry, or bookings.
 
 ## Order of stages

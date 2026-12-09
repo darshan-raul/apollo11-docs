@@ -52,6 +52,15 @@ Run the same validation locally before any push:
 bash test/ci.sh      # prints the tool versions, then runs generated.py --check, lint, renders, validate.sh, go test, shellcheck
 ```
 
+**Which event does what** (note that `build` tags local images `sha-<40-char>`, while `publish` pushes `sha-<7-char>`):
+
+| Event | `lint` | `build` + Trivy | Artifacts | `publish` | Tags pushed |
+|---|---|---|---|---|---|
+| PR into `main` (also from forks) | yes | yes | no | skipped | none |
+| Push to `main` | yes | yes | yes | yes | `sha-<short>`, `latest` |
+| Push tag `v1.0.0` | yes | yes | yes | yes | `sha-<short>`, `v1.0.0` |
+| `workflow_dispatch` on `main` | yes | yes | no (`event_name` is not `push`) | skipped | none |
+
 ## Task 2: Run the pipeline in your fork, and fix the first failure
 
 ```bash
@@ -97,7 +106,26 @@ docker buildx imagetools inspect ghcr.io/<you-lowercase>/apollo11/stage5/booking
 ```
 
 - Both tags point at one digest. The image is single-platform (the build loads it into the runner's Docker for scanning, then pushes), so you see one manifest, not a multi-arch index.
-- On GitHub, open **your profile → Packages → apollo11/stage5/booking** and check its visibility. If it is private, anonymous pulls fail (`docker logout ghcr.io && docker pull …` gives `unauthorized`), and so would a kind node. The Stage 5 chart has an `imagePullSecrets` value, but no template uses it yet, so for kind either make the package public or keep using the locally built `apollo11/*` images.
+- On GitHub, open **your profile → Packages → apollo11/stage5/booking** and check its visibility. If it is private, anonymous pulls fail (`docker logout ghcr.io && docker pull …` gives `unauthorized`). The Stage 5 chart has an `imagePullSecrets` value, but no template uses it yet, so for kind either make the package public, keep using locally built `apollo11/*` images, or create a pull secret and attach it to the `default` ServiceAccount in both namespaces (lost on namespace teardown):
+
+```bash
+kubectl create secret docker-registry ghcr-pull -n apollo-airlines-dev-apps \
+  --docker-server=ghcr.io --docker-username=<you> --docker-password="$GHCR_READ_TOKEN"   # PAT with read:packages
+kubectl patch serviceaccount default -n apollo-airlines-dev-apps \
+  -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+# Repeat for apollo-airlines-dev-ui, then point Argo CD at your fork's GHCR path:
+bash stages/stage5/argocd/scripts/bootstrap.sh \
+  --repo-url https://github.com/<you>/Apollo11.git --revision main \
+  --image-repository ghcr.io/<you-lowercase>/apollo11/stage5 --sync
+```
+
+Useful `gh` run controls:
+
+```bash
+gh workflow run main.yml -R <you>/Apollo11 --ref main           # trigger workflow_dispatch manually
+gh run rerun <run-id> -R <you>/Apollo11 --failed                 # rerun only failed jobs and their dependents
+gh run download <run-id> -R <you>/Apollo11 -n image-stage5-booking   # fetch scanned tarball (1-day retention)
+```
 
 Cut a release tag and see the extra tag appear:
 
@@ -129,10 +157,23 @@ git commit -am "regenerate kustomize base" && git push fork ci-lab:main
 | Failed job / step | Read | Usual fix |
 |---|---|---|
 | `lint` → `Validate all maintained charts…` | `--log-failed`: the first `Error:` or `is stale` | Fix the chart/overlay; run `python3 test/generated.py` with Helm 4 |
-| `build` → `Scan image with Trivy` | The table of CVEs, `Total: N (HIGH: …, CRITICAL: …)` | Bump the base image or dependency; check locally with `trivy image --severity CRITICAL,HIGH --ignore-unfixed` |
+| `build` → `Build image` | Dockerfile or `go build` error | Reproduce locally: `bash stages/stage5/scripts/build-images.sh --skip-load` |
+| `build` → `Scan image with Trivy` | The table of CVEs, `Total: N (HIGH: …, CRITICAL: …)` | Bump the base image or dependency; check locally with `trivy image --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 apollo11/booking:latest` |
 | `publish` → `Log in to GHCR` / `Publish…` | `denied`, `403` | `IMAGE_PREFIX` owner, `permissions: packages: write`, package access settings |
+| `publish` → `Download artifact` | Fails on a rerun the next day | Artifacts use `retention-days: 1`; rerun the full workflow instead of `--failed` |
+| Frontend calls wrong API URL | `VITE_*` baked at build time from `values.yaml` `viteUrls` | Update `viteUrls`, rebuild and republish `frontend` |
 | Whole run missing | Actions disabled in the fork, or the push did not match `on:` | Enable Actions; push to `main` or a `v*` tag, or use **Run workflow** |
-| `publish` jobs skipped | The event was a PR or a non-main branch | Expected: only `main` and tags publish |
+| `publish` jobs skipped | The event was a PR, non-main branch, or `workflow_dispatch` | Expected: only `push` to `main` and `v*` tags publish |
+
+An abridged Trivy CVE failure looks like this (illustrative):
+
+```text
+Build stage5 booking  Scan image with Trivy  Total: 1 (HIGH: 1, CRITICAL: 0)
+Build stage5 booking  Scan image with Trivy  │ libcrypto3 │ CVE-2026-XXXX │ HIGH │ fixed │ 3.5.1-r0 │ 3.5.2-r0 │
+Build stage5 booking  Scan image with Trivy  ##[error]Process completed with exit code 1.
+```
+
+Because `fixed` (`3.5.2-r0`) exists, `ignore-unfixed: true` does not skip it: rebuild if the Dockerfile upgrades OS packages (`apk upgrade --no-cache`), or bump the base image.
 
 ## Task 5: Change the workflow
 
@@ -143,13 +184,50 @@ Acceptance: push twice within a minute. `gh run list -R <you>/Apollo11 --limit 2
 <details>
 <summary>One working answer</summary>
 
-At the top level of `main.yml`, beside `env:`:
+At the top level of `main.yml`, beside `env:` (use `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` if you do not want pushes to `main` cancelled mid-publish):
 
 ```yaml
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 ```
+</details>
+
+### Additional workflow challenges (on your fork)
+
+<details>
+<summary>Challenge 1: Predict which jobs run for a single-file PR in <code>stages/stage6/</code></summary>
+
+`lint` (1) and all 18 `build` jobs run (`main.yml` has no path filters, so stages 5 and 7 also build and run Trivy). No artifacts are uploaded, `publish` is skipped, and no tags are pushed.
+
+</details>
+
+<details>
+<summary>Challenge 2: Add a manual single-stage <code>workflow_dispatch</code> input</summary>
+
+Add `inputs: {stage: {type: choice, options: ['5','6','7'], required: false}}` under `workflow_dispatch:` and set `stage: ${{ fromJSON(inputs.stage && format('[{0}]', inputs.stage) || '[5,6,7]') }}` in the build matrix. Lint locally with `actionlint`, then verify `gh workflow run main.yml -f stage=5` runs 6 `build` jobs while PRs still build all three stages.
+
+</details>
+
+<details>
+<summary>Challenge 3: Enforce least-privilege <code>GITHUB_TOKEN</code> permissions</summary>
+
+Add `permissions: {contents: read}` at the top level of `main.yml`. Job-level `permissions:` on `publish` replaces it for that job, so `packages: write` keeps working while `lint` and `build` drop default write permissions.
+
+</details>
+
+<details>
+<summary>Challenge 4: Trace a deployed Pod back to its Git commit and CI run</summary>
+
+Read the running digest with `kubectl get pod -n <ns> -l app=booking -o jsonpath='{.items[0].status.containerStatuses[0].imageID}'`. With a `sha-<short>` tag, `git show <short>` gives the full commit SHA and `gh run list --commit <full-sha>` locates the CI run that scanned it (unlike `:latest`, which cannot be traced reliably).
+
+</details>
+
+<details>
+<summary>Challenge 5: Pin <code>actions/checkout@v4</code> by commit SHA</summary>
+
+Resolve the tag to a commit SHA (`gh api repos/actions/checkout/git/ref/tags/v4 --jq .object.sha`, dereferencing once more via `/git/tags/<sha>` if the object type is `tag`) and write `uses: actions/checkout@<40-char-sha> # v4` just like `trivy-action`.
+
 </details>
 
 ## Clean up
@@ -182,3 +260,5 @@ So the bytes pushed to GHCR are exactly the bytes Trivy scanned in `build`.
 
 No. The Application still says `image.tag=latest`, so nothing in Git or the Application spec changed. Promote by changing the tag (for example to `sha-<commit>`).
 </details>
+
+Related: [CI and image delivery](../learn/delivery/ci-and-image-delivery.md) · [Operate Argo CD](./argocd.md) · [Operate Helm](./helm.md)

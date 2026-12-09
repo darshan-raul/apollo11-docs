@@ -148,28 +148,45 @@ kubectl get cm coredns -n kube-system -o yaml
 kubectl logs -n kube-system -l k8s-app=kube-dns --tail=30
 ```
 
-When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-airlines-ui` to trace `dig +search`, `SRV` records, direct `@10.96.0.10` queries, and `ndots:5` query expansion:
+When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-airlines-ui` to run `dig +search`, `SRV` lookups and direct `@10.96.0.10` queries:
 
 ```bash
 kubectl run dns-debug --rm -it --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -n apollo-airlines-ui -- sh -c '
   dig +search +noall +answer identity.apollo-airlines-apps
   dig @10.96.0.10 SRV _dns._udp.kube-dns.kube-system.svc.cluster.local +noall +answer
   dig +search +noall +answer example.com
+  dig @10.96.0.10 example.com. +noall +answer
 '
 ```
 
 ```text
 identity.apollo-airlines-apps.svc.cluster.local. 30 IN A 10.96.x.y
 _dns._udp.kube-dns.kube-system.svc.cluster.local. 30 IN SRV 0 100 53 kube-dns.kube-system.svc.cluster.local.
-example.com.  ...  IN A  <public address>      # empty if the kind node has no upstream DNS
+example.com.  30 IN A  <public address>             # empty if the kind node has no upstream DNS; trailing dot skips search list
 ```
 
-- The `SRV` answer confirms port `53` on `kube-dns`.
-- `dig` prints only the **final** answer. The three `NXDOMAIN` queries that `ndots:5` causes for `example.com` (one per search suffix) happen first but are not shown. To see them, turn on CoreDNS query logging ([Operate MetalLB, CoreDNS and Services, Task 5](../../operate/load-balancer-dns-and-services#task-5-edit-the-corefile-safely-query-logging)).
+- The `SRV` answer confirms port `53` on `kube-dns`: the record carries the port, an `A` record does not.
+- `dig` prints only the **final** answer, so it cannot show the three `NXDOMAIN` search queries that `ndots:5` causes for `example.com` (one per search suffix) before trying the root zone. To watch the walk, turn on CoreDNS query logging (add the `log` plugin to the Corefile) and run `nslookup example.com` from `curl-client`: the CoreDNS log shows `example.com.apollo-airlines-ui.svc.cluster.local.`, `example.com.svc.cluster.local.` and `example.com.cluster.local.` answered `NXDOMAIN` before `example.com.` succeeds ([Operate MetalLB, CoreDNS and Services, Task 5](../../operate/load-balancer-dns-and-services.md#task-5-edit-the-corefile-safely-query-logging)).
+- `example.com` needs internet access from the kind nodes, because CoreDNS forwards non-cluster names to the node's resolver.
 
 :::caution[Unverified]
 The `dig` output above is the expected shape, not a recorded run.
 :::
+
+### Read the Corefile
+
+CoreDNS does exactly what the `Corefile` in ConfigMap `coredns` says. In kind's default, the lines that matter for Apollo are:
+
+| Corefile line | What it does | Failure it explains |
+|---|---|---|
+| `kubernetes cluster.local in-addr.arpa ip6.arpa` | Answers `*.svc.cluster.local` names from Services and EndpointSlices via the API | Cluster names fail if CoreDNS cannot reach the API server |
+| `forward . /etc/resolv.conf` | Sends every other name to the node's resolver | External names fail while cluster names work (node DNS or internet problem) |
+| `cache 30` | Caches answers for 30 s | A just-changed record can be stale for up to 30 s |
+| `reload` | Re-reads the Corefile when the ConfigMap changes (no restart) | Edits take about a minute to apply |
+| `errors`, `log` (not on by default) | Error logging; `log` adds one line per query | Without `log`, the search walk is invisible |
+| `health`, `ready` | Liveness and readiness endpoints for the CoreDNS Pods | — |
+
+If every name fails, check that `kube-dns` has ready endpoints before reading any config: `kubectl get endpointslice -n kube-system -l kubernetes.io/service-name=kube-dns`. A DNS triage table ([Task 4](../../operate/load-balancer-dns-and-services.md#task-4-coredns-outage-vs-wrong-name)) and a full debug-Pod kit (`netshoot`, `kubectl debug`, `tcpdump` on port 53) are in [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services.md#test-from-the-right-place).
 
 To lower `ndots` or override DNS settings on a workload Pod, combine `dnsPolicy` and `dnsConfig`:
 
@@ -250,6 +267,6 @@ spec:
 
 **The wall Substage 1 hits:** `ClusterIP` addresses (`10.96.x.x`) exist only inside the cluster—your laptop still cannot reach Apollo without `kubectl port-forward`.
 
-To tell a CoreDNS outage from a wrong name, and to edit the Corefile with a rollback, see [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services).
+To tell a CoreDNS outage from a wrong name, and to edit the Corefile with a rollback, see [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services.md).
 
 Next: [NodePort and host port mapping](./nodeport) opens our first external door out of the cluster.

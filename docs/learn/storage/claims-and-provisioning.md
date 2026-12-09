@@ -78,6 +78,11 @@ pg-data-identity-db-0  Bound     pvc-4a1c...                                1Gi 
 
 *(Notice `pg-backups` starts `Pending` until a `pg-backup` Job Pod schedules—see `WaitForFirstConsumer` below.)*
 
+Two columns of `kubectl get sc` matter later:
+
+- **`ALLOWVOLUMEEXPANSION false`:** you cannot grow these claims. A `kubectl patch pvc … storage: 2Gi` is refused with `only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize`. Classes backed by CSI block drivers usually allow it.
+- **`CAPACITY 1Gi` is a request, not a quota, on local-path.** The provisioner creates a plain directory, so the database can grow until the node's filesystem is full, and `df` inside the Pod shows the node's disk. See [Capacity on `local-path`](../../operate/postgres-and-pvcs.md#capacity-on-local-path-and-disk-full-symptoms) in the operate guide for how to measure real usage.
+
 ## Authoring a standalone PVC (`pg-backups`)
 
 StatefulSets stamp out claims via `volumeClaimTemplates`, whereas a Deployment or CronJob mounts a standalone `PersistentVolumeClaim` (like [`stages/stage3/k8s/jobs/pg-backup-cronjob.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage3/k8s/jobs/pg-backup-cronjob.yaml)):
@@ -112,7 +117,7 @@ To practise this table on throw-away claims (a claim with a missing class, and a
 <StorageBindingViz />
 
 1. **`WaitForFirstConsumer` prevents stranded volumes:** Inspect `standard` with `kubectl get sc standard -o yaml` and notice `volumeBindingMode: WaitForFirstConsumer`. Instead of creating a PV on a random node the instant a PVC appears, Kubernetes **waits until `kube-scheduler` picks a worker node for the Pod**, then creates the PV on *that* node. (A brand-new PVC showing `Pending` before its Pod schedules is completely normal!)
-2. **`ReadWriteOnce` (`RWO`) is node-scoped, not Pod-scoped:** Two Pods on the **same** worker node could technically mount an RWO volume, whereas a Pod cannot use a node-local PV pinned to worker 1 from a **different** worker. For local-path the scheduler refuses it up front (`FailedScheduling … volume node affinity conflict`). Attachable cloud disks such as EBS report `Multi-Attach error` instead, when the volume is still attached to the old node.
+2. **`ReadWriteOnce` (`RWO`) is node-scoped, not Pod-scoped:** Two Pods on the **same** worker node can mount an RWO volume at once, whereas a Pod that needs a node-local PV pinned to worker 1 cannot run on a **different** worker: the scheduler refuses it up front (`FailedScheduling … volume node affinity conflict`) and leaves it `Pending`. (`Multi-Attach error` is the equivalent symptom for attachable block volumes such as EBS, when the disk is still attached to another node.)
 
 *(You will test this live by cordoning `identity-db-0`'s pinned node and watching Kubernetes refuse to move `identity-db-0` to the other worker in Step 7 of the [Stage 3 walkthrough](../../stage-3).)*
 

@@ -44,9 +44,21 @@ bash stages/stage5/scripts/apply.sh --mode kustomize --env dev --skip-build
 kubectl kustomize $O/dev  > /tmp/k-dev.yaml
 kubectl kustomize $O/prod > /tmp/k-prod.yaml
 grep -c '^kind:' /tmp/k-dev.yaml /tmp/k-prod.yaml            # dev 63, prod 65 (two PDBs)
+grep '^kind:' /tmp/k-dev.yaml | sort | uniq -c               # count by object kind
 grep -c '^kind: PodDisruptionBudget' /tmp/k-prod.yaml          # 2
 grep 'image:' /tmp/k-prod.yaml | sort -u | head -3             # ghcr.io/darshan-raul/apollo11/stage5/...:v1.0.0
+diff /tmp/k-dev.yaml /tmp/k-prod.yaml | head -40               # compare two environments
 ```
+
+Inspect a single object from a rendered stream, or check what is live when Kustomize stores no release record:
+
+```bash
+kubectl kustomize $O/prod | python3 -c 'import sys,yaml; [print(yaml.safe_dump(d)) for d in yaml.safe_load_all(sys.stdin) if d and d["kind"]=="Deployment" and d["metadata"]["name"]=="search"]'
+kubectl get deploy -n apollo-airlines-apps -L environment,app.kubernetes.io/managed-by
+kubectl diff -k $O/dev; echo "exit=$?"                         # 0 = matches cluster, 1 = diffs
+```
+
+When editing an overlay locally, diff before and after (`git stash && kubectl kustomize $O/dev > /tmp/before.yaml && git stash pop` then `diff -u /tmp/before.yaml <(kubectl kustomize $O/dev)`) before running `kubectl diff -k`.
 
 What each overlay is allowed to change, from its `kustomization.yaml`:
 
@@ -182,7 +194,8 @@ kubectl get pdb -A | grep apollo || echo "no apollo PDBs"
 | Way to clean up removed objects | Trade-off |
 |---|---|
 | `kubectl delete -f <the removed file>` or `kubectl delete <kind> <name>` | Explicit and safe; you must remember what was removed |
-| `kubectl apply -k <overlay> --prune -l environment=dev` | Deletes labelled objects missing from the new render; a wrong label selector deletes too much |
+| `kubectl apply -k <overlay> --prune -l <overlay-label>` | Deletes labelled objects missing from the new render; never use `app.kubernetes.io/managed-by=kustomize` alone if dev/staging/prod share a namespace (it would prune across environments); add an overlay-specific label first |
+| `KUBECTL_APPLYSET=true kubectl apply -k <overlay> -n <ns> --prune --applyset=<name>` | ApplySet (alpha): tracks membership in a parent Secret and prunes objects removed from the overlay |
 | Argo CD with `prune: true` | Tracks what it applied and deletes what left Git; see [Operate Argo CD](./argocd.md) |
 
 Clean up the lab:
@@ -196,9 +209,9 @@ git status --short stages/stage5/overlays        # empty
 
 Recreate a minimal lab first: `mkdir -p $O/lab && printf 'resources:\n  - ../dev\n' > $O/lab/kustomization.yaml`.
 
-**Drill A: patch matches nothing.**
+**Drill A: patch matches nothing (including `namePrefix`).**
 - A strategic-merge patch *file* whose `metadata.name` is `bookings` fails loudly: `no matches for Id Deployment.v1.apps/bookings...; failed to find unique target for patch`.
-- A `target:` selector that matches nothing (for example `name: bookings`) is **silently skipped**. Always diff the render after adding a patch.
+- A `target:` selector that matches nothing (for example `name: bookings`, or targeting `perf-search` when `namePrefix: perf-` is set) is **silently skipped**, because patches run before `namePrefix`. Always diff the render after adding a patch; target the base name `search` instead.
 
 **Drill B: file outside the load root.** Add `- ../prod/pdb.yaml` to `resources:`.
 
@@ -214,13 +227,98 @@ Fix: reference a directory that has its own `kustomization.yaml` (a base or comp
 | You see | Cause | Fix |
 |---|---|---|
 | `accumulating resources ... no such file or directory` | Wrong relative path in `resources:` | Paths are relative to the `kustomization.yaml` that lists them |
+| `failed to get the patch file from path(...): no such file or directory` | Patch file name typo | Fix `path:` under `patches:` |
 | `is not in or below` | File outside the overlay's load root | Use a base/component directory |
-| `failed to find unique target for patch` | Patch file name/namespace mismatch | Match `kind`, `metadata.name`, `metadata.namespace` |
-| Patch has no effect | `target:` selector matched nothing | `kubectl kustomize ... \| grep` the field |
+| `failed to find unique target for patch` | Patch file name/namespace mismatch | Match `kind`, `metadata.name`, `metadata.namespace` to the base object |
+| Patch has no effect | `target:` selector matched nothing (often post-`namePrefix` name or regex typo) | `kubectl kustomize ... \| grep` the field; target base names |
+| `may not add resource with an already registered id` | Same object listed twice (base + overlay copy) | Keep one copy; edit it with a patch |
 | `spec.selector ... field is immutable` | `commonLabels` or `includeSelectors: true` | Use `labels:` with `includeSelectors: false` |
+| `invalid ownership metadata` / objects flip back | Helm or Argo CD also owns them | One installer at a time (`teardown.sh --mode helm` first) |
 | `no matches for kind "Gateway"` on `apply -k` | CRDs not installed | Run `apply.sh --mode kustomize` once |
+| Overlay renders differently in CI | Kustomize version skew (`kubectl` embedded vs standalone) | Pin one; compare `kubectl version --client` and `kustomize version` |
 
 Finish with `rm -rf $O/lab`.
+
+## Break and fix
+
+Work on `/tmp/apollo-overlays` (`cp -R stages/stage5/overlays /tmp/apollo-overlays`) so the repo stays untouched; clean up with `rm -rf /tmp/apollo-overlays`.
+
+### Build a `perf` environment overlay
+
+Create `/tmp/apollo-overlays/perf` from `../base`: label every object `environment: perf` (`includeSelectors: false`), set `search` to `2` replicas and image tag `sha-abc1234`, and raise `search`'s memory request and limit to `256Mi` (keeping `Guaranteed` QoS) with a strategic-merge patch.
+
+<details>
+<summary>How to check / solution</summary>
+
+```yaml
+# /tmp/apollo-overlays/perf/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../base]
+labels:
+  - pairs: {environment: perf}
+    includeSelectors: false
+replicas:
+  - name: search
+    count: 2
+images:
+  - name: apollo11/search
+    newTag: sha-abc1234
+patches:
+  - path: search-memory.yaml
+```
+
+```yaml
+# /tmp/apollo-overlays/perf/search-memory.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: search, namespace: apollo-airlines-apps}
+spec:
+  template:
+    spec:
+      containers:
+        - name: search
+          resources:
+            requests: {memory: 256Mi}
+            limits: {memory: 256Mi}
+```
+
+Check: render with `kubectl kustomize /tmp/apollo-overlays/perf` and verify `search` has `2` replicas, `apollo11/search:sha-abc1234`, `256Mi` request/limit, `environment: perf`, and unchanged `spec.selector`.
+
+</details>
+
+### Drop one workload with `$patch: delete`
+
+Create an overlay on top of `../dev` that removes the `notification` **Deployment** while keeping its `Service`, `ServiceAccount`, and `HTTPRoute`.
+
+<details>
+<summary>How to check / solution</summary>
+
+Add a `patches:` entry with `$patch: delete`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+  namespace: apollo-airlines-apps
+$patch: delete
+```
+
+Check: `kubectl kustomize /tmp/apollo-overlays/no-notif | grep -B1 -A3 'name: notification$' | grep '^kind'` lists `ServiceAccount`, `Service`, and `HTTPRoute` with no `Deployment`. Live consequence: the `HTTPRoute` points at a `Service` with zero endpoints, so `notification.apollo.local` returns `5xx`.
+
+</details>
+
+### Prove generator-driven rollouts in a scratch namespace
+
+Using the `/tmp/kustomize-lab` overlay from [Kustomize comparison](../learn/delivery/kustomize-comparison.md#generators-patches-and-images-in-action-runnable-lab) (switching namespace to `kust-lab` and image to `registry.k8s.io/pause:3.10`), apply it, change one `configMapGenerator` literal (`LOG_LEVEL=info` → `debug`), and show **before applying** that it triggers a rollout.
+
+<details>
+<summary>How to check / solution</summary>
+
+Run `kubectl diff -k <overlay>` after editing the literal: it shows a new `ConfigMap booking-config-<newhash>` and `configMapRef.name` updating from the old hash to the new one, which changes the Pod template and creates a new ReplicaSet (`kubectl rollout history deploy/booking -n kust-lab` shows revision 2 after `apply -k`, while the old hashed ConfigMap remains until pruned). Clean up with `kubectl delete ns kust-lab`.
+
+</details>
 
 ## Check yourself
 
@@ -247,3 +345,11 @@ When more than one overlay should opt into the same bundle (for example staging 
 
 No. `patches:` run before the label, replica and image transformers, so they see the base's values.
 </details>
+
+<details>
+<summary>Why does <code>kubectl diff -k</code> not warn you about an object you removed from the overlay?</summary>
+
+`kubectl diff -k` compares only objects present in the current render against their live counterparts. An object dropped from the overlay is skipped completely, which is also why `kubectl apply -k` leaves it behind.
+</details>
+
+Related: [Kustomize comparison](../learn/delivery/kustomize-comparison.md) · [Operate Helm](./helm.md) · [Operate Argo CD](./argocd.md)

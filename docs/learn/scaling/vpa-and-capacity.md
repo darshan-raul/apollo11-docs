@@ -36,8 +36,8 @@ Standard VPA splits observation, eviction, and Pod mutation across three control
 
 | Component | Responsibility | In Apollo Stage 7 (`--with-vpa`) |
 |---|---|---|
-| `vpa-recommender` | Reads historical and live resource usage (`metrics-server` / Prometheus) and computes target CPU/memory bounds in `.status.recommendation`. | Deployed and active |
-| `vpa-updater` | Watches running Pods and evicts Pods whose current `requests` drift outside bounds (active only under `updateMode: "Auto"` or `"Recreate"`). | Deployed, idle under `updateMode: "Off"` |
+| `vpa-recommender` | Reads live usage from `metrics.k8s.io` (metrics-server) plus OOM events, keeps a decaying usage histogram (it can also be pointed at Prometheus history with `--storage=prometheus`, which Apollo's bundle does not set), and writes target CPU/memory bounds to `.status.recommendation`. | Deployed and active (VPA `1.7.0`) |
+| `vpa-updater` | Watches running Pods and evicts (or, with `InPlaceOrRecreate`/`InPlace`, resizes) Pods whose current `requests` drift outside bounds. Idle under `Off` and `Initial`. | Deployed, idle under `updateMode: "Off"` |
 | `vpa-admission-controller` | Mutating admission webhook that patches `requests`/`limits` on new Pods at creation time. | **Omitted** (avoids webhook TLS certificate complexity since `Off` mode never mutates Pods) |
 
 ## Hands-on: Inspect `search-vpa` (and enable it on `dev` with `--with-vpa`)
@@ -70,6 +70,23 @@ The recommender runs about once a minute and needs usage samples, so generate so
 bash stages/stage7/scripts/apply.sh --env dev --skip-build      # without --with-vpa: Helm deletes search-vpa
 ```
 
+### Reading a recommendation
+
+```text
+  Conditions:
+    Status:  True
+    Type:    RecommendationProvided
+  Recommendation:
+    Container Recommendations:
+      Container Name:  search
+      Lower Bound:     Cpu: 50m    Memory: 64Mi
+      Target:          Cpu: 63m    Memory: 64Mi
+      Uncapped Target: Cpu: 63m    Memory: 37Mi
+      Upper Bound:     Cpu: 1      Memory: 512Mi
+```
+
+*(Illustrative, in VPA 1.7.0's `describe` format, not a capture.)* Read it as: "set the request to about 63m CPU; memory wants 37Mi but `minAllowed` lifts it to 64Mi; confidence is still low" (the upper bound sits at `maxAllowed`). Bounds start wide and narrow as the recommender's history fills, so treat advice from minutes of lab traffic as a direction, not a number. The worked change, with its HPA consequences, and a capacity worksheet built from a real Stage 7 run are in [Operate: HPA and VPA](../../operate/hpa-and-vpa.md#task-9-read-a-vpa-recommendation-and-act-on-it) (and [Task 11](../../operate/hpa-and-vpa.md#task-11-work-a-capacity-worksheet-from-real-measurements)).
+
 ### How `requests == limits` (`Guaranteed` QoS) interacts with VPA
 
 Stage 7 sets `requests` and `limits` identically from `tiers` in `values.yaml` (`Guaranteed` QoS — for example `100m / 128Mi` on `search`). A tier change therefore moves **both `requests` and `limits`** together.
@@ -86,7 +103,7 @@ Tiers are shared, and that limits how you can apply advice:
 - Editing `tiers.default` to match `search-vpa`'s target resizes `flight` as well.
 - `values.schema.json` only accepts these tier names (plus `edge`), so you cannot add a `search` tier through values alone.
 - For a search-only test, change the Deployment out of band (`kubectl set resources`), measure, and let the next `helm upgrade` revert it. The lasting fix is a per-service override in the chart. [Operate: HPA and VPA, Task 9](../../operate/hpa-and-vpa.md#task-9-read-a-vpa-recommendation-and-act-on-it) walks through it.
-- Any change to the CPU request also moves the HPA's trigger point. At 70m, the 70% target fires at about 49m per Pod instead of 70m.
+- Any change to the CPU request also moves the HPA's trigger point. Lowering the CPU request raises HPA utilization for the same load, so expect more replicas afterwards (at 70m, the 70% target fires at about 49m per Pod instead of 70m).
 
 By contrast, if someone switches a VPA to `updateMode: "Auto"` on a cluster with the admission controller, VPA scales `limits` proportionally with `requests` to preserve the original `limit/request` ratio (avoiding `requests > limits` validation errors)—unless `controlledValues: RequestsOnly` is set in `containerPolicies`, which locks `limits` at the Pod spec value while adjusting only `requests`.
 
@@ -100,6 +117,7 @@ When you are ready to run the 14-minute normal-policy Gateway load curve (`stage
 1. **`lowerBound` / `target` / `uncappedTarget` / `upperBound`:** In `kubectl describe vpa search-vpa -n apollo-airlines-apps` (on `staging`/`prod`), `target` is the steady-state `requests` candidate clamped inside `[minAllowed, maxAllowed]`. `uncappedTarget` shows what VPA would pick without the `minAllowed`/`maxAllowed` clamp (container limits play no part). If it differs from `target`, your resource policy is cutting the advice. `lowerBound` and `upperBound` form a confidence range that is wide with little history and narrows as samples accumulate; an `upperBound` sitting at `maxAllowed` usually means "not enough data yet".
 2. **Safe VPA + HPA pairing:** If you ever wanted VPA to auto-tune *memory* only while HPA scales on *CPU* (or custom request-rate metrics), keeping `controlledResources: ["memory"]` separates the two feedback loops.
 3. **Node headroom check:** Always size cluster node count so the total cluster can still run critical `maxReplicas` even when one worker node is cordoned or draining during maintenance.
+4. **Capacity in one line:** from a measured cost per request (the 2026-10-22 Stage 7 run: about 0.9m CPU per req/s on the cached path), per-Pod throughput at target = request × target ÷ cost = 100m × 0.7 ÷ 0.9m ≈ 78 req/s, and replicas = ceil(load ÷ 78). For 200 req/s that gives 3, which is what the run reached.
 
 </details>
 

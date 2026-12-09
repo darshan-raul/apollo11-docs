@@ -56,6 +56,7 @@ Stage 7 fixes these in a fixed order: **measure first, then cache, then scale ou
 | `k6/search.js`, `k6/README.md` | The search benchmark and its procedure | New |
 | `scripts/apply.sh` | Installs metrics-server (and VPA outside dev) before the chart | Extends Stage 6's |
 | `scripts/scaling-lab.sh` | Real load → HPA scale-out across workers → scale-in, then restores everything | New |
+| `scripts/fault-drill.sh` | Five blind metrics-server / HPA / cache faults with `--inject`, `--verify`, `--restore` (added after the course pin; not yet run live) | New (post-pin) |
 | `../../learner-work/stage7/` | Author-Before-Bootstrap `search-hpa.yaml` (`autoscaling/v2`) lab | Offline authoring practice before bootstrapping |
 | — | `signals-lab.sh`, `select-signals.py` | Removed (`observability-lab.sh` replaces them; `slo-lab.sh` remains) |
 
@@ -150,11 +151,12 @@ const ROUTES = [['BOM','SIN'], ['SIN','BOM'], ['DEL','DXB'], ['DXB','DEL'], ['BO
 scenarios: { search: { executor: 'constant-arrival-rate', rate: 50, timeUnit: '1s', duration: '2m' } },
 thresholds: {
   checks: ['rate==1'],                    // every response must contain real flights
-  http_req_duration: ['p(95)<200'],       // lab acceptance criteria, not an SLO
+  http_req_duration: ['p(95)<200'],       // lab acceptance criteria, not an SLO (post-pin: scoped to {scenario:search})
   dropped_iterations: ['count==0'],       // k6 itself must keep up
   cache_hit_rate: EXPECT_CACHE === 'off' ? ['rate==0'] : ['rate>0.9'],
 },
-// setup() warms the six keys first; that traffic is not measured
+// setup() warms the six keys first: not counted as iterations, but its 6 requests
+// still emit http_req_* samples (the post-pin script scopes thresholds to {scenario:search})
 ```
 
 - **What a fair comparison needs:** same image, date, routes, request rate and replica count. Only `CACHE_ENABLED` changes. That is why the HPA is paused: if replicas also changed, you couldn't tell which change helped.
@@ -174,7 +176,9 @@ PF_PID=$!; sleep 2
 BASE_URL=http://localhost:18083 EXPECT_CACHE=on \
   k6 run --summary-export optimized-summary.json stages/stage7/k6/search.js
 kill "$PF_PID" 2>/dev/null || true
-jq '.metrics | {p95: .http_req_duration["p(95)"], failed: .http_req_failed.value, hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
+jq '.metrics | {p95: (.["http_req_duration{scenario:search}"] // .http_req_duration)["p(95)"],
+  failed: (.["http_req_failed{scenario:search}"] // .http_req_failed).value,
+  hit_rate: .cache_hit_rate.value, dropped: (.dropped_iterations.count // 0)}' \
   baseline-summary.json optimized-summary.json
 ```
 
@@ -231,7 +235,7 @@ spec:
 ```bash
 NS=apollo-airlines-apps
 kubectl explain horizontalpodautoscaler.spec.behavior
-kubectl describe hpa search-hpa -n $NS | sed -n '/Metrics:/,/Events:/p'
+kubectl describe hpa search-hpa -n $NS | sed -n '/Metrics:/,$p'   # conditions and the SuccessfulRescale events
 kubectl get deploy search -n $NS -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}'
 ```
 
@@ -240,7 +244,8 @@ kubectl get deploy search -n $NS -o jsonpath='{.spec.template.spec.containers[0]
 - **Why it needs Stage 4's probes too:** new replicas get traffic only once their readiness probe passes. Without that, scaling out would send requests to Pods still starting.
 - **Why it comes after Stage 6:** you can't tune a target you can't see. The Stage 6 dashboards show whether more replicas actually lowered latency, or whether the bottleneck is elsewhere (flight, the database).
 - **Why scale up fast and down slow:** a spike hurts passengers now; extra Pods for five minutes only cost a little. Removing Pods on every dip would cause churn.
-- **Compared with Stage 5:** `apps.search.replicas` in values is now the floor the HPA starts from, and the HPA changes the count at runtime. But [`templates/apps/search.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/helm/apollo11/templates/apps/search.yaml) still renders `replicas:`, so every `helm upgrade` (including `apply.sh --skip-build`) puts search back to that floor until the HPA scales it up again. Argo CD avoids this with `ignoreDifferences: /spec/replicas` on `search`. See [Operate: HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset).
+- **How to read it:** `TARGETS` is current/target utilisation; the `AbleToScale`, `ScalingActive` and `ScalingLimited` conditions carry a reason (`ScaleDownStabilized`, `FailedGetResourceMetric`, `TooManyReplicas` …), and each `SuccessfulRescale` event records `New size: N; reason: …`. [Operate: HPA and VPA, Task 1](./operate/hpa-and-vpa.md#task-1-read-a-healthy-hpa) annotates a real capture.
+- **Compared with Stage 5:** `apps.search.replicas` in values is now the floor the HPA starts from, and the HPA changes the count at runtime. At the course pin, [`templates/apps/search.yaml`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage7/helm/apollo11/templates/apps/search.yaml) still renders `replicas:`, so every `helm upgrade` (including `apply.sh --skip-build`) puts search back to that floor until the HPA scales it up again. Post-pin, the chart omits `replicas:` while `autoscaling.search.enabled` is true (not yet run live); Kustomize overlays still set `replicas`, and Argo CD avoids fighting the HPA with `ignoreDifferences` on `search`'s `/spec/replicas` (plus `RespectIgnoreDifferences=true`). See [Operate: HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset).
 
 ### Step 6: Watch it scale under real load, and where the new Pods land
 
@@ -279,6 +284,7 @@ topologySpreadConstraints:           # preserved from Stage 4's search-dep.yaml 
 ```
 
 - **What you see:** `TARGETS` climbs above 10%, `REPLICAS` goes 1 → 3, the new Pods land across *both* workers, then it drops back to 1.
+- **In a UI instead of `watch`:** [k9s](./flight-deck/k9s) `:hpa` shows `TARGETS` and `REPLICAS` refreshing every 2 s while the load runs; in [Headlamp](./flight-deck/headlamp): Configuration → Horizontal Pod Autoscalers.
 - **Why both workers:** Stage 4's `topologySpreadConstraints` (`maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`) pushes scaled-out replicas evenly across the two workers while excluding the untolerated control-plane node from skew calculations. If an operator later isolates a node pool with `workload=search:NoSchedule` and `apollo11.io/search-pool=dedicated`, `search` can use it without depending on it.
 - **Why this placement policy matters here:** with a fixed replica count, placement was decided once. With an HPA, the scheduler places new Pods during every spike.
 - **Watch out:** the HPA changes a number, it doesn't create capacity. If nodes are full or `maxSkew: 1` cannot be met, extra Pods stay `Pending` (`Insufficient cpu` or spread constraints), as in Stage 4.
@@ -318,7 +324,7 @@ spec:
 
 - **Where the advice appears (staging/prod):** `kubectl describe vpa search-vpa -n apollo-airlines-apps` → `Recommendation` with `Target`, `Lower Bound`, `Upper Bound`. It stays empty until the recommender has collected samples.
 - **Why `Off`:** the HPA scales on *usage ÷ request*. If the VPA also changed the request, every change would move the HPA's ratio, the HPA would add or remove Pods, which changes per-Pod usage, and the two controllers would chase each other.
-- **How advice is used:** a person reads the recommendation and changes search's requests in `values.yaml`, then rolls it out through Helm or Argo CD (Stage 5). The change stays reviewed and in Git.
+- **How advice is used:** a person reads the recommendation and changes search's requests in `values.yaml`, then rolls it out through Helm or Argo CD (Stage 5). The change stays reviewed and in Git. Because a lower CPU request raises the HPA's utilisation for the same load, rerun the same k6 load after changing requests.
 - **Watch out:** search's requests come from the shared `default` tier, which `flight` also uses, and the values schema only accepts the existing tier names. Editing `tiers.default` resizes both services. [Operate: HPA and VPA, Task 9](./operate/hpa-and-vpa.md#task-9-read-a-vpa-recommendation-and-act-on-it) shows how to test a recommendation on search alone.
 - **Why no admission webhook:** in `Off` mode the VPA never changes Pods, so the bundle installs only the recommender and updater.
 - **Why off in dev:** its controllers cost resources, and a short-lived local cluster has too little history for useful advice.
@@ -415,8 +421,14 @@ no distributed request coalescing guarantee.
 | `verify.sh --env dev` fails `vpa/search-vpa exists in dev` | `--with-vpa` left the VPA in place | `bash stages/stage7/scripts/apply.sh --env dev --skip-build` |
 | search drops to the floor after a deploy, then climbs back | `helm upgrade` re-applies `replicas:` from values | Expected with Helm; see [Operate: HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset) |
 | `search-load` or a `workload=search` taint left behind | `scaling-lab.sh` was killed | `bash stages/stage7/scripts/scaling-lab.sh cleanup` |
+| `REPLICAS` stuck at `MAXPODS`, `ScalingLimited=True TooManyReplicas` | Load beyond `maxReplicas` (3 in dev) | `kubectl describe hpa search-hpa -n apollo-airlines-apps`; raise the limit in `values-<env>.yaml` |
+| `AbleToScale=False FailedGetScale` | `scaleTargetRef` names a missing Deployment | `kubectl get hpa search-hpa -n apollo-airlines-apps -o jsonpath='{.spec.scaleTargetRef}'` |
+| search drops to 1–2 Pods right after `apply.sh` or `kubectl apply -k` | Chart/overlay writes `spec.replicas` (see Step 5) | `kubectl get events -n apollo-airlines-apps --field-selector involvedObject.name=search-hpa` |
+| k6 exits `107` | Script error, usually `setup()` found no seeded flights | Check the first error line; set `SEARCH_DATE` |
+| k6 `dropped_iterations > 0` with `vus_max` at its cap | Responses too slow for the arrival rate (or k6 host overloaded) | Compare `http_req_waiting` with `kubectl top pods` |
+| `search` replicas jump between the HPA value and the chart value under Argo CD | Self-heal reverting HPA scaling | `argocd app diff apollo11-dev --grpc-web`; check `ignoreDifferences` + `RespectIgnoreDifferences=true` on the Application ([Operate Argo CD](./operate/argocd.md#pausing-self-heal-and-keeping-intentional-drift-ignoredifferences)) |
 
-The [troubleshooting page](./troubleshooting) has more. To practise these failures on purpose, see [Operate: HPA and VPA](./operate/hpa-and-vpa.md).
+The [troubleshooting page](./troubleshooting) has more. To operate these tools beyond the walkthrough and practise failures on purpose, use [Operate: HPA and VPA](./operate/hpa-and-vpa.md) (`kubectl top`, HPA, VPA, capacity worksheet, break-and-fix drills) and [Operate k6](./operate/k6.md) (script anatomy, reading results, writing a scenario).
 
 ## What this stage does not solve yet
 

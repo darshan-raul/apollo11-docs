@@ -42,7 +42,7 @@ saved
 
 | Storage tier | Survives `docker stop` + `start`? | Survives `docker rm` / `compose down`? | Lost when |
 |---|---|---|---|
-| **Process RAM & `tmpfs` (`/tmp`)** | No | No | Container stops or process exits |
+| **Process RAM & `tmpfs` mounts (`/tmp` only where Compose declares `tmpfs:`; otherwise `/tmp` is the writable layer)** | No | No | Container stops or process exits |
 | **Container writable layer** | Yes | **No** | Container is removed or recreated |
 | **Docker named volume** | Yes | **Yes** | `docker compose down -v`, `docker volume rm`, or disk loss |
 | **Host bind mount** | Yes | Yes (files stay on host) | Host file is deleted or moved |

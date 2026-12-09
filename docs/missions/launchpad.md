@@ -81,7 +81,7 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
           sublabel: "identity-db · flight-db · booking-db · redis",
           tone: "data",
           connectsTo: ["vols"],
-          detail: "Backends connect over internal Compose DNS. Stopping booking-db keeps booking's /healthz at 200 while /readyz drops to 503."
+          detail: "Backends connect over internal Compose DNS. Stopping flight-db keeps flight's /healthz at 200 while /readyz drops to 503 for flight, search and booking."
         },
         {
           id: "vols",
@@ -129,15 +129,15 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
   command="cp -n .env.example .env && docker compose up -d --build --wait && bash scripts/verify.sh"
   environment="Docker Engine + Compose v2"
   duration="20–30 min"
-  verify="All 10 containers healthy, 74/74 checks pass, and identity-db rows survive container recreation."
+  verify="All 10 containers healthy, 74/74 verify.sh checks pass, and identity-db rows survive container recreation."
   walkthroughTo="/docs/launchpad"
   walkthroughLabel="Open Launchpad walkthrough →"
 />
 
 In the walkthrough you will:
-- **Build & deploy** all 10 Apollo components with `docker compose up -d --build` and verify container hardening (`scripts/verify.sh` runs 74 checks).
+- **Build & deploy** all 10 Apollo components with `docker compose up --build --wait -d` and verify container hardening (`scripts/verify.sh` runs 74 checks).
 - **Inspect** container processes, bridge DNS resolution, JWT propagation from `booking` to `identity` and `flight`, and Prometheus `/metrics` output.
-- **Break** `booking-db` while the stack is live and watch `booking` stay alive on `/healthz` while failing `/readyz` with HTTP 503.
-- **Recover** the database, verify that `identity-db` rows survive container recreation, and observe the boundary between `docker compose down` and `docker compose down -v`.
+- **Break** `flight-db` while the stack is live and watch `flight` stay alive on `/healthz` while `flight`, `search` and `booking` fail `/readyz` with HTTP 503.
+- **Recover** the database, prove `identity-db` rows survive container recreation, and observe the boundary between `docker compose down` and `docker compose down -v`.
 
 **Start reading:** [Process, image, and container](../learn/containers/process-image-container).

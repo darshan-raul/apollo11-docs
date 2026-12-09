@@ -1,6 +1,6 @@
 ---
 title: "The Apollo11 Kubernetes Troubleshooting Bible"
-description: "Systematic diagnostic flows and symptom-to-solution matrices for Pod crashes, networking failures, storage deadlocks, and Helm errors."
+description: "Systematic diagnostic flows and symptom-to-solution matrices for the local runtime, kubectl access, Pod crashes, networking failures, storage deadlocks, delivery and observability."
 sidebar_label: "Troubleshooting Bible"
 ---
 
@@ -14,13 +14,16 @@ sidebar_label: "Troubleshooting Bible"
 
 | Symptom | Likely owner | First command |
 |---|---|---|
+| `Cannot connect to the Docker daemon`, `kind create` fails, Compose service `unhealthy` | Local runtime (Docker, Compose, kind) | See [0a. Local runtime](#-0a-local-runtime-docker-compose-kind) |
+| `kubectl` errors before reaching any workload | Client / kubeconfig | See [0b. Client & access failures](#-0b-client--access-failures) |
 | `Pending`, `NODE <none>` | Scheduler | `kubectl describe pod` → Events (`FailedScheduling`) |
 | `ErrImagePull` / `ImagePullBackOff` | Kubelet / registry | `kubectl describe pod` → Events |
+| `ErrImageNeverPull`, or Pod runs old code after a rebuild | kind node image store | `kind load docker-image <img> --name apollo11`; compare digests ([Operate kind clusters](./operate/kind-operations.md#task-3-load-a-locally-built-image)) |
+| `CreateContainerConfigError` | Missing ConfigMap / Secret key | `kubectl events --for pod/<pod>` or `kubectl describe pod` → Events name the key |
 | `Running` but `0/1`, `RESTARTS 0` | Readiness (config or dependency) | `describe` → Readiness; `exec … wget /readyz` (or `python3 urllib.request` on `identity`; `/healthz/ready` in Stage 4+) |
 | `CrashLoopBackOff` | Your app | `kubectl logs --previous` |
-| `CreateContainerConfigError` | Kubelet / config | `kubectl events --for pod/<pod>` |
-| Service resolves, calls hang | Selector / endpoints | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` (no ready endpoints = no match or not ready) |
-| `Running 1/1` but Service calls fail, endpoints present | Service `targetPort` | `kubectl describe svc <svc>` (TargetPort vs containerPort) |
+| Service resolves, calls hang | Selector / endpoints | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` (`<unset>` = no match; `ready=false` = readiness) |
+| Pods `1/1`, Service calls refused / fail | Service `targetPort` | `kubectl get endpointslice -l kubernetes.io/service-name=<svc> -o wide`; `kubectl describe svc <svc>` (compare `TargetPort` / `PORTS` with `containerPort`) |
 | `NXDOMAIN` across namespaces | DNS name form | `nslookup <svc>.<namespace>` |
 | 404 from the proxy | No route matched | `get ingress` / `get httproute` |
 | 500 / 503 from Envoy | 500: backend ref unresolved; 503: no ready endpoints | Route `ResolvedRefs`; EndpointSlice |
@@ -31,17 +34,25 @@ sidebar_label: "Troubleshooting Bible"
 | HPA `<unknown>` | Missing CPU request / metrics-server | `describe hpa`; `kubectl top pods` |
 | DB "empty" after replacement | Storage boundary | `get pvc`; `logs` for `initdb` vs `Skipping initialization` |
 | Helm says `deployed`, app broken | Release ≠ health | `kubectl rollout status`; use `--wait` / `--rollback-on-failure` (Helm 4; `--atomic` in Helm 3) |
-| Helm: `another operation ... is in progress` | Killed Helm process left `pending-upgrade` | `helm history`; `helm rollback <rel> <rev still "deployed">` |
+| Helm: `another operation ... is in progress` | Release stuck `pending-*` after a killed Helm command | `helm history`; `helm rollback <rel> <rev still "deployed">` ([Operate Helm](./operate/helm.md#task-5-recover-a-release-stuck-in-pending-upgrade)) |
+| Helm `conflict occurred while applying object ... conflict with "kubectl"` | Helm 4 server-side apply: a manual change owns a chart field | Undo the manual change or `helm upgrade ... --force-conflicts` |
+| Kustomize patch has no effect | `target:` matched nothing (patches run before `namePrefix`/`namespace`) | Target base names; render and check ([Operate Kustomize](./operate/kustomize.md#break-and-fix)) |
+| Object still there after removing it from an overlay | `kubectl apply -k` never prunes | Delete it, or `apply -k --prune -l <label>` |
 | Argo reverts my change | GitOps self-heal | Edit Git, not the cluster |
 | Argo: edited `image.tag` in values file, nothing rolls out | Application Helm parameter overrides valueFiles | Change `argocd/applications/<env>.yaml` parameter, re-run `bootstrap.sh` |
-| Argo: `rollback cannot be initiated when auto-sync is enabled` | Rollback on dev/staging | `git revert`, or `argocd app set <app> --sync-policy none` first |
-| Argo app `Synced` + `Degraded` | Git applied; workload failing | `argocd app get <app>`, then Pod events |
-| Argo CD `ComparisonError` / stuck `Terminating` | Repo-server render or finalizer | `argocd app get <app>`; check `argocd-repo-server` logs / `resources-finalizer.argocd.argoproj.io` |
-| Prometheus target missing or `down` | Selector, namespace, or `/metrics` | Check `/targets`; verify `apollo-observability` ns + `part-of: apollo-airlines` |
+| Argo: `rollback cannot be initiated when auto-sync is enabled` | Rollback on dev/staging | `git revert`, or `argocd app set <app> --sync-policy none --grpc-web` first |
+| Argo app `Synced` + `Degraded` | Git applied; workload failing | `argocd app get <app> --grpc-web`, then Pod events |
+| Argo CD `ComparisonError` / stuck `Terminating` | Repo-server render or finalizer | `argocd app get <app> --grpc-web`; check `argocd-repo-server` logs / `resources-finalizer.argocd.argoproj.io` |
+| Prometheus target missing or `down` | Selector, namespace, or `/metrics` | Check `/targets`; verify `apollo-observability` ns + `part-of: apollo-airlines` ([Operate Prometheus](./operate/prometheus.md#break-and-fix-tell-down-from-missing)) |
+| Service scaled to 0, `ApolloServiceDown` never fires | Target vanished: no `up` series, so `up == 0` cannot match | `absent(up{job="<svc>"})` returns `1` |
 | Alert firing in Prometheus, nothing delivered | Alertmanager silence / inhibition / routing | `curl localhost:19093/api/v2/alerts` (silenced/inhibited?) |
-| Loki query returns 0 lines | Wrong stream label (`app` vs `service`) | Use `{namespace="apollo-airlines-apps", service="booking"}`; check `ds/alloy` logs |
+| Loki query returns 0 lines | Wrong stream label (`app` vs `service`) | Use `{namespace="apollo-airlines-apps", service="booking"}`; check `ds/alloy` logs. After `\| json` the JSON field is `service_extracted` |
 | LoadBalancer stays `<pending>` | MetalLB pool exhausted or webhook | `kubectl get ipaddresspool -n metallb-system`; `logs -l component=controller` |
-| `k6` exits `99` or Redis `"cache":"unreachable"` | Threshold breach or Redis down | Check `k6` `p(95)`/`checks`; `redis-cli PING` & `INFO stats` |
+| `k6` exits `99` | A threshold was crossed (data, not a broken test) | Read the `✗` line under THRESHOLDS; the `{ scenario:search }` rows |
+| `k6` exits `107` | Script error or `setup()` `fail()` (often no seeded flights for `SEARCH_DATE`) | First error line; `SEARCH_DATE=$(date -u +%F)` |
+| `k6` `dropped_iterations > 0`, `vus_max` at cap | Responses too slow for the arrival rate, or k6 host overloaded | Compare `http_req_waiting` with `kubectl top pods` |
+| Redis `"cache":"unreachable"` | Redis down or wrong `REDIS_URL` | `redis-cli PING` & `INFO stats`; `kubectl get deploy search -o jsonpath='{..env}'` |
+| `kubectl drain` hangs | PDB at 0 allowed disruptions | `kubectl get pdb -A`; `kubectl describe pdb <name>` |
 
 ## 🪜 The Golden Rule: The 5-Rung Evidence Ladder
 
@@ -61,7 +72,7 @@ evidence.
  ├─────────────────────────────────────────────────────────────────────────────┤
  │ RUNG 3: Detailed Spec & Conditions (kubectl describe <resource> <name>)     │
  ├─────────────────────────────────────────────────────────────────────────────┤
- │ RUNG 2: Cluster Chronological Events (kubectl get events --sort-by=...)     │
+ │ RUNG 2: Cluster Chronological Events (kubectl events --for <kind>/<name>)   │
  ├─────────────────────────────────────────────────────────────────────────────┤
  │ RUNG 1: High-Level Snapshot (kubectl get pods,svc,deploy -o wide)           │
  └─────────────────────────────────────────────────────────────────────────────┘
@@ -70,6 +81,51 @@ evidence.
 Never jump to Rung 4 (application logs) if Rung 1 shows the Pod is `Pending`! If a Pod is `Pending`, its container has not started, so it has no logs. Read Rung 2 (Events) instead!
 
 Practise on hidden faults: [Debug broken workloads](./operate/debugging-workloads.md).
+
+---
+
+## 🐳 0a. Local runtime: Docker, Compose, kind
+
+Everything in Launchpad runs on Docker, and every kind node is a Docker container. When the runtime underneath is broken, Kubernetes symptoms are misleading. Full guides: [Operate Docker and Compose](./operate/docker-and-compose.md#task-6-the-container-debugging-ladder) · [Operate kind clusters](./operate/kind-operations.md#break-and-fix).
+
+| You see | Likely cause | First command |
+|---|---|---|
+| `Cannot connect to the Docker daemon` | Daemon down, or your user is not in the `docker` group | `docker info`; `systemctl status docker` |
+| `port is already allocated` on `kind create` or `docker compose up` | Another kind/k3d/minikube cluster, Launchpad, or a host process holds 6443, 30080–30084, 30443 or 8080–8084 | `kind get clusters`; `docker ps --format '{{.Names}} {{.Ports}}'`; `ss -ltnp` |
+| `node(s) already exist for a cluster with the name "apollo11"` | The cluster already exists (for example, created in the Architecture chapter) | `kind get clusters`; keep it, or `kind delete cluster --name apollo11` |
+| Nodes `NotReady` or API refused after a reboot / Docker restart | Node containers stopped or still coming back (they may get new IPs) | `docker ps -a --filter label=io.x-k8s.kind.cluster=apollo11`; `kind export logs ./kind-logs --name apollo11` |
+| `ErrImageNeverPull` | Image built on the host but never loaded into the node stores | `kind load docker-image <img> --name apollo11` (`--name apollo11-dev` for the single-node cluster) |
+| Pod runs old code after a rebuild | Node still holds the previously loaded image (an existing `:latest` wins with `IfNotPresent`) | `docker exec apollo11-worker crictl images` digest vs `docker images --digests`; `kind load` again, then `kubectl rollout restart` |
+| `no space left on device`, builds slow | Image and build-cache growth | `docker system df`; `docker builder prune`; `docker image prune` |
+| Compose service `unhealthy` | Healthcheck failing | `docker inspect --format '{{json .State.Health}}' <container> \| jq '.Log[-1]'` |
+| `variable is not set` / "Copy .env.example" | Missing `.env` | `docker compose config` |
+
+### Symptom: Docker Compose container gone and not coming back
+
+- `restart: always` restarts a container whose process **exited on its own** (a crash, or `docker compose exec <service> kill 1` from inside).
+- `docker kill`, `docker stop` and `docker compose stop` are **manual stops**: the restart policy ignores them until the daemon restarts or you start the container again. A **removed** container is never restarted.
+- Bring it back with `docker compose up -d <service>`.
+
+---
+
+## 🔑 0b. Client & access failures
+
+Before diagnosing a workload, make sure `kubectl` reached the right API server, as the right user, in the right namespace. See also [When kubectl itself fails](./flight-deck/kubectl-zero-to-hero#when-kubectl-itself-fails) and [Contexts: When something looks wrong](./flight-deck/contexts-and-clusters#when-something-looks-wrong).
+
+| Symptom | Cause | First command |
+|---|---|---|
+| `The connection to the server 127.0.0.1:6443 was refused` | kind node containers stopped (Docker restarted) or the context points at a deleted cluster | `kubectl config current-context`; `docker ps -a --filter name=apollo11-control-plane`; `docker start apollo11-control-plane apollo11-worker apollo11-worker2` |
+| `error: current-context is not set` / `context "…" does not exist` | `kind delete cluster` removed the active context | `kubectl config get-contexts`; `kubectl config use-context kind-apollo11` |
+| `No resources found in default namespace.` | No `-n` and no namespace on the context | `kubectl config view --minify -o jsonpath='{..namespace}'`; add `-n <ns>` |
+| `x509: certificate signed by unknown authority` / `Unauthorized` | Stale kubeconfig after the cluster was recreated | `kind export kubeconfig --name apollo11` |
+| `Error from server (Forbidden)` | RBAC denies your user | `kubectl auth whoami`; `kubectl auth can-i <verb> <resource> -n <ns>` |
+| `getting credentials: exec: …` | Exec-plugin user (cloud cluster) cannot run its command or log in | Run the plugin command from the kubeconfig by hand |
+| port-forward `bind: address already in use` | Another forward or process holds the local port | `ss -ltnp 'sport = :<port>'` or `lsof -i :<port>`; pick another local port |
+| port-forward exits with `lost connection to pod` | The single Pod it picked was replaced | Run it again |
+| port-forward `does not have any active Endpoint` | No Ready Pod behind the Service | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>`; `port-forward pod/<pod>` to reach an unready Pod |
+| `exec: "sh": executable file not found` | Image has no shell | `kubectl debug -it <pod> --image=busybox:1.36.1 --target=<container> -- sh` |
+| k9s shows a different cluster than `kubectl` | `:ctx` switched only the k9s session (it does not write kubeconfig in v0.51), or different `KUBECONFIG` | Launch k9s with `--context`; read its `Context:` header |
+| Headlamp in-cluster `401 Unauthorized` | Short-lived token expired | `kubectl -n kube-system create token headlamp --duration=1h` |
 
 ---
 
@@ -149,17 +205,17 @@ kubectl logs <pod-name> -n <namespace> --previous
 | Root Cause | Evidence in Logs / Describe | Actionable Fix |
 |---|---|---|
 | **Unhandled Code Panic / Crash** | Go stack trace or Python Traceback in `kubectl logs --previous` | Fix application bug in source code and recompile. |
-| **Database Connection Refused** | Logs show `dial tcp: connection refused` or `timeout connecting to postgres` | Check if database pod is running (`kubectl get pods -l tier=data`). Verify database hostname in `DATABASE_URL`. |
+| **Database Connection Refused** | Logs show `dial tcp: connection refused` or `timeout connecting to postgres` | Check the database Pods: Stages 1–2 `kubectl get pods -n <ns> -l 'app in (identity-db,flight-db,booking-db)'`; Stage 3+ `kubectl get sts,pods -n <ns> -l tier=data` (Stages 1–2 have no `tier` label). Verify the hostname in `DATABASE_URL`. |
 | **Port Binding Error** | Logs show `bind: address already in use` | Application code is attempting to bind multiple listeners to the same port, or listening on a privileged port (&lt; 1024) as non-root. |
 
 ---
 
 ### Symptom: `CreateContainerConfigError`
 
-The kubelet cannot build the container's environment or mounts: a referenced ConfigMap, Secret or key is missing. The container never starts, so `kubectl logs` has nothing (and there are no `--previous` logs). This is its own Waiting reason, not a `CrashLoopBackOff` cause.
+The kubelet cannot build the container's environment or mounts because a referenced ConfigMap, Secret, or key is missing. The container never starts, so `kubectl logs` has nothing (and there are no `--previous` logs). This is its own Waiting reason, not a `CrashLoopBackOff` cause.
 
-- **Diagnose:** `kubectl events --for pod/<pod>` → `couldn't find key <KEY> in ConfigMap <ns>/<name>`.
-- **Fix:** create the key, correct the reference, or mark it `optional: true`.
+- **Diagnose:** `kubectl events --for pod/<pod> -n <ns>` or `kubectl describe pod <pod> -n <ns>` → Events name the object and key (`couldn't find key <KEY> in ConfigMap <ns>/<name>`).
+- **Fix:** create the key/object, correct the reference, or mark it `optional: true`; the kubelet retries on its own. Add keys before the Deployments that consume them, and remove consumers before keys.
 
 ---
 
@@ -175,7 +231,9 @@ kubectl describe pod <pod-name> -n <namespace> | grep -A 5 Events:
 #### Common Causes & Fixes:
 | Root Cause | Evidence in Describe Events | Actionable Fix |
 |---|---|---|
-| **Typo in Image Tag or Repository** | `manifest for <image>:<tag> not found` or `NotFound` | Verify image name in Deployment manifest. In kind local clusters, ensure you ran `kind load docker-image <image>:<tag>`. |
+| **Typo in Image Tag or Repository** | `manifest for <image>:<tag> not found` or `NotFound` | Verify image name in Deployment manifest. In kind local clusters, ensure you ran `kind load docker-image <image>:<tag> --name apollo11` (without `--name`, kind targets a cluster called `kind`). |
+| **Image never loaded into kind** | `ErrImageNeverPull` (`imagePullPolicy: Never`), or `ErrImagePull` for a local-only `apollo11/...` image | `kind load docker-image <image>:<tag> --name apollo11` (`--name apollo11-dev` for the single-node cluster); check with `docker exec apollo11-worker crictl images`. |
+| **Stale loaded image** | Pod `Running`, but serves old code after a rebuild | Rebuilding on the host does not update the nodes. Compare `docker exec apollo11-worker crictl images --digests` with `docker images --digests`, `kind load` again, then `kubectl rollout restart`. See [Operate kind clusters](./operate/kind-operations.md#task-3-load-a-locally-built-image). |
 | **Private Registry Authentication** | `401 Unauthorized` or `403 Forbidden` | Create an `imagePullSecret` using `kubectl create secret docker-registry` and reference it in `spec.imagePullSecrets`. |
 | **Rate Limiting** | `429 Too Many Requests` (Docker Hub) | Authenticate to Docker Hub, or mirror images to GitHub Packages (GHCR) or Amazon ECR. |
 
@@ -241,8 +299,8 @@ You will observe: `Reason: OOMKilled` and `Exit Code: 137`.
       tone: "edge",
       owner: "Gateway / HTTPRoute / ReferenceGrant",
       command: "kubectl get gateway,httproute -A && kubectl describe httproute <route> -n <ns>",
-      lookFor: "404 = no route matched (access-log flag NR; route Accepted=False, empty route status from a parentRefs typo, or host mismatch). 500 = route attached but ResolvedRefs=False (bad port, missing ReferenceGrant). 503 = backend has no ready endpoints (flag UH). Also check Gateway Programmed=False.",
-      fix: "Verify Host header matches HTTPRoute hostnames, target backend port matches Service port, and ReferenceGrant permits cross-ns refs."
+      lookFor: "404 = no route matched (access-log flag NR; route Accepted=False NotAllowedByListeners, wrong sectionName, empty route status from a parentRefs typo, or host mismatch). 500 = route attached but ResolvedRefs=False (wrong Service name/port or RefNotPermitted without a ReferenceGrant). 503 = backend has no ready endpoints (response_flags UH). Also check Gateway Programmed=False.",
+      fix: "Fix the object the condition points at: route hostnames/parentRefs/sectionName for 404, backendRefs or ReferenceGrant for 500, Pod readiness/EndpointSlice for 503."
     },
     {
       id: "no-endpoints",
@@ -273,8 +331,10 @@ The Service exists, but traffic routed to it fails. With Apollo's `iptables` kub
 
 #### How to Diagnose:
 ```bash
-# Check endpoints behind the service
-kubectl get endpointslices -n <namespace> -l kubernetes.io/service-name=<service-name>
+# Check endpoints behind the service (the old Endpoints API is deprecated; use EndpointSlice)
+kubectl get endpointslices -n <namespace> -l kubernetes.io/service-name=<service-name> -o wide
+kubectl get endpointslices -n <namespace> -l kubernetes.io/service-name=<service-name> \
+  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]} ready={.conditions.ready}{"\n"}{end}'
 ```
 
 #### Common Causes & Fixes:
@@ -309,9 +369,19 @@ kubectl exec -it <client-pod> -n apollo-airlines-ui -- nslookup <target-service>
 
 ---
 
-### Symptom: Envoy Gateway returns `500` or `503`
+### Symptom: All DNS fails, or only external names fail
 
-Envoy Gateway accepts the connection, but cannot send the request to a healthy backend.
+| You see | Likely cause | First command |
+|---|---|---|
+| Every name fails, ClusterIPs still answer | CoreDNS down / `kube-dns` has no endpoints | `kubectl get endpointslice -n kube-system -l kubernetes.io/service-name=kube-dns` |
+| Cluster names work, external names fail | `forward . /etc/resolv.conf` target (node DNS, no internet) | `kubectl logs -n kube-system -l k8s-app=kube-dns --tail=30` (look for `i/o timeout`) |
+| Intermittent or slow lookups | One CoreDNS replica, UDP conntrack races, `ndots:5` amplification | Enable the CoreDNS `log` plugin: [LoadBalancers, DNS and Services, Task 5](./operate/load-balancer-dns-and-services.md#task-5-edit-the-corefile-safely-query-logging) |
+
+---
+
+### Symptom: Envoy Gateway / Gateway API Returns `500` or `503`
+
+Envoy Gateway accepts the connection but cannot hand it to a healthy backend. The code tells you which: `500` means the route's `backendRef` did not resolve (Envoy answers directly, no Pod contacted); `503` means it resolved but no endpoint is ready.
 
 #### How to Diagnose:
 ```bash
@@ -321,11 +391,11 @@ kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-nam
 
 #### Common Causes & Fixes:
 1. **`500`: backend ref unresolved (`ResolvedRefs=False`).**
-   - `RefNotPermitted`: an `HTTPRoute` points at a Service in another namespace without a `ReferenceGrant` there (Stage 2 drill `missing-refgrant`: `frontend-cross-ns` → `apollo-airlines-ui/frontend`). **Fix:** add the `ReferenceGrant` in the target namespace.
-   - Wrong Service name or port (drill `bad-route-port`). **Fix:** match `backendRefs[].port` to the Service `port`.
+   - `RefNotPermitted`: an `HTTPRoute` points at a Service in another namespace without a `ReferenceGrant` there (Stage 2 drill `missing-refgrant`: `frontend-cross-ns` → `apollo-airlines-ui/frontend`). **Fix:** add the `ReferenceGrant` in the target namespace (`apollo-airlines-ui`).
+   - Wrong Service name or port (`BackendNotFound`, string varies by Envoy Gateway version; drill `bad-route-port`). **Fix:** compare `kubectl get svc <svc> -n <ns>` ports with `backendRefs[].port`.
 2. **`503` with access-log flag `UH`: no ready endpoints.** All backing Pods fail readiness, or the selector matches nothing (drill `wrong-selector`). **Fix:** check `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>`.
 
-See [Operate the edge, Task 8](./operate/ingress-and-gateway.md#task-8-read-envoys-own-evidence-access-log-admin-config_dump-clusters).
+To see what Envoy itself did, read the proxy access log (`response_code`, `response_flags`: `NR` no route, `UH` no healthy upstream, `UF` connect failure). See [Operate the edge, Task 8](./operate/ingress-and-gateway.md#task-8-read-envoys-own-evidence-access-log-admin-config_dump-clusters).
 
 ---
 
@@ -398,7 +468,7 @@ A new or recreated database volume ran `/docker-entrypoint-initdb.d/init.sql`, w
 
 ### Symptom: `kubectl drain` retries "would violate the pod's disruption budget"
 
-`kubectl get pdb -A` shows `ALLOWED DISRUPTIONS 0`. Find why a replica is missing or unready (`kubectl describe pdb <name>`; `kubectl describe pod` of the Pending replica). Don't delete the PDB. Worked example: [Operate drains, disruptions and probe failures, Task 3](./operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget).
+`kubectl get pdb -A` shows `ALLOWED DISRUPTIONS 0`. `kubectl describe pdb <name>` compares `Current healthy` with `Desired healthy`; inspect the Pending or unready replica (`kubectl describe pod`) and fix the cause (scale up, fix readiness, free capacity) rather than deleting the PDB. Consider `unhealthyPodEvictionPolicy: AlwaysAllow` for workloads whose crash-looping replicas should not block maintenance, and pass `--timeout` so scripts fail loudly. Worked example: [Operate drains, disruptions and probe failures, Task 3](./operate/drains-and-disruptions.md#task-3-debug-a-drain-blocked-by-a-poddisruptionbudget).
 
 ---
 
@@ -409,6 +479,22 @@ Occurs when running on AWS EKS or GCP GKE.
 #### Explanation:
 AWS EBS volumes are strictly zonal (e.g. `us-east-1a`). If a node dies in `us-east-1a` and Kubernetes tries to restart the database Pod on a node in `us-east-1b`, the EBS volume cannot physically attach across AZ boundaries!
 **Fix**: Configure your StorageClass with `volumeBindingMode: WaitForFirstConsumer` and ensure node affinity matches volume topology.
+
+---
+
+### Quick reference: stateful workload failures
+
+| Symptom | Cause | First command | Fix |
+|---|---|---|---|
+| Postgres `No space left on device`, Redis `aof_last_write_status:err` / `MISCONF` | Node filesystem full (kind local-path does not enforce the PVC size) or cloud volume full | `kubectl exec <db>-0 -- df -h /var/lib/postgresql/data`; `du -sh` on the data dir | Free space or prune dumps; on an expandable class, patch the PVC size |
+| `kubectl patch pvc … storage` → `Forbidden: only dynamically provisioned pvc can be resized and the storageclass … must support resize` | StorageClass has `allowVolumeExpansion: false` (kind `standard`) | `kubectl get sc` | Not expandable; dump and restore onto a bigger claim |
+| PV `Released`, new PVC will not bind to it | `Retain` PV still has `claimRef` to the deleted claim | `kubectl get pv <pv> -o jsonpath='{.spec.claimRef}'` | Back up, then `kubectl patch pv <pv> --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'` and bind with `volumeName:` |
+| `redis-0` CrashLoopBackOff, `Bad file format reading the append only file` | Corrupt AOF | `kubectl logs redis-0 --previous` | Scale to 0, `redis-check-aof --fix` from a helper Pod ([Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md#repair-a-corrupt-redis-aof)) |
+| `pg-backup` Job `Failed`, `kubectl logs job/…` finds no Pod | `BackoffLimitExceeded` deletes the failed Pod (`restartPolicy: OnFailure`) | `kubectl describe job <name>` | Re-run manually and follow with `kubectl logs -f` |
+| Restore stops with `relation "…" already exists` | Plain dump replayed onto existing tables | `\dt` in the target DB | Drop/recreate the DB first, or `pg_restore --clean --if-exists` |
+| Postgres crash loop after image bump: `database files are incompatible with server` | Major version change on an old data dir | `kubectl logs <db>-0 --previous` | Revert the image; upgrade via dump/restore. Never delete the PVC |
+
+More procedures: [Operate PostgreSQL, Redis and PVCs](./operate/postgres-and-pvcs.md#break-and-fix).
 
 ---
 
@@ -477,11 +563,15 @@ kubectl describe hpa <hpa-name> -n <namespace>
    `kubectl top pods -n <namespace>`
    If it returns `error: Metrics API not available`, deploy or restart `metrics-server`.
 
+### Symptom: HPA pinned at `MAXPODS` (`ScalingLimited=True`, `TooManyReplicas`)
+
+Load needs more replicas than `maxReplicas` allows (dev: 3). `kubectl describe hpa search-hpa -n apollo-airlines-apps` shows the desired count clamped. Raise `autoscaling.search.maxReplicas` in `values-<env>.yaml` after checking node headroom (`kubectl describe nodes | grep -A6 'Allocated resources'`), or reduce per-request cost (cache hit rate). Worksheet: [Operate HPA and VPA, Task 11](./operate/hpa-and-vpa.md#task-11-work-a-capacity-worksheet-from-real-measurements).
+
 ### Other HPA and VPA symptoms
 
 | You see | Likely cause | First command / fix |
 |---|---|---|
-| `search` drops to its floor right after a deploy | `helm upgrade` re-applies `replicas:` (`templates/apps/search.yaml:30`) | See [Operate HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset) |
+| `search` drops to 1–2 replicas right after `apply.sh` / `kubectl apply -k` | `helm upgrade` or the Kustomize overlay re-applies `spec.replicas` (`templates/apps/search.yaml:30`) | Check `kubectl get events -n apollo-airlines-apps --field-selector involvedObject.name=search-hpa`. Chart omits `replicas:` while HPA is enabled (post-pin); Argo CD uses `ignoreDifferences` on `/spec/replicas`. See [Operate HPA and VPA, Task 8](./operate/hpa-and-vpa.md#task-8-avoid-the-helm-replicas-reset) |
 | `verify.sh --env dev` fails `vpa/search-vpa exists in dev` | Left over from `--with-vpa` | `apply.sh --env dev --skip-build` |
 | `kubectl get vpa`: `the server doesn't have a resource type` | No VPA CRD in dev | Expected in dev; use `apply.sh --env dev --with-vpa` to install it |
 | HPA says 3 desired/current but a Pod is `Pending` | The HPA counts Pods it asked for, not Ready ones | `kubectl get pods -l app=search -n apollo-airlines-apps` |
@@ -503,13 +593,27 @@ Practise these: [Operate HPA and VPA](./operate/hpa-and-vpa.md), [Operate k6](./
 |---|---|---|
 | `Accepted=False` (`NotAllowedByListeners`) | Listener's `allowedRoutes` forbids the route's namespace | Edit the Gateway listener |
 | `ResolvedRefs=False` (`RefNotPermitted`) | Cross-namespace backend without `ReferenceGrant` | Add the grant in the Service's namespace |
-| `ResolvedRefs=False` (`BackendNotFound`) | Wrong Service name/port | Fix `backendRefs` |
+| `ResolvedRefs=False` (`BackendNotFound` or similar, version-dependent) | Wrong Service name/port | Fix `backendRefs` |
 | Listener `ResolvedRefs=False` (`InvalidCertificateRef`) | TLS Secret missing | Recreate the Secret (`apollo-tls-secret` in Stages 2–4, `apollo-edge-tls` in Stages 5–7); HTTP listener keeps working |
+| All conditions `True`, HTTP `503` | Route status checks references, not endpoints: backend has no ready Pods | `kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>` |
+| `curl -k` works, `curl --cacert` fails (exit 60), listener `ResolvedRefs=True` | Secret holds a valid pair for the wrong names | `openssl s_client -connect $GW:443 -servername <host> \| openssl x509 -noout -subject -ext subjectAltName` |
 
 ### Symptom: Helm upgrade "succeeded", app unhealthy
 
-- `helm status` reports `deployed` after the API accepted the objects. Add `--wait`; use `--rollback-on-failure` (Helm 4; `--atomic` in Helm 3) to roll back automatically.
-- Recover: `helm history <rel>` → `helm rollback <rel> <last-good>`. Data written meanwhile stays.
+- `helm status` reports `deployed` once the API accepted the objects. Add `--wait`; use `--rollback-on-failure` (Helm 4; `--atomic` in Helm 3) to roll back automatically.
+- Recover: `helm history <rel>` → `helm get values <rel> --revision <N>` to confirm the target is good → `helm rollback <rel> <N> --wait`. Data written meanwhile stays.
+- `another operation (install/upgrade/rollback) is in progress`: the latest revision is `pending-*` (a killed command). `helm rollback` to the last good revision clears it; if the only revision is `pending-install`, `helm uninstall` and reinstall.
+- `conflict ... with "kubectl" with subresource "scale" ... .spec.replicas` on **any** upgrade: someone scaled by hand and now owns `spec.replicas` (Helm 4 server-side apply). Scale back and rerun with `--force-conflicts`.
+- Full recipes: [Operate Helm](./operate/helm.md#task-5-recover-a-release-stuck-in-pending-upgrade).
+
+### Symptom: Kustomize overlay does not do what you expect
+
+- `no such file or directory` under `accumulating resources`: wrong relative path. `is not in or below`: a single file outside the overlay; reference the base directory. `--load-restrictor LoadRestrictionsNone` is not a fix for either in normal overlays.
+- A `target:` patch changes nothing and prints no error: the selector matched nothing. Patches run before `namePrefix` and `namespace`, so use base names.
+- `no matches for Id ...`: a strategic-merge patch file names an object or namespace not in the render.
+- `may not add resource with an already registered id`: the same object is listed twice.
+- A removed object is still in the cluster: `apply -k` does not prune; `kubectl diff -k` does not show it either.
+- Details: [Operate Kustomize](./operate/kustomize.md#task-6-break-it-and-read-the-error).
 
 ### Symptom: Pod stuck `Terminating` / always takes the grace period
 
@@ -531,7 +635,6 @@ Practise these: [Operate HPA and VPA](./operate/hpa-and-vpa.md), [Operate k6](./
 
 - `restart: always` restarts a container that **exited**, not one that was **removed** or intentionally stopped. Run `docker compose up -d <service>`.
 - Full tasks: [Operate Docker and Compose](./operate/docker-and-compose.md).
-
 ---
 
 ## 📦 5. Delivery, GitOps & Edge LoadBalancer Failures
@@ -540,39 +643,49 @@ Practise these: [Operate HPA and VPA](./operate/hpa-and-vpa.md), [Operate k6](./
 - Check MetalLB pods & pool: `kubectl get pods -n metallb-system` and `kubectl get ipaddresspool,l2advertisement -n metallb-system`.
 - Check controller/speaker logs: `kubectl logs -n metallb-system -l component=controller --tail=30`.
 - Common causes: `apollo-pool` (`172.18.0.50-172.18.0.100`) exhausted, subnet mismatch with `docker network inspect kind`, or webhook race during install (reapply pool YAML). On Docker Desktop macOS/Windows, MetalLB L2 IPs are not routed from the host OS; use `kubectl port-forward`.
+- **IP assigned but unreachable:** MetalLB does not check that the pool belongs to the kind subnet. Compare `kubectl get ipaddresspool -n metallb-system -o yaml` with `docker network inspect kind -f '{{(index .IPAM.Config 0).Subnet}}'`. The `nodeAssigned` event on the Service names the node answering ARP. More: [LoadBalancers, DNS and Services, Task 1](./operate/load-balancer-dns-and-services.md#task-1-ip-assigned-but-unreachable-missing-l2advertisement).
 
 ### Argo CD `OutOfSync`, `ComparisonError`, or Stuck `Terminating`
-- **Access & inspect:** `kubectl port-forward svc/argocd-server -n argocd 8080:443 &`, then `argocd app get <app>` and `argocd app diff <app>`.
+- **Access & inspect:** `kubectl port-forward svc/argocd-server -n argocd 8080:443 &`, then `argocd app get <app> --grpc-web` and `argocd app diff <app> --grpc-web`. Full guide: [Operate Argo CD](./operate/argocd.md#task-5-break-it-three-ways-and-fix-it).
 - **`ComparisonError` / `InvalidSpecError`:** Repo-server cannot render the Helm chart or Kustomize overlay (`kubectl logs -n argocd deploy/argocd-repo-server --tail=50`). Trigger a hard refresh with `argocd app get <app> --hard-refresh --grpc-web`.
-- **Ownership collision adopting Helm release:** two installers claim the same objects (`Invalid ownership metadata`). Uninstall the Helm release (`bash stages/stage5/scripts/teardown.sh --mode helm`) before bootstrapping Argo CD.
+- **Ownership collision adopting Helm release:** `invalid ownership metadata` (`Invalid ownership metadata`) or objects flipping between owners means Helm and Argo CD both manage them. Uninstall the Helm release (`bash stages/stage5/scripts/teardown.sh --mode helm`) before bootstrapping Argo CD. To adopt deliberately, set `prune: false` on the Application until `argocd app diff` is clean.
 - **Practise:** [Operate Helm](./operate/helm.md), [Operate Argo CD](./operate/argocd.md).
 - **Stuck `Terminating` on `Application` or `argocd` namespace:** If the controller was deleted before the `Application` finished pruning, `metadata.finalizers` (`resources-finalizer.argocd.argoproj.io`) blocks deletion forever. Remove the finalizer on the stuck `Application` with `kubectl patch application <app> -n argocd --type merge -p '{"metadata":{"finalizers":null}}'` before deleting the `argocd` namespace.
+- **`apollo11-prod` `Synced` + `Degraded` after its first sync:** `values-prod.yaml` requests `v1.0.0`, which is not built locally and not yet published to GHCR. Sync is correct, the image is missing. See the guided observation in [Stage 5, Step 6](./stage-5#step-6-argo-cd-git-applies-the-change).
+- **A values-file change in Git renders no diff:** a Helm `parameters` entry on the Application overrides every values file. Check with `argocd app get <app> --show-params --grpc-web`; remove it with `argocd app unset <app> -p <key> --grpc-web` (or in Git).
+- **`argocd app rollback` refused:** Argo CD refuses rollback while automated sync is on. Run `argocd app set <app> --sync-policy none --grpc-web`, roll back, then `git revert` and restore the Application.
+- **HPA-managed replicas keep resetting (Stage 7):** ignore `/spec/replicas` in `ignoreDifferences` **and** set the sync option `RespectIgnoreDifferences=true`; the first only hides the diff, the second keeps the field out of the apply.
+- **Fork CI: `denied: permission_denied` or `ImagePullBackOff` on `ghcr.io/<you>/...`:** set `IMAGE_PREFIX` in your fork's `main.yml` to your lowercase owner, and make the GHCR package public or add an `imagePullSecret`. See [Operate GitHub Actions](./operate/github-actions.md#task-2-run-the-pipeline-in-your-fork-and-fix-the-first-failure).
 
 ---
 
 ## 🔭 6. Observability Failures (Stage 6)
 
+Operator guides: [Prometheus](./operate/prometheus.md) · [Alerting](./operate/alerting.md) · [Grafana](./operate/grafana.md) · [OTel, Loki and Tempo](./operate/otel-loki-tempo.md).
+
 | Tool | Symptom | Root Cause | First Command / Fix |
 |---|---|---|---|
-| **Prometheus** | Target missing from `/targets` | `ServiceMonitor` wrong namespace, missing `app.kubernetes.io/part-of: apollo-airlines` label, or `port` is a quoted number or a name the Service lacks (`port` is a Service port **name**; use `targetPort` for a number; an unquoted number is rejected by the API server) | `kubectl get servicemonitor -n apollo-observability --show-labels`; verify `Prometheus/apollo` selectors & `config-reloader` logs |
-| **Prometheus** | Target `DOWN` in `/targets` | App Pod failing readiness or wrong `path` (`/metrics`) | Check `lastError` via `curl -s localhost:19090/api/v1/targets \| jq '.data.activeTargets[] \| select(.health!="up")'` |
-| **Prometheus** | `PrometheusRule` never evaluates | Missing `namespace: apollo-observability` or `part-of: apollo-airlines`, or PromQL syntax error | `promtool check rules /tmp/rules.yaml`; check `kubectl logs -n apollo-observability deploy/prometheus-operator` |
-| **Alertmanager** | Alert firing in Prometheus, absent in `alert-receiver` | `group_wait`/`for` window still counting down, active silence, or wrong `alerting.alertmanagers` ref | `curl -s localhost:19090/api/v1/alertmanagers`; `curl -s localhost:19093/api/v2/alerts` and `curl -s localhost:19093/api/v2/silences` |
-| **Grafana** | Panels show `No data` or datasource error | Empty time window, wrong datasource UID, or Prometheus/Loki/Tempo Pod not Ready | Click **Connections → Data sources → Save & test**; `kubectl logs -n apollo-observability deploy/grafana` |
-| **Loki / Alloy** | LogQL `{app="booking"}` returns 0 lines | Alloy maps pod label `app` to Loki label **`service`**, not `app` (and JSON field is `message`, not `msg`) | Query `{namespace="apollo-airlines-apps", service="booking"}`; inspect `kubectl logs -n apollo-observability ds/alloy` |
-| **Tempo / OTel** | Traces missing for a request | Missing `traceparent` propagation, `OTEL_EXPORTER_OTLP_ENDPOINT` pointing to wrong host/port (`4317`), or `10s` flush window | `kubectl logs -n apollo-observability ds/otel-collector`; check `:13133` health & `deploy/tempo` `/ready` |
-| **Blackbox** | `probe_success == 0` | `HTTPRoute` deleted, `frontend` Pod down, or `https_apollo` missing `ca.crt` in `blackbox-trust` | `curl "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true"` |
-| **Prometheus** | Target removed but `ApolloServiceDown` never fires | `up` has no series once the ServiceMonitor is gone | Alert on `absent(up{job="<svc>"})` ([Operate alerting, Task 2](./operate/alerting.md#task-2-write-an-alert-and-test-it-offline)) |
+| **Prometheus** | Target missing from `/targets` | `ServiceMonitor` wrong namespace, missing `app.kubernetes.io/part-of: apollo-airlines` label, or `endpoints[].port` is a quoted number (`"8082"`) or a name the Service lacks (no error, nothing scraped) | `kubectl get servicemonitor -n apollo-observability --show-labels`; compare `endpoints[].port` with `kubectl get svc <svc> -o jsonpath='{.spec.ports[*].name}'`; verify `Prometheus/apollo` selectors & `config-reloader` logs |
+| **Prometheus** | `kubectl apply` rejects a `ServiceMonitor` with `port: 8082` | `endpoints[].port` is a string (a Service port **name**); an unquoted number fails API schema validation | Use the port name (`http`), or put the number in `targetPort`; `kubectl explain servicemonitor.spec.endpoints.port` |
+| **Prometheus** | Service scaled to 0 / target removed, `ApolloServiceDown` silent | No endpoints or ServiceMonitor means no target and no `up` series, so `up == 0` never matches | Alert on `absent(up{job="<svc>"})` (returns `1`; [Operate Prometheus](./operate/prometheus.md#break-and-fix-tell-down-from-missing), [Operate alerting, Task 2](./operate/alerting.md#task-2-write-an-alert-and-test-it-offline)) |
+| **Prometheus** | Target `DOWN` in `/targets` | App Pod failing readiness or wrong `path` (`/metrics`) | Check `lastError` via `curl -s localhost:19090/api/v1/targets \| jq '.data.activeTargets[] \| select(.health!="up")'` ([Operate Prometheus](./operate/prometheus.md#break-and-fix)) |
 | **Prometheus** | Query empty while the target is up | Range shorter than 2 scrapes (`[30s]` at a 30s interval), or a wrong label value (`identity-service` vs `identity`) | `count by (service) (http_requests_total)` |
 | **Prometheus** | Series count climbs; identity has many `path` values | Raw-URL path labels on 404 in identity | `topk(5, count by (path) (http_requests_total{service="identity"}))`; `metricRelabelings` ([Operate Prometheus, Task 5](./operate/prometheus.md#task-5-find-and-contain-a-cardinality-leak)) |
-| **Prometheus** | CrashLoop with `no space left on device` | 30d retention on a 1Gi PVC with no `retentionSize` | `kubectl exec prometheus-apollo-0 -c prometheus -- df -h /prometheus`; patch `spec.retentionSize` |
-| **Alertmanager** | ConfigMap edited, routing unchanged | No config reloader in Stage 6 | `kubectl exec deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload` |
+| **Prometheus** | Queries stop, Pod crash-loops with `no space left on device` / WAL errors | 30d retention on a 1Gi `prometheus-apollo` PVC with no `retentionSize` | `kubectl exec -n apollo-observability prometheus-apollo-0 -c prometheus -- df -h /prometheus`; `curl -s localhost:19090/api/v1/status/tsdb`; patch `spec.retentionSize` |
+| **Prometheus** | `PrometheusRule` never evaluates | Missing `namespace: apollo-observability` or `part-of: apollo-airlines`, or PromQL syntax error | `promtool check rules /tmp/rules.yaml`; check `kubectl logs -n apollo-observability deploy/prometheus-operator` |
+| **Alertmanager** | Alert firing in Prometheus, absent in `alert-receiver` | `group_wait`/`for` window still counting down, active silence, or wrong `alerting.alertmanagers` ref | `curl -s localhost:19090/api/v1/alertmanagers`; `curl -s localhost:19093/api/v2/alerts` and `curl -s localhost:19093/api/v2/silences`; walk [Operate alerting](./operate/alerting.md#break-and-fix) |
+| **Alertmanager** | Edited `alertmanager-config`, routing unchanged | Apollo's Alertmanager is a plain Deployment with **no config-reloader** (no Operator `Alertmanager` CR) | After the kubelet syncs the volume (~1 min): `curl -X POST localhost:19093/-/reload` (or `kubectl exec deploy/alertmanager -- wget -qO- --post-data= http://127.0.0.1:9093/-/reload`); confirm with `curl -s localhost:19093/api/v2/status \| jq -r .config.original`. Under Helm/Argo CD, change the chart, not the ConfigMap |
 | **Alertmanager** | Silence expired, no new notification | Alert already delivered; waits `repeat_interval` (1h) | Expected behaviour |
-| **Grafana** | "Cannot save provisioned dashboard" | File provider without `allowUiUpdates` | Save as a copy, or change the ConfigMap |
+| **Grafana** | Panels show `No data` or datasource error | Empty time window, wrong datasource UID, or Prometheus/Loki/Tempo Pod not Ready | Click **Connections → Data sources → Save & test**; `kubectl logs -n apollo-observability deploy/grafana` |
+| **Grafana** | "Cannot save provisioned dashboard" | File provider without `allowUiUpdates`: file-provisioned dashboards cannot be saved over from the UI; a "Save as" copy lives only in the `grafana-data` PVC, not in Git | Export the JSON and ship it through the chart ([Operate Grafana](./operate/grafana.md#task-6-load-your-dashboard-the-way-the-chart-does)) |
 | **Grafana** | New dashboard ConfigMap never appears | The projected volume lists ConfigMaps explicitly | Add it to `deploy/grafana` `volumes[dashboards].projected.sources` |
-| **Loki** | `\| json` adds `service_extracted` | Body `service` clashes with the stream label | Filter on `service_extracted` |
+| **Loki / Alloy** | LogQL `{app="booking"}` returns 0 lines, or `\| json` adds `service_extracted` | Alloy maps pod label `app` to Loki label **`service`**, not `app` (and JSON field is `message`, not `msg`); body `service` collides with the stream label | Query `{namespace="apollo-airlines-apps", service="booking"}`; filter on `service_extracted` after `\| json`; inspect `kubectl logs -n apollo-observability ds/alloy` |
+| **Loki** | `\| json` results carry `__error__="JSONParserErr"` | Gin `[GIN]` access lines are plain text | Add `!= "[GIN]"` before `\| json`, or `\| __error__=""` after ([Operate OTel, Loki and Tempo](./operate/otel-loki-tempo.md#task-3-logql-workout)) |
 | **Loki** | PVC fills; old logs never expire | Compactor retention not enabled | `kubectl exec deploy/loki -- df -h /var/loki` |
-| **OTel** | `otelcol_exporter_send_failed_spans` rising | Exporter cannot reach Tempo | `kubectl logs ds/otel-collector -n apollo-observability` |
+| **Tempo / OTel** | Traces missing for a request, or `otelcol_exporter_send_failed_spans` rising | Missing `traceparent` propagation, `OTEL_EXPORTER_OTLP_ENDPOINT` pointing to wrong host/port (`4317`), `10s` flush window, or Tempo unreachable | `kubectl logs -n apollo-observability ds/otel-collector`; check `:13133` health & `deploy/tempo` `/ready`. Collector logs `Exporting failed ... Will retry` = Tempo unreachable; Pods stay Ready. Compare `otelcol_receiver_accepted_spans` vs `otelcol_exporter_sent_spans` (`:8888`, [Operate OTel, Loki and Tempo](./operate/otel-loki-tempo.md#task-1-read-the-collectors-own-health)) |
+| **Tempo / TraceQL** | `{ service.name = "booking" }` returns an error or nothing | TraceQL attributes need a scope | Use `{ resource.service.name = "booking" }` or `.service.name` ([Operate OTel, Loki and Tempo](./operate/otel-loki-tempo.md#task-4-traceql-workout)) |
+| **Tempo / Grafana** | Service Graph / node graph tab empty | Tempo `metrics_generator` is not enabled in Stage 6 | Expected; read the trace waterfall instead |
+| **Blackbox** | `probe_success == 0` | `HTTPRoute` deleted, `frontend` Pod down, or `https_apollo` missing `ca.crt` in `blackbox-trust` | `curl "localhost:19115/probe?target=http://frontend.apollo-airlines-ui.svc:3000/healthz&module=http_2xx&debug=true"` |
 
 Full tasks: [Operate Prometheus](./operate/prometheus.md), [Alerting](./operate/alerting.md), [Grafana](./operate/grafana.md), [OTel, Loki and Tempo](./operate/otel-loki-tempo.md).
 
@@ -585,20 +698,25 @@ Full tasks: [Operate Prometheus](./operate/prometheus.md), [Alerting](./operate/
 | **VPA** | `kubectl get vpa` has empty recommendations | VPA disabled in `dev` (`apply.sh --env dev --with-vpa` needed; undo it with `apply.sh --env dev --skip-build` before `verify.sh --env dev`) or `vpa-recommender` still warming up | `kubectl get deploy,pods -n kube-system \| grep vpa`; `kubectl logs -n kube-system deploy/vpa-recommender` |
 | **Redis** | `/healthz/ready` shows `"cache":"unreachable"` | `redis-0` Pod down or `REDIS_URL` misconfigured; `search` fails open to PostgreSQL | `kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli PING`; check `INFO stats` |
 | **Redis** | Cache hit ratio stays `0%` (`MISS`) | `SEARCH_DATE` outside seeded 31-day window, `TTL` expired (`300s`), or memory eviction (`128Mi`) | `redis-cli SCAN 0 MATCH 'search:*'`; `redis-cli INFO memory` (`evicted_keys`) |
-| **`k6`** | Process exits with code `99` | One or more `thresholds` (e.g., `p(95)` latency or `http_req_failed`) breached | Inspect stdout `http_req_duration` & `dropped_iterations`; check Pod CPU throttling and DB/Redis health |
-| **CNPG** | Standby out of sync or failover slow | `Cluster` Pod pending/evicted or replication slot lag | `kubectl describe cluster booking-lab -n apollo-data-lab`; check `pg_stat_replication` |
+| **`k6`** | Process exits with code `99` | One or more `thresholds` (e.g., `p(95)` latency or `http_req_failed`) breached | Inspect stdout `http_req_duration{scenario:…}` & `dropped_iterations`; check Pod CPU throttling and DB/Redis health. In `--summary-export` JSON, `"thresholds": {"p(95)<200": true}` means **failed** |
+| **`k6`** | Process exits with code `107` | Script exception, or `fail()` in `setup()` (no seeded flights for `SEARCH_DATE`) | Read the first error line; set `SEARCH_DATE` inside the seeded window |
+| **`k6`** | `dropped_iterations` > 0 with low `http_req_waiting` and idle Pods | Load generator saturated (host CPU, `maxVUs`, single `port-forward` tunnel) | Raise `maxVUs`, use a quieter host or the Gateway path (`capacity.js`). See [Operate k6](./operate/k6.md#two-real-runs-interpreted-server-vs-load-generator) |
+| **CNPG** | Standby out of sync, failover slow, or `currentPrimary` ≠ `targetPrimary` for minutes | Instance Pod `Pending` (local-path PVC pinned to a lost node), standby still cloning, replication slot lag, or operator error | `kubectl -n apollo-data-lab get cluster booking-lab -o jsonpath='{.status.phase} {.status.instancesStatus}'`; `kubectl describe cluster booking-lab -n apollo-data-lab`; check `pg_stat_replication` & `kubectl -n cnpg-system logs deploy/cnpg-cloudnative-pg --tail=50`; see [CloudNativePG lab troubleshooting](./labs/cloudnativepg#troubleshooting) |
 | **`kubectl debug`** | `--profile=restricted` container never starts; `container has runAsNonRoot and image will run as root` | The debug image runs as root | Add `--custom` with `runAsUser: 65534` (see [command reference §10](./command-reference.md)) |
 | **Velero** | `velero restore` shows `Completed` but data did not change | The restore skips existing objects | `velero restore describe <r>`, Warnings section; use `--namespace-mappings` or delete first ([Operate Velero](./operate/velero-backup-restore.md)) |
 | **Terraform (EKS)** | `terraform validate` in `stages/eks/terraform`: `Reference to undeclared module` | Known prototype defect 6 | See [EKS reference](./eks.md) |
-| **Falco** | Expected security alert never fires | Rule syntax error, wrong `modern_ebpf` kernel hook, or noisy rule suppressed | `kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml`; check `:8765/metrics` |
+| **Falco** | Expected security alert never fires | Driver not started, rule syntax/load error, wrong `modern_ebpf` kernel hook, condition doesn't match, or kernel drops | Startup log (`modern BPF probe`, `schema validation: ok`); `kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml`; compare event fields with the condition; `grep -i drop` in logs; check `:8765/metrics` |
+| **Pod Security Admission** | Deployment applied, `READY 0/N`, no Pods | PSA `enforce` rejects the Pods, not the Deployment | `kubectl describe rs -l app=<name>` → `FailedCreate ... violates PodSecurity` |
 
 ---
 
 ## 🧰 Quick Diagnostic Command Cheat Sheet
 
 ```bash
-# Find all failing pods across the entire cluster
-kubectl get pods -A | grep -vE "(Running|Completed)"
+# Pods not Running/Succeeded across the cluster
+kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded
+# Pods that ARE Running but not Ready (the silent readiness failure a phase filter hides)
+kubectl get pods -A -o json | jq -r '.items[] | select(.status.phase=="Running") | select(any(.status.conditions[]?; .type=="Ready" and .status!="True")) | "\(.metadata.namespace)/\(.metadata.name)"'
 
 # Stream logs of all pods with a specific label
 kubectl logs -n apollo-airlines-apps -l app=booking --tail=50 -f

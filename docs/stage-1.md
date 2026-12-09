@@ -248,7 +248,7 @@ kubectl rollout status deploy/search -n apollo-airlines
 
 - **Self-healing:** the deleted name is gone for good. The ReplicaSet made a *new* Pod to get back to two. That is reconciliation, the idea from Ignition, now doing real work.
 - **The rollout:** changing the image changes the Pod template, so the Deployment creates a second ReplicaSet and scales it up while scaling the old one down. With the default `maxUnavailable` setting, an old Pod is not removed until a new one is Ready. Because the new Pods never become Ready, the old ones keep serving. A bad release stalls instead of causing an outage.
-- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. It changes only the live Deployment: your files and the `kubectl.kubernetes.io/last-applied-configuration` annotation still describe the broken version, so fix the source before the next `kubectl apply`.
+- **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. `rollout undo` changes only the live Deployment: the file on disk and the `kubectl.kubernetes.io/last-applied-configuration` annotation still describe the broken version you last applied, so fix the source and re-run `kubectl apply` afterwards to bring file and cluster back into agreement. [Three-way merge, drift, and Server-Side Apply](./operate/kubectl-from-blank.md#task-5-three-way-merge-drift-and-server-side-apply) explains the annotation.
 
 Now verify two controller boundaries that surprise newcomers:
 
@@ -331,6 +331,9 @@ kubectl delete job stage1-backoff-lab -n apollo-airlines
 | `CrashLoopBackOff` | App exits on start (bad env, DB unreachable) | `kubectl logs <pod> --previous` |
 | `CreateContainerConfigError` | ConfigMap or Secret key missing | `kubectl describe pod` → Events |
 | Job `Failed`, no flights in the API | Seed SQL failed | `kubectl logs job/init-<name>-db` |
+| `booking` or `search` `0/1` although nobody changed them | A dependency their `/readyz` calls (`flight`, `identity`, `notification`, their database) is not reachable | `kubectl port-forward pod/<pod> 18082:8082` then `curl localhost:18082/readyz`: the `detail` names the dependency |
+| Pods `1/1` Ready, Service calls refused | Service `targetPort` differs from the container port | `kubectl get endpointslice -l kubernetes.io/service-name=<svc> -o wide` (check `PORTS`) |
+| `kubectl` itself errors (`connection refused`, `No resources found in default namespace`) | Client side: cluster stopped, wrong context or namespace | [When kubectl itself fails](./flight-deck/kubectl-zero-to-hero#when-kubectl-itself-fails) |
 
 The [troubleshooting page](./troubleshooting) has more.
 
@@ -368,12 +371,12 @@ Keep Stage 1 running for one more detour. Every check on this page was a kubectl
 | [k9s](./flight-deck/k9s) | Steps 3–8's checks (and Ignition's) in a keyboard-driven terminal UI |
 | [Headlamp](./flight-deck/headlamp) | The same checks in a graphical UI, with a map of Deployments, ReplicaSets, Pods and Services |
 
-They only look; nothing in them changes Apollo. To practise operating on your own, the runbooks below change things and break things on purpose:
+They mostly inspect, changing Apollo only in small, reversible ways (the k9s and Headlamp drills delete one `booking` Pod so its ReplicaSet replaces it); everything that mutates freely happens on a separate sandbox cluster. To practise writing manifests, mutating live objects, and breaking things on purpose, work through the operate runbooks below:
 
 | Runbook | What you do |
 |---|---|
-| [Debug broken workloads](./operate/debugging-workloads.md) | Diagnose six hidden faults injected by `learner-work/stage1/mystery-faults.sh` |
-| [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) | Write a ConfigMap, Secret, Deployment, Service, Job and CronJob from empty files; use every mutating verb |
+| [Debug broken workloads](./operate/debugging-workloads.md) | Diagnose six hidden faults injected by `learner-work/stage1/mystery-faults.sh` and solve [multi-tool `fault-drill.sh` rounds](./operate/debugging-workloads.md#task-4-multi-tool-rounds-with-fault-drillsh-kubectl-k9s-headlamp) (kubectl, k9s, Headlamp) |
+| [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) | Write a ConfigMap, Secret, Deployment, Service, Job and CronJob from empty files; use every mutating verb; run a [reversible ConfigMap rollout](./operate/kubectl-from-blank.md#task-6-reversible-configmap-rollout) |
 | [Operate kind clusters](./operate/kind-operations.md) | Write a kind config, map ports, load images, export node logs |
 | [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md) | Scale, edit, shell, port-forward and diagnose from the UIs |
 

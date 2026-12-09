@@ -10,7 +10,8 @@ description: "How volumeClaimTemplates, PVC retention vs PV reclaim policies wor
 :::info[What you will build and learn]
 - Understand how `volumeClaimTemplates` creates one dedicated PVC per StatefulSet ordinal.
 - Distinguish **PVC retention** (does deleting a StatefulSet delete its PVCs?) from **PV reclaim policy** (`Delete` vs. `Retain`).
-- Inspect how Stage 3 configures **Redis AOF + RDB persistence** (`--appendonly yes`) on `redis-0`.
+- Inspect how Stage 3 configures **Redis AOF + RDB persistence** (`--appendonly yes`) on `redis-0`, and how to tell whether it is working.
+- Change a StatefulSet safely: which edits roll Pods, which are forbidden, and which (a major Postgres version) need a dump and restore.
 :::
 
 ## How `volumeClaimTemplates` works
@@ -54,12 +55,42 @@ Because default `persistentVolumeClaimRetentionPolicy` is `Retain` and `--cascad
 
 All three are worked through on Apollo's objects in [Operate PostgreSQL, Redis and PVCs, Tasks 6–7](../../operate/postgres-and-pvcs.md#task-6-scale-a-statefulset-up-and-back-down).
 
+## Updating a StatefulSet safely
+
+A StatefulSet rollout replaces Pods one ordinal at a time, highest first, and waits for each to be Ready. With `replicas: 1`, every template change is a short outage of that database, because `-0` must stop before its replacement can mount the same claim.
+
+| Change | What happens | How to do it safely |
+|---|---|---|
+| Pod template (env, probes, resources, image *minor* tag such as `15.6` → `15.8`) | Rolling restart, same PVC | `kubectl diff -f <file>`, `kubectl apply -f <file>`, `kubectl rollout status sts/<db> -n apollo-airlines-apps` |
+| Roll back a template change | Previous `ControllerRevision` is re-applied | Re-apply the old file from git. `kubectl rollout undo sts/<db>` also works but leaves `last-applied-configuration` stale |
+| Canary one ordinal of many | Only ordinals `>= partition` update | `spec.updateStrategy.rollingUpdate.partition: <N>`, then lower it |
+| `volumeClaimTemplates` | Forbidden on update | Orphan-delete and re-apply (above); existing PVCs keep their old spec |
+| Image *major* version (`postgres:15` → `16`) | New server refuses the old data directory: `FATAL: database files are incompatible with server` | Not a rollout. Dump, start the new version on a fresh volume, restore. Never delete the PVC to "fix" the crash loop |
+
+```bash
+kubectl rollout history sts/booking-db -n apollo-airlines-apps
+kubectl get controllerrevisions -n apollo-airlines-apps -l app=booking-db
+```
+
+StatefulSets keep their revision history as `ControllerRevision` objects, the counterpart of a Deployment's old ReplicaSets. [Operate PostgreSQL, Redis and PVCs](../../operate/postgres-and-pvcs.md#safe-statefulset-updates-and-major-version-upgrades) has the full workflow.
+
 ## Two separate deletion rules: PVC retention vs. PV reclaim
 
 | Policy | Where it lives | What it decides | Default in Stage 3 |
 |---|---|---|---|
 | **PVC retention** (`persistentVolumeClaimRetentionPolicy`) | `StatefulSet.spec` | Does deleting or scaling down the StatefulSet delete the **PVC**? | `Retain` (PVCs survive `kubectl delete sts`) |
 | **PV reclaim policy** (`persistentVolumeReclaimPolicy`) | `StorageClass` / `PV.spec` | Once a **PVC is deleted**, does the underlying **PV + disk** get wiped or kept? | `Delete` (`local-path` wipes files when PVC is deleted) |
+
+Both policies are fields you author. The retention policy sits in the StatefulSet spec (the values shown are the defaults):
+
+```yaml
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain   # Delete = remove PVCs when the StatefulSet is deleted
+    whenScaled: Retain    # Delete = remove the PVC of each ordinal removed by a scale-down
+```
+
+The reclaim policy is set on the StorageClass (`reclaimPolicy: Retain`) and copied onto each PV it provisions. To keep one existing PV, patch it: `kubectl patch pv <pv> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`.
 
 So in Stage 3:
 - `kubectl delete pod booking-db-0` → PVC stays `Bound`, files survive.
@@ -85,13 +116,30 @@ Mounting a PVC at `/data` does **nothing** if `redis-server` keeps everything in
               mountPath: /data
 ```
 
-Notice each CLI flag and value is its own list item under `command:`. Verify Redis AOF is active on the live cluster:
+Notice each CLI flag and value is its own list item under `command:`.
+
+What is at stake: in Stage 3, Redis holds `notifications:queue`, the list the `notification` service `LPUSH`es booking events onto. The `search:*` cache arrives in later stages. `--appendfsync everysec` means a crash can lose up to about one second of queued notifications. `FLUSHALL` would lose all of them.
+
+Verify Redis persistence is active and healthy on the live cluster:
 
 ```bash
 kubectl exec -n apollo-airlines-apps redis-0 -- ls -la /data/appendonlydir
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli INFO persistence | grep -E 'aof_enabled|aof_last_write_status|rdb_last_bgsave_status'
+kubectl exec -n apollo-airlines-apps redis-0 -- redis-cli LLEN notifications:queue
 ```
 
-*(You will prove Redis key survival across `kubectl delete pod redis-0` in Step 5 of the [Stage 3 walkthrough](../../stage-3). Checking `INFO persistence`, taking a `BGSAVE` copy and repairing a damaged AOF are in [Operate PostgreSQL, Redis and PVCs, Task 8](../../operate/postgres-and-pvcs.md#task-8-check-and-copy-redis-persistence).)*
+```text
+appendonly.aof.1.base.rdb   appendonly.aof.1.incr.aof   appendonly.aof.manifest
+aof_enabled:1
+aof_last_write_status:ok
+rdb_last_bgsave_status:ok
+```
+
+- **Multi-part AOF (Redis 7):** the `.base.rdb` is a snapshot, the `.incr.aof` logs writes since that snapshot, and the manifest lists which files make up the current state. `BGREWRITEAOF` (or Redis on its own as the log grows) writes a new base and starts an empty incremental file.
+- **`aof_last_write_status:err`** usually means the disk is full. Redis then rejects writes with `MISCONF`.
+- **A corrupt AOF stops Redis from starting** (`Bad file format reading the append only file`). The repair with `redis-check-aof --fix` truncates from the first bad record, so it costs data. [Operate PostgreSQL, Redis and PVCs](../../operate/postgres-and-pvcs.md#repair-a-corrupt-redis-aof) walks through it.
+
+*(You will prove Redis key survival across `kubectl delete pod redis-0` in Step 5 of the [Stage 3 walkthrough](../../stage-3#step-5-see-the-data-survive-a-pod-replacement). Checking `INFO persistence`, taking a `BGSAVE` copy and repairing a damaged AOF are in [Operate PostgreSQL, Redis and PVCs, Task 8](../../operate/postgres-and-pvcs.md#task-8-check-and-copy-redis-persistence).)*
 
 ## Check your understanding
 
