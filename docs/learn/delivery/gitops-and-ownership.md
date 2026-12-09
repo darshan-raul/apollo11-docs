@@ -184,13 +184,13 @@ spec:
 | `PruneLast=true` | Creates/updates new objects first and prunes removed ones at the end of the sync to prevent brief outages. |
 | `ApplyOutOfSyncOnly=true` | Applies only resources with actual diffs rather than all 58+ manifests on every sync. |
 | `revisionHistoryLimit` | Caps stored `status.history` entries (`10` in `dev`/`staging`, `50` in `prod`) available to `argocd app rollback`. |
-| `source.helm.parameters` | Helm `--set` values. Argo CD's precedence is `parameters > valuesObject > values > valueFiles`, so Apollo's `image.repository`, `image.tag`, namespaces and platform toggles come from the Application, not from `values-<env>.yaml`. Editing `image.tag` in a values file changes nothing; change the parameter. |
+| `source.helm.parameters` | Helm `--set` values. Argo CD's precedence is `parameters > valuesObject > values > valueFiles`, so at the pinned commit `18c887e`, Apollo's `image.repository`, `image.tag`, namespaces, and platform toggles come from the Application, not from `values-<env>.yaml`. At the pin, editing `image.tag` in a values file changes nothing unless you change or unset the parameter. |
 
 #### Where a Helm value really comes from
 
-Argo CD merges Helm inputs in this order, lowest to highest: the chart's `values.yaml` → each `valueFiles` entry in order → `values`/`valuesObject` → `parameters`. **A `parameters` entry beats every values file.** If an Application pinned `image.tag` as a parameter, a reviewed change to `values-prod.yaml` would render no diff at all.
+Argo CD merges Helm inputs in this order, lowest to highest: the chart's `values.yaml` → each `valueFiles` entry in order → `values`/`valuesObject` → `parameters`. **A `parameters` entry beats every values file.** If an Application pins `image.tag` as a parameter, a reviewed change to `values-prod.yaml` renders no diff at all.
 
-That is why Apollo's Applications set parameters only for *where* a release runs (namespaces, cluster-scoped switches, `image.repository` for the local-image route) and leave `image.tag` to `values-<env>.yaml`. Check what an Application really uses:
+That is why, after the course pin, Apollo11 updated its Applications to set parameters only for *where* a release runs (namespaces, cluster-scoped switches, `image.repository` for the local-image route) and leave `image.tag` to `values-<env>.yaml`. Check what an Application really uses:
 
 ```bash
 argocd app get apollo11-prod --show-params --grpc-web                          # values files + overrides

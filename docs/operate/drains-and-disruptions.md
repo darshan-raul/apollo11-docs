@@ -366,7 +366,7 @@ With `preStop`, expect only `200`. Without it, `503` or `000` (connection reset)
 
 Restore: `kubectl apply -f stages/stage4/k8s/apps/booking/ && kubectl rollout status deploy/booking -n $NS`.
 
-For blind practice across five Stage 4 faults (including liveness, PDB, and placement drills), run `bash stages/stage4/scripts/fault-drill.sh --inject` (see [Stage 4 Step 8](../stage-4.md#step-8-blind-troubleshooting-fault-drillsh)).
+For blind practice across five Stage 4 faults (readiness, liveness, missing config, taint placement, and OOM limit drills), run `bash stages/stage4/scripts/fault-drill.sh --inject` (see [Stage 4 Step 8](../stage-4.md#step-8-blind-troubleshooting-fault-drillsh)).
 
 ## Check yourself
 

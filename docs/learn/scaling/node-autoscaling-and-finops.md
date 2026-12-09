@@ -87,7 +87,7 @@ Production capacity needs **two coupled loops**: Pod scaling (HPA/VPA) and **Nod
 
 In Kubernetes, **you pay for `requests`, not `usage` and not `limits`**. If a `booking` Pod requests `500m` CPU (`0.5 vCPU`) and `1Gi` RAM while actually consuming `40m` CPU and `120Mi` RAM, `kube-scheduler` still reserves the full `500m`/`1Gi` slice—forcing the node autoscaler to launch more VMs for empty air.
 
-Use Stage 6's Prometheus (`kube-state-metrics` + `cAdvisor`) to measure **slack** (requested minus actually used):
+Use a production Prometheus stack running `kube-state-metrics` + `cAdvisor` to measure **slack** (requested minus actually used). *(Note: Stage 6/7's minimal Apollo Prometheus omits `kube-state-metrics` and `cAdvisor` scraping by default, so treat these as production reference queries—or add those targets first using the optional add-on in [Operate Prometheus](../../operate/prometheus.md#this-stack-compared-with-kube-prometheus-stack-and-cluster-metrics).)*
 
 ```promql
 # CPU slack per namespace (cores requested minus cores actually used)
@@ -110,7 +110,7 @@ To keep one runaway team or misconfigured chart from exhausting cluster budget, 
 1. **`LimitRange`:** sets default `requests`/`limits` and min/max bounds per container so an omitted `resources:` block doesn't break HPA or allow a single Pod to claim a whole node.
 2. **`ResourceQuota`:** caps total CPU, memory, PVC count, and `LoadBalancer` Services per namespace.
 3. **`PriorityClass` + `PodDisruptionBudget`:** protects customer-facing `booking` Pods from preemption by batch jobs while allowing safe node consolidation.
-4. **`ValidatingAdmissionPolicy` (built-in CEL admission, GA in K8s 1.30):** rejects Deployments without `requests`, unpinned `:latest` tags, or disallowed instance/cost labels directly inside `kube-apiserver` without running an external webhook server:
+4. **`ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding` (built-in CEL admission, GA in K8s 1.30):** rejects Deployments without `requests`, unpinned `:latest` tags, or disallowed instance/cost labels directly inside `kube-apiserver` without running an external webhook server (note that a policy stays inactive until paired with a binding):
 
 ```yaml
 # Built-in CEL admission check (no external webhook needed)
@@ -133,11 +133,23 @@ spec:
           'cpu' in c.resources.requests &&
           'memory' in c.resources.requests)
       message: "Every container must declare cpu and memory requests for HPA and FinOps visibility."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-cpu-memory-requests-binding
+spec:
+  policyName: require-cpu-memory-requests
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: apollo-airlines-apps
 ```
 
 ## Progressive delivery and zero-downtime DB migrations
 
-Even with perfect autoscaling, shipping a new Apollo version using canary or blue-green rollouts (Stage 10 Argo Rollouts) fails if the application release and database schema change are coupled tightly:
+Even with perfect autoscaling, shipping a new Apollo version using canary or blue-green rollouts (Stage 10 Argo Rollouts, extending the release practices from Stage 5's [Promotion and rollback](../delivery/promotion-and-rollback)) fails if the application release and database schema change are coupled tightly:
 
 - **Never run destructive migrations in the same rollout step as app code:** If `v2` drops a column `v1` still reads, rolling back `v2` during a canary failure leaves `v1` crashing against the new schema.
 - **Use expand-and-contract across two releases:**

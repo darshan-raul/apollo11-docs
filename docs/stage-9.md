@@ -128,6 +128,7 @@ The cloud stage is not implemented, but most of its mechanisms can be practised 
 | Terraform init/plan/apply/state/drift/import/destroy, modules | [Operate: Terraform on a local cluster](./operate/terraform-local) | $0 (kind + `hashicorp/kubernetes`) |
 | Velero backup, deletion, restore, clean-namespace rehearsal, failed BSL | [Operate: Velero backup and restore](./operate/velero-backup-restore) | $0 (kind + in-cluster MinIO) |
 | Drain, PDB headroom, `Pending` Pods (Cluster Autoscaler's trigger) | [Topology, scaling and upgrades](./learn/cloud/topology-scaling-and-upgrades) | $0 (`kind-apollo11`) |
+| Control-plane static Pods, kubeadm certs, etcd snapshot & scheduler recovery | [Operate: Control plane, etcd & upgrades](./operate/control-plane-and-upgrades) | $0 (kind) |
 | EKS, Pod Identity, EBS CSI, NLB, tag-scoped teardown | [Operate: EKS basics](./operate/eks-basics) | **Billable**, about $0.30–0.40/h; optional |
 
 ## You should now be able to explain

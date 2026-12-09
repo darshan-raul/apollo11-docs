@@ -114,7 +114,6 @@ apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata: { name: require-readonly-rootfs }
 spec:
-  validationFailureAction: Audit        # report only; switch to Enforce after the reports are clean
   background: true                      # also scan existing resources and write PolicyReports
   rules:
     - name: readonly-rootfs
@@ -122,6 +121,7 @@ spec:
         any:
           - resources: { kinds: [Pod], namespaces: [apollo-airlines-apps, apollo-airlines-ui] }
       validate:
+        failureAction: Audit            # report only; switch to Enforce after the reports are clean
         message: "Containers must set readOnlyRootFilesystem: true"
         pattern:
           spec:

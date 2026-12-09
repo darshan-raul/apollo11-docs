@@ -102,9 +102,14 @@ spec:
         - name: allocator
           image: busybox:1.36.1
           command: ["sh", "-c", "dd if=/dev/zero bs=1M count=40 | tr '\\0' 'a' > /tmp/buf && sleep 300"]
+          volumeMounts:
+            - {name: tmp-mem, mountPath: /tmp}
           resources:
             requests: {cpu: "50m", memory: "16Mi"}
             limits: {cpu: "100m", memory: "16Mi"}
+      volumes:
+        - name: tmp-mem
+          emptyDir: {medium: Memory}
 YAML
 
 # Incident D: Rollout + PDB deadlock blocks maintenance
@@ -215,7 +220,7 @@ kubectl -n capstone-drill get pods -l app=seat-allocator -o wide
 - **Evidence ladder:**
   - `get pods` shows `CrashLoopBackOff` / `OOMKilled`.
   - `describe pod` shows `Last State: Terminated`, **`Reason: OOMKilled`**, **`Exit Code: 137`**.
-- **Root cause:** Container writes a 40 MiB buffer into `/tmp` (`emptyDir`/container writable layer, backed by node RAM/tmpfs or cgroup page cache) while `resources.limits.memory` is capped at `16Mi`. Linux kernel cgroup OOM killer terminates PID 1 with `SIGKILL` (`137`).
+- **Root cause:** Container writes a 40 MiB buffer into `/tmp`, which is mounted as an in-memory `emptyDir` (`medium: Memory`), while `resources.limits.memory` is capped at `16Mi`. Exceeding the memory cgroup limit triggers the Linux kernel OOM killer, terminating PID 1 with `SIGKILL` (`Exit Code: 137`).
 - **Fix:** Raise `requests.memory` and `limits.memory` to `96Mi` (leaving headroom above the 40 MiB working set):
 
 ```bash

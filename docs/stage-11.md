@@ -170,4 +170,4 @@ drwxr-xr-x 1 darshan darshan  ... ..
 - Separate "adds a kind" from "builds a working controller".
 - Refuse to invent manifests for unimplemented stages.
 
-Finish with the [Core Capstone](./capstone).
+You have reached the end of the Apollo 11 Flight Plan. Return to the [Flight Plan & Overview](./index.md) or revisit the [Incident Simulation](./capstone-incident) anytime to sharpen your triage speed.

@@ -118,6 +118,7 @@ In the cloud, a `LoadBalancer` Service provisions a billable cloud Network Load 
 |---|---|---|
 | [Terraform on a local cluster](../operate/terraform-local) | `init`, `plan -out`, `apply`, `state`, drift, `import`, `destroy`, modules | $0 |
 | [Velero backup and restore](../operate/velero-backup-restore) | Velero + MinIO, file-system backup, restore, `--namespace-mappings`, failed BSL | $0 |
+| [Control plane, etcd & upgrades](../operate/control-plane-and-upgrades) | Static Pods, `kubeadm` certs, `etcdctl`/`etcdutl` snapshots, `kube-scheduler` break-and-fix | $0 |
 | [EKS basics (cost-guarded)](../operate/eks-basics) | eksctl, Pod Identity, EBS CSI, AWS Load Balancer Controller, tag-scoped audit | Billable, optional |
 
 Each $0 lab builds its own `apollo11-<lab>` kind cluster with a private kubeconfig. None is the Stage 9 implementation.

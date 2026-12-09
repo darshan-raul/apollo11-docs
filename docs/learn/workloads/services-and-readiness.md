@@ -118,7 +118,8 @@ Read the evidence on each rung:
 kubectl events -n apollo-airlines --types=Warning | grep -i readiness | tail -n 3
 kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=booking \
   -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
-kubectl port-forward -n apollo-airlines svc/booking 18082:8082        # fails: no Ready endpoint
+kubectl run -n apollo-airlines --rm -i --restart=Never net-check --image=busybox:1.36.1 -- \
+  wget -qO- -T 3 http://booking:8082/readyz || echo "Service unreachable: no Ready endpoints"
 BOOKING_POD=$(kubectl get pod -n apollo-airlines -l app=booking -o jsonpath='{.items[0].metadata.name}')
 kubectl port-forward -n apollo-airlines "pod/$BOOKING_POD" 18082:8082 >/dev/null 2>&1 & PF=$!
 sleep 2; curl -s http://127.0.0.1:18082/readyz; echo; kill "$PF"
@@ -128,13 +129,14 @@ sleep 2; curl -s http://127.0.0.1:18082/readyz; echo; kill "$PF"
 Warning   Unhealthy   pod/booking-6c9f7d8b5c-2xk4q   Readiness probe failed: HTTP probe failed with statuscode: 503
 10.244.1.12 ready=false
 10.244.2.19 ready=false
-error: ... does not have any active Endpoint
+wget: can't connect to remote host (10.96.x.x): Connection refused
+Service unreachable: no Ready endpoints
 {"status":"error","detail":"flight readiness request failed: Get \"http://flight:8081/readyz\": dial tcp 10.96.x.x:8081: connect: connection refused"}
 ```
 
 - **`RESTARTS` stays `0`.** A failing readiness probe only removes the Pod from Service traffic; the liveness probe (`/healthz`) only checks the process, so the kubelet leaves the container alone. Only a failing *liveness* probe makes the kubelet restart the container.
 - **The EndpointSlice keeps the addresses with `ready=false`.** A plain `kubectl get endpointslice` can still list them, so check the `ready` flag—kube-proxy stops sending them traffic.
-- **A Pod port-forward bypasses readiness.** `port-forward svc/…` needs a Ready endpoint; `port-forward pod/…` tunnels to the Pod regardless, which is how you read the `/readyz` body that names the broken dependency.
+- **Service routing honors readiness, while `kubectl port-forward` bypasses it.** In-cluster calls to `http://booking:8082` go through `ClusterIP` / `kube-proxy` and fail when every EndpointSlice entry has `ready=false`. By contrast, `kubectl port-forward` (even `svc/…`) tunnels directly to a Running Pod without checking readiness—so `port-forward pod/…` lets you read `/readyz` on an unready Pod and see which dependency broke.
 - **The failure appears one hop from its cause.** `flight` is the problem; `booking` and `search` show the symptom. Always read the `detail`. (Readiness that checks dependencies spreads one outage across every caller; Stage 4 splits `/healthz/ready` so `booking` only checks its own database.)
 
 Restore and watch them return to `1/1` without any restart:

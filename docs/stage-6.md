@@ -216,7 +216,7 @@ In [k9s](./flight-deck/k9s), `:pods apollo-observability` lists the whole stack:
 | Booking Service | Booking p50/p95/p99, error rate, requests by status code |
 | Service Errors | 5xx and 4xx rates and error % per service |
 | Service Runtime | Process CPU and resident memory per target |
-| Trace Viewer | A Traces panel with the TraceQL search `{ service.name = "booking" }`. Grafana's Traces visualization is built to show one trace; if the panel is empty, use Explore → Tempo → Search for the list |
+| Trace Viewer | A Traces panel with the TraceQL search `{ resource.service.name = "booking" }`. Grafana's Traces visualization is built to show one trace; if the panel is empty, use Explore → Tempo → Search for the list |
 
 - **Grafana operator workflow:**
   - **Dashboards & provisioning:** Browse **Dashboards → Apollo11** to open all five provisioned dashboards. Inspect the backing manifests with `kubectl get cm -n apollo-observability grafana-datasources grafana-dashboard-provider -o yaml` (`dashboards.yaml` mounts `/var/lib/grafana/dashboards`; provisioned dashboards set `editable: true` with no template variables—three of the five (`Booking Service`, `Service Errors`, `Trace Viewer`) explicitly include `"templating":{"list":[]}`, while `Apollo Overview` and `Service Runtime` omit `templating`).
@@ -621,7 +621,6 @@ The [troubleshooting page](./troubleshooting) has more.
 | Stage 4's CPU/memory requests were educated guesses | Wasted capacity or throttling, and nothing suggests better values | [Stage 7](./stage-7): VPA recommendations |
 | `kubectl top` returns nothing | No metrics-server on kind | [Stage 7](./stage-7) |
 | No cluster metrics: no kube-state-metrics, node-exporter or cAdvisor targets | PromQL cannot answer "how often did booking restart?" or "is identity CPU-throttled?" | Optional add-on in [Operate Prometheus](./operate/prometheus.md#this-stack-compared-with-kube-prometheus-stack-and-cluster-metrics); production stacks use kube-prometheus-stack |
-| Alerts fire but notify nobody | Routing, silence or receiver problem | Inspect Alertmanager alerts/silences and `svc/alert-receiver` payloads |
 | Grafana allows anonymous access; its admin password is in `values.yaml` | Anyone who reaches Grafana can read operations data | [Stage 8](./stage-8) (planned): Command Module (security) |
 | One Prometheus, one Loki, one Tempo, on local PVCs | Telemetry is lost if the node or volume is | [Stage 9](./stage-9) (planned): Lunar Orbit, on real cloud storage |
 | A rollout is gated only by readiness; nothing checks the error ratio before it continues | A bad release spends the error budget before anyone reacts | [Stage 10](./stage-10) (planned): Argo Rollouts mission |

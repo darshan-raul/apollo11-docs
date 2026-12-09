@@ -163,3 +163,5 @@ cd ~ && rm -rf ~/apollo11-labs/controlplane
 No. `kubelet` must never be newer than `kube-apiserver`. Always upgrade `kube-apiserver` (and the rest of the control plane) first, one minor version at a time, then cordon, drain, and upgrade worker nodes.
 
 </details>
+
+**Next:** [Capstone: A booking through Kubernetes](../learn/capstone/a-booking-through-kubernetes)

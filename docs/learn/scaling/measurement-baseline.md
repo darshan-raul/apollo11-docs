@@ -50,7 +50,7 @@ From the root of `Apollo11`, tear down Stage 6 cleanly so Stage 7 installs its u
 
 ```bash
 export KUBE_CONTEXT=kind-apollo11
-bash stages/stage6/scripts/teardown.sh
+bash stages/stage6/scripts/teardown.sh --purge
 bash stages/stage7/scripts/apply.sh --env dev
 
 kubectl get deploy metrics-server -n kube-system

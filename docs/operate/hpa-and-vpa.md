@@ -774,7 +774,7 @@ The CPU requests of every container in the Pod. The message reads `missing reque
 <details>
 <summary>Why does a `helm upgrade` during a spike briefly cut search to its floor?</summary>
 
-The pinned Deployment template always renders `replicas`. Helm's three-way merge sees the live value (raised by the HPA) differ from the chart and patches it back. Pass the current count, deploy through Argo CD (which ignores `/spec/replicas`), or use the post-pin chart behaviour that omits `replicas` while the HPA is enabled.
+The pinned Deployment template always renders `replicas`. With Helm 4's Server-Side Apply, `replicas` is owned by the Helm field manager and overwrites (or conflicts with) the HPA-raised replica count on upgrade. Pass the current count, deploy through Argo CD (which ignores `/spec/replicas`), or use the post-pin chart behaviour that omits `replicas` while the HPA is enabled.
 </details>
 
 **Next:** [Operate: k6 load tests](./k6.md).

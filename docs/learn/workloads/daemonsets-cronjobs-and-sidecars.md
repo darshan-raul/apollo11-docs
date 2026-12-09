@@ -59,12 +59,12 @@ Three fields prevent silent production outages when a scheduled run takes longer
 | `spec.successfulJobsHistoryLimit` / `failedJobsHistoryLimit` | Defaults: `3` / `1` | Keeps old completed/failed `Job` and `Pod` objects from piling up in `etcd` and cluttering `kubectl get pods`. |
 
 ```yaml
-# Pattern used by scheduled backup Jobs
+# Illustrative pattern (preview of Stage 3's scheduled backup CronJob; not yet deployed in Stage 1)
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: apollo-db-backup
-  namespace: apollo-airlines-apps
+  namespace: apollo-airlines
 spec:
   schedule: "0 2 * * *"
   concurrencyPolicy: Forbid        # skip next run if previous backup is still running
@@ -79,14 +79,14 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: backup
-              image: postgres:16-alpine
+              image: postgres:15-alpine
               command: ["sh", "-c", "pg_dump ..."]
 ```
 
 You can trigger any `CronJob` immediately during testing without waiting for the clock:
 
 ```bash
-kubectl create job --from=cronjob/apollo-db-backup manual-backup-1 -n apollo-airlines-apps
+kubectl create job --from=cronjob/apollo-db-backup manual-backup-1 -n apollo-airlines
 ```
 
 ## InitContainers vs. Native Sidecars

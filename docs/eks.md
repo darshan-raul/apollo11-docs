@@ -135,4 +135,4 @@ No module call named "eks" is declared in the root module.
 - Explain why Pod-replacement persistence is not AZ recovery.
 - Say why scripts in `stages/eks/` are reference-only.
 
-Next: [Stage 8](./stage-8) or back to [Stage 7](./stage-7).
+Next: [Stage 9: Lunar Orbit](./stage-9) or [Operate: EKS basics](./operate/eks-basics).

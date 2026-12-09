@@ -488,7 +488,7 @@ Before blaming a workload, make sure the client reached the right API server in 
 | `Error from server (Forbidden)` | RBAC denies your user (not on the kind admin user; common on shared clusters) | `kubectl auth whoami`; `kubectl auth can-i <verb> <resource> -n <ns>` |
 | `port-forward`: `bind: address already in use` | Another forward (or a local process) holds the local port | `ss -ltnp 'sport = :8082'` (Linux) or `lsof -i :8082`; choose another local port, e.g. `18082:8082` |
 | `port-forward` prints `lost connection to pod` and exits | The one Pod it picked was deleted or replaced (rollout, self-healing) | Run it again; it resolves a new Ready Pod |
-| `error: unable to forward port because pod is not running` / `does not have any active Endpoint` | No Ready Pod behind the Service | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` |
+| `error: unable to forward port because pod is not running` | Target Pod is not in `Running` phase (or no Pods match the Service selector); note that `port-forward` does not check readiness | `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` |
 | `exec: "sh": executable file not found in $PATH` | The image has no shell | `kubectl debug -it <pod> --image=busybox:1.36.1 --target=<container> -- sh` |
 | `Warning: v1 Endpoints is deprecated` | You queried the old `endpoints` type | Use `kubectl get endpointslice -l kubernetes.io/service-name=<svc>` |
 
