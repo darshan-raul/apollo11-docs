@@ -22,6 +22,9 @@ description: "The ten components, how one booking flows end to end, and how each
 
 Launchpad also includes an optional Dozzle log viewer (`--profile tools`, port `8085`). It is a helper tool, not part of the airline itself.
 
+- **React SPA (`frontend`):** NGINX only serves the static HTML and compiled JavaScript bundle—the React app runs **inside the passenger's browser**, so your browser dials backend APIs directly (`localhost:8080–8083` in Launchpad, `*.apollo.local` in Stage 2).
+- **JWT / Bearer token:** When you log in via `identity`, it returns a signed JSON Web Token (`JWT`); the browser sends it on later booking requests in the `Authorization: Bearer <token>` HTTP header.
+
 ## One booking, end to end
 
 <ArchitectureCanvas

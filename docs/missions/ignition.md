@@ -119,11 +119,11 @@ Ignition strips Apollo Airlines down to a single BusyBox HTTP Pod on a 3-node `k
 |---|---|---|---|
 | 1 | [Why Kubernetes?](../learn/cluster/why-orchestration) | Where single-host Compose stops and what Kubernetes reconciliation adds | 15 min |
 | 2 | [Architecture and the basic flow](../learn/cluster/architecture) | Boot your 3-node `kind` cluster right away and meet the control-plane and node parts live | 20 min |
-| 3 | [Pods](../learn/cluster/pods) | Run `apollo-shell`, watch in-place container restarts, and prove bare Pods aren't self-healing | 20 min |
-| 4 | [ReplicaSets](../learn/cluster/replicasets) | Build a 3-replica set, watch replacement after delete, and quarantine a Pod by label | 20 min |
-| 5 | [Deployments](../learn/cluster/deployments) | Roll out `v1` → `v2`, stall a broken image tag safely, and roll back with `rollout undo` | 20 min |
-| 6 | [The controller loop](../learn/cluster/controller-loop) | Pause `kube-controller-manager` to prove how Kubernetes recovers from missed events | 20 min |
-| 7 | [Objects and the API server](../learn/cluster/objects-and-api) | Master `api-resources`, `explain`, `--dry-run`, `diff`, and the 4-rung evidence ladder | 20 min |
+| 3 | [Objects and the API server](../learn/cluster/objects-and-api) | Master `api-resources`, `explain`, `--dry-run`, `diff`, Labels vs. Annotations, and the 5-rung evidence ladder | 20 min |
+| 4 | [Pods](../learn/cluster/pods) | Run `apollo-shell`, watch in-place container restarts, and prove bare Pods aren't self-healing | 20 min |
+| 5 | [ReplicaSets](../learn/cluster/replicasets) | Build a 3-replica set, watch replacement after delete, and quarantine a Pod by label | 20 min |
+| 6 | [Deployments](../learn/cluster/deployments) | Roll out `v1` → `v2`, stall a broken image tag safely, and roll back with `rollout undo` | 20 min |
+| 7 | [The controller loop](../learn/cluster/controller-loop) | Pause `kube-controller-manager` to prove how Kubernetes recovers from missed events | 20 min |
 
 ## Hands-on walkthrough & lab track
 

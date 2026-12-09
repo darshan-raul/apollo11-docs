@@ -210,4 +210,4 @@ As soon as `kube-controller-manager` starts, the ReplicaSet controller lists the
 kubectl delete deployment loop-demo
 ```
 
-Next, [Objects and the API server](./objects-and-api) finishes Ignition by showing the `kubectl` discovery tools you will use in every stage—and what actually happens inside `kube-apiserver` when you run `kubectl apply`.
+Next, put all of Ignition together in the [Ignition walkthrough](../../ignition) (`stages/ignition/scripts/verify.sh`), and then deploy all 10 Apollo Airlines services onto Kubernetes in [Stage 1 · Liftoff](../../missions/liftoff).

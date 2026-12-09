@@ -17,6 +17,8 @@ In Stages 1 and 2, deleting `booking-db` wiped every reservation because `emptyD
 
 ## Step 1: Tear down Stage 2 and deploy Stage 3
 
+*(Want to practice converting a Deployment to a StatefulSet first? Complete the offline Author-Before-Bootstrap exercise in `learner-work/stage3/`—see [Practice before bootstrapping (`learner-work/stage3/`)](../../stage-3#practice-before-bootstrapping-learner-workstage3)—before running `apply.sh`.)*
+
 Stage 2 must be torn down first so its old `emptyDir` database Deployments don't share Service selectors with Stage 3's new StatefulSets:
 
 ```bash

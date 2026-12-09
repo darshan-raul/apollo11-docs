@@ -75,16 +75,27 @@ kubectl diff -f stages/ignition/pod.yaml
 
 *(Exception: `ConfigMap` and `Secret` hold `data:` / `stringData:` instead of `spec`/`status` because no controller runs processes for them.)*
 
-## The 4-rung evidence ladder
+### Labels vs. Annotations
 
-Never stop at `kubectl apply` exiting `0`. Climb these four rungs in order when verifying or debugging any workload:
+Both live under `metadata`, so beginners often mix them up—here is the rule separating them:
 
-| Rung | Command | Proves | Does NOT prove |
+| Field | Indexed for selectors? | Used for | Examples in Apollo |
 |---|---|---|---|
-| **1. API accepted** | `kubectl apply -f ...` | YAML was valid and saved in `etcd` | That any Pod was scheduled or started |
-| **2. Object & Events** | `kubectl get` / `describe` | Node placement, image pull, readiness state, Events | That the app's business logic works |
-| **3. Logs** | `kubectl logs <pod> [--previous]` | What the container printed before or during errors | That traffic from callers reaches it |
-| **4. Live behavior** | `kubectl port-forward` + `curl` | End-to-end HTTP behavior from a real request | (This is actual proof!) |
+| **`metadata.labels`** | **Yes** (fast equality/set queries) | Selecting and grouping Pods for Services, ReplicaSets, and Deployments | `app: booking`, `tier: core` |
+| **`metadata.annotations`** | **No** (arbitrary key-value notes) | Tooling instructions, rollout reasons, and human notes | `kubernetes.io/change-cause`, `kubectl.kubernetes.io/restartedAt` |
+
+## Step 0 + the 5-rung evidence ladder
+
+Never stop at `kubectl apply` exiting `0`. API acceptance is only **Step 0** (YAML passed schema validation and was saved in `etcd`); now climb the **5-rung evidence ladder** used throughout this course:
+
+| Step | Command | Proves | Does NOT prove |
+|---|---|---|---|
+| **0. API accepted** | `kubectl apply -f ...` | YAML was valid and saved in `etcd` | That any Pod was scheduled or started |
+| **1. Snapshot** | `kubectl get pods -n <ns>` | Current Pod phase, `READY` count, and `RESTARTS` | *Why* a Pod is `Pending` or `0/1` |
+| **2. Events** | `kubectl events -n <ns>` | Recent scheduler, `kubelet`, and probe warnings | Exact container configuration or stdout |
+| **3. Detail** | `kubectl describe pod <pod>` | Images, env/volumes, probes, node assignment, exit code | What the app process printed before exiting |
+| **4. Logs** | `kubectl logs <pod> [--previous]` | What the container printed to stdout/stderr | That Service routing or downstream calls succeed |
+| **5. Behavior** | `kubectl port-forward` + `curl` | End-to-end HTTP behavior from a real request | (This is actual proof!) |
 
 ## Under the hood (optional)
 
@@ -130,11 +141,11 @@ Never stop at `kubectl apply` exiting `0`. Climb these four rungs in order when 
         "All 3 worker nodes downloaded the image."
       ],
       answer: 1,
-      explanation: "API acceptance is only Rung 1 of the evidence ladder. Always verify Pod status, logs, and a real request."
+      explanation: "API acceptance is only Step 0 before climbing the 5-rung evidence ladder. Always verify Pod status, events, logs, and a real request."
     }
   ]}
 />
 
 ## Where this leads
 
-Now put all of Ignition together in the [Ignition walkthrough](../../ignition) (`stages/ignition/scripts/verify.sh`), and then deploy all 10 Apollo Airlines services onto Kubernetes in [Stage 1 · Liftoff](../../missions/liftoff).
+Now put object anatomy and validation to work by running your first Pod in [Pods](./pods).

@@ -78,7 +78,7 @@ kubectl describe ingress flight -n apollo-airlines-apps
 kubectl logs -n kube-system -l app=traefik --tail=30
 ```
 
-Now hit the **same port (`30080`)** with different `Host` headers, extract the self-signed certificate from `apollo-tls-secret` to inspect its SANs and expiry, and verify HTTPS with `--cacert` on `30443`:
+Now hit the **same port (`30080`)** with different `Host` headers, extract the self-signed certificate from `apollo-tls-secret` to inspect its SANs and expiry, and verify HTTPS with `--cacert` on `30443` *(HTTPS tests switch from `-H "Host:"` to `--resolve` because `-H "Host:"` only sets the HTTP header and does not send the TLS SNI hostname or verify the certificate SAN)*:
 
 ```bash
 for h in identity flight booking search nonexistent; do

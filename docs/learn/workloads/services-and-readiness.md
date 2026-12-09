@@ -21,6 +21,8 @@ In Ignition, a `Deployment` replaced deleted Pods automatically—but every repl
 
 If you haven't deployed Stage 1 yet, run `apply.sh` from the `Apollo11` repo root (and clean up Ignition's bare `apollo-shell` Pod if it's still sitting around):
 
+*(Want to practice authoring manifests first? Complete the offline Author-Before-Bootstrap exercise in `learner-work/stage1/`—see [Practice before bootstrapping (`learner-work/stage1/`)](../../stage-1#practice-before-bootstrapping-learner-workstage1)—before running `apply.sh`.)*
+
 ```bash
 kubectl delete pod apollo-shell --ignore-not-found
 bash stages/stage1/scripts/apply.sh
@@ -64,6 +66,24 @@ Notice two crucial things:
 kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=booking \
   -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{" ready="}{.conditions.ready}{"\n"}{end}'
 ```
+
+### Ports, CoreDNS names, and Service types at a glance
+
+- **`port` vs. `targetPort` vs. `containerPort`:** Callers dial **`port`** (`http://booking:8082`). Kubernetes forwards traffic to **`targetPort`** inside each matching Pod (matching the container's listening port, documented by `containerPort` on the Deployment).
+- **CoreDNS naming:** Pods in the same namespace reach `http://booking:8082`; Pods in another namespace dial `http://booking.apollo-airlines.svc.cluster.local:8082` (covered in Stage 2).
+
+| Service `type` | Reachable from | Where used in Apollo |
+|---|---|---|
+| **`ClusterIP`** *(default)* | Inside the cluster only | Stage 1 internal services & databases |
+| **`NodePort`** | `<NodeIP>:<30000–32767>` | Stage 2 host-mapped gateways |
+| **`LoadBalancer`** | External IP (MetalLB or cloud LB) | Stage 2 Envoy Gateway (`externalTrafficPolicy`) |
+| **Headless (`clusterIP: None`)** | Direct per-Pod DNS (`booking-db-0.booking-db`) | Stage 3 StatefulSet databases |
+
+### Probe fields used in Stage 1
+
+Every service Deployment pairs **`readinessProbe`** and **`livenessProbe`** using `httpGet` (`path` + `port`), **`periodSeconds`** (how often kubelet checks), and **`failureThreshold`** (consecutive failures before flipping state, default `3`):
+- **`readinessProbe` failure:** removes the Pod from the Service's `EndpointSlice` (`0/1 Ready`, zero restarts).
+- **`livenessProbe` failure:** restarts the container (`RESTARTS` increments).
 
 ## Step 3: Break a Service selector safely (silent failure!)
 

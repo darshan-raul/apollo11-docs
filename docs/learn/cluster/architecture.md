@@ -44,13 +44,13 @@ apollo11-worker          Ready    <none>          25s   v1.3x.x
 apollo11-worker2         Ready    <none>          25s   v1.3x.x
 ```
 
-Look inside the `kube-system` namespace to see the cluster's own control-plane and networking Pods running:
+Look inside the `kube-system` **namespace** (think of a namespace as a logical folder inside a cluster that groups and isolates resources; `kube-system` holds the cluster's own internal components). Notice too that `kind create cluster` automatically saved cluster credentials in `~/.kube/config` (`kubeconfig`) and switched your active **context** to `kind-apollo11`, so `kubectl` already knows which cluster to talk to:
 
 ```bash
 kubectl get pods -n kube-system -o wide
 ```
 
-You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-plane`, `kube-scheduler-apollo11-control-plane`, `kube-controller-manager-apollo11-control-plane`, plus `kindnet-*` and `kube-proxy-*` on every node.
+You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-plane`, `kube-scheduler-apollo11-control-plane`, `kube-controller-manager-apollo11-control-plane`, plus `kindnet-*` (the **CNI**—Container Network Interface plugin that assigns every Pod an IP address) and `kube-proxy-*` on every node.
 
 ## Step 2: Meet the parts you just saw
 
@@ -62,7 +62,7 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
     {
       id: "cp",
       title: "apollo11-control-plane",
-      subtitle: "Control plane (tainted against app Pods)",
+      subtitle: "Control plane (tainted—a repel rule that keeps app Pods off it)",
       tone: "control",
       items: [
         {
@@ -260,4 +260,4 @@ Because every step goes through `kube-apiserver`, you can pinpoint where a Pod s
   ]}
 />
 
-Next: keep `kind-apollo11` running and launch your first Pod in [Pods](./pods).
+Next: keep `kind-apollo11` running and inspect Kubernetes object anatomy and API validation in [Objects and the API server](./objects-and-api).

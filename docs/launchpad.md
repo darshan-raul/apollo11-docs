@@ -69,6 +69,17 @@ day. Existing initialized volumes are not rewritten by changing `init.sql`.
 Database health checks and verification use the configured `POSTGRES_USER`.
 Use a disposable lab volume when comparing first-start seed behavior.
 
+## How Docker Compose works
+
+Docker Compose reads a declarative `compose.yaml` (or `docker-compose.yml`) and turns its blocks into regular Docker networks, named volumes, and containers:
+
+| Concept | What it means |
+|---|---|
+| **Project name & container names** | Named from the parent directory (`stages/launchpad/` → `launchpad-<service>-1`), keeping services DNS-reachable by service name (`booking`, `flight`). |
+| **`docker compose up -d`** | Creates/recreates only containers whose image, env, or config changed and detaches (`-d`) to leave them running. |
+| **`restart` vs. `down` vs. `down -v`** | `restart` reboots existing containers without rereading `.env` changes; `down` removes containers and networks while **keeping** named volumes; `down -v` deletes named volumes too (wiping DB data). |
+| **One-shot CLI (not a control plane)** | Compose applies your changes when you run a command and then exits—it has no controller watching for deleted containers or multi-node capacity. |
+
 ## Warm-up: author a minimal 2-service `compose.yaml` from scratch
 
 Before running Apollo's ten-service stack, write and run a minimal two-service `compose.yaml` in `/tmp/hello-compose` so every keyword in `stages/launchpad/docker-compose.yml` is concrete:
@@ -437,7 +448,7 @@ To reclaim disk later: `docker system df` shows usage; `docker compose down --rm
 - Why `/healthz` can pass while `/readyz` fails, and why a Redis outage marks booking unready.
 - Which data survives a restart, a recreate, `down`, and `down -v`.
 - What `restart: always` reacts to, and what it ignores.
-- Which Compose features turn into Deployments, Services, ConfigMaps, Secrets, probes and PVCs.
+- Where single-host Docker Compose stops (no multi-node scheduling, no desired-state reconciliation)—setting up Ignition's Compose-to-Kubernetes mapping.
 
 **Operate it yourself:** [Operate Docker and Compose](./operate/docker-and-compose.md) drills the day-two loop this walkthrough only shows once: render config, change and roll one service, read healthcheck history, use profiles, watch the build cache, reclaim disk, and six unscripted challenges.
 

@@ -16,6 +16,8 @@ description: "Deploy Stage 4, separate startupProbe, readinessProbe, and livenes
 
 ## Step 1: Deploy Stage 4 onto `kind-apollo11`
 
+*(Want to practice upgrading `booking`'s Deployment and PDB first? Complete the offline Author-Before-Bootstrap exercise in `learner-work/stage4/`—see [Practice before bootstrapping (`learner-work/stage4/`)](../../stage-4#practice-before-bootstrapping-learner-workstage4)—before running `apply.sh`.)*
+
 If Stage 3 is still running, clean it up first and apply Stage 4 from `Apollo11/`:
 
 ```bash

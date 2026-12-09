@@ -41,6 +41,25 @@ Look at the key settings in `stages/stage1/k8s/jobs/init-booking-db.yaml`:
 3. **Idempotent SQL:** Stage 1's SQL uses `CREATE TABLE IF NOT EXISTS` and `ON CONFLICT DO NOTHING` so retrying or re-running a Job never breaks or duplicates Apollo's 186 seeded flight rows.
 4. **Preserve failed logs (`restartPolicy: Never`, `backoffLimit: 3`):** Each failed attempt leaves its Pod behind so you can run `kubectl logs` on it.
 
+```yaml
+# stages/stage1/k8s/jobs/init-booking-db.yaml (trimmed)
+apiVersion: batch/v1
+kind: Job
+metadata: {name: init-booking-db, namespace: apollo-airlines}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: init-db
+          image: postgres:15-alpine
+          command: ["sh", "-c", "until pg_isready -h booking-db; do sleep 2; done && psql -v ON_ERROR_STOP=1 -f /sql/init.sql"]
+          volumeMounts: [{name: sql, mountPath: /sql}]
+      volumes:
+        - {name: sql, configMap: {name: booking-db-init-sql}}
+```
+
 :::warning[A Job never blocks a Deployment]
 Applying `init-booking-db.yaml` and `booking-dep.yaml` at the same time does **not** make Kubernetes wait for the Job before starting `booking`. `stages/stage1/scripts/apply.sh` explicitly runs `kubectl wait --for=condition=Complete job/init-*-db` before applying the app Deployments.
 :::

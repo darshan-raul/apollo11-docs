@@ -94,10 +94,11 @@ services:                    # map of service names
       - /tmp
 ```
 
-Two more YAML forms appear throughout Ignition and Stage 1:
+Three more YAML forms appear throughout Ignition and Stage 1:
 
 - **`---` separates multiple documents in one file:** Kubernetes manifests often bundle a `ConfigMap` and `Service` together.
 - **`|` preserves line breaks (literal block scalar):** Used for inline shell scripts inside `command:` (as in `stages/ignition/pod.yaml`).
+- **`{}` and `[]` write maps and lists inline (flow syntax):** Compact single-line shorthands equivalent to 2-space indented blocks (for example, `tmpfs: [/tmp]` or `ports: [{containerPort: 8082}]`).
 
 ```yaml
 apiVersion: v1

@@ -173,6 +173,14 @@ In `stages/launchpad/`, secrets live in a git-ignored `.env` file copied from `.
 
 The `${VAR:?message}` syntax stops Compose immediately with a clear error if `.env` is missing, rather than booting with empty passwords. Just remember: **processes read environment variables once when they start.** If you edit `.env` while containers are running, nothing changes until you run `docker compose up -d` so Compose recreates the affected containers.
 
+## Registries, mutable tags, and immutable digests
+
+When an image leaves your laptop (Docker Hub, GitHub Container Registry, Amazon ECR), it carries a full reference such as `ghcr.io/darshan-raul/apollo11/stage5/booking:sha-abc123`:
+
+- **`registry/org/repo:tag`:** Without a registry hostname, Docker assumes Docker Hub (`docker.io/library/...` for official images like `postgres:15-alpine`).
+- **Tags are mutable pointers:** A tag like `:latest` or `:v1` can be pushed to twice—two worker nodes pulling `:latest` ten minutes apart can quietly run completely different bytes.
+- **Digests (`@sha256:...`) are immutable:** Every OCI image manifest has a content hash (`docker inspect --format='{{index .RepoDigests 0}}' <image>`). Production GitOps pipelines pin Git commit tags (`:sha-abc123`) or full `@sha256:...` digests so rollbacks and multi-node scale-outs always run identical bytes.
+
 ## Quick troubleshooting & common traps
 
 | Symptom / Trap | Cause | Fix |

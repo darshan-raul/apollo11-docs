@@ -43,11 +43,11 @@ PID   USER     TIME  COMMAND
 
 Notice two things: it booted in under a second, and `sh` thinks it is **PID 1** on its own machine with its own hostname and root filesystem.
 
-That speed is the biggest clue about what a container really is. There is **no virtual machine and no second operating system booting**. Your container is an ordinary Linux process running directly on the host kernel, wrapped in two Linux kernel boundaries orchestrated by `containerd`, **`containerd-shim`**, and the OCI runtime **`runc`**:
+That speed is the biggest clue about what a container really is. There is **no virtual machine and no second operating system booting**. Your container is an ordinary Linux process running directly on the host kernel, wrapped in two kernel isolation boundaries:
 
-- **7 Linux namespaces** control what the process can *see* (visible under `/proc/<pid>/ns/` on Linux): `pid` (own `PID 1` process tree), `net` (network interfaces, routes, ports), `mnt` (filesystem mount points), `uts` (hostname), `ipc` (shared memory), `cgroup` (cgroup hierarchy view), and `user` (UID/GID mapping—disabled by default in standard Docker Engine, which is why running as non-root `USER` matters).
-- **Cgroups v2** control how much the process can *use* (under `/sys/fs/cgroup/`): `memory.max` enforces a hard memory ceiling that triggers an OOM `SIGKILL` (`Exit 137`), **`cpu.max`** enforces a CFS bandwidth quota per period (e.g., `100ms` slices—throttling and pausing the process to cause tail-latency spikes *without* killing `PID 1`), and `pids.max` caps process creation against fork bombs.
-- **OCI runtime (`runc`) + `containerd-shim`:** `containerd` delegates container startup to **`runc`**, which configures those namespaces and cgroups, launches `PID 1`, and exits immediately. A tiny **`containerd-shim`** process stays behind per container to hold its stdio streams and exit code—decoupling live containers so `containerd` itself can restart or upgrade without killing running apps.
+- **Linux namespaces (what the process can *see*):** Give the container its own `PID 1` process tree, network interfaces/ports, filesystem mount points, and hostname (`uts`).
+- **Cgroups v2 (how much it can *use*):** Enforce hard resource caps—exceeding `memory.max` triggers an OOM `SIGKILL` (`Exit 137`), `cpu.max` throttles CPU slices without killing `PID 1`, and `pids.max` stops fork bombs.
+- **Shared host Linux kernel:** One kernel serves all containers (no guest OS boot), keeping startup under a second. *(See `Under the hood (optional)` below for `containerd-shim`, `runc`, all 7 namespace types, and `/proc/<pid>/ns/` paths.)*
 
 :::note[On macOS and Windows]
 Namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs a single lightweight Linux VM in the background, and all of your containers share that VM's kernel.
@@ -251,6 +251,14 @@ CMD ["/app/booking-service"]
 - Just like your `hello-apollo` `Dockerfile`, Apollo's `booking` image packages a Linux base (`alpine:3.19`), system certificates, the compiled binary, and a default startup command (`CMD`).
 - When you edit `booking` code later and run `docker compose up -d --build booking`, Compose automates Experiment B for you: it builds a new image and replaces the old container so the running process actually updates.
 
+## PID 1, `ENTRYPOINT` vs. `CMD`, and graceful shutdown
+
+How a container starts determines whether it shuts down cleanly without dropping passenger requests:
+
+- **`ENTRYPOINT` vs. `CMD`:** `ENTRYPOINT` sets the fixed executable (not meant to be overridden casually); `CMD` provides default arguments to `ENTRYPOINT` (or the default command when no `ENTRYPOINT` is set).
+- **Exec form vs. shell form:** Always write JSON **exec form** (`CMD ["./booking"]`) instead of string **shell form** (`CMD ./booking`). Shell form wraps your binary in `/bin/sh -c "./booking"`, making `sh` **PID 1**. Most shells do not forward Unix signals to child processes, so your app never learns it needs to finish in-flight HTTP requests before exiting.
+- **`SIGTERM` (`143`) vs. `SIGKILL` (`137`):** When you run `docker stop` (or Kubernetes deletes a Pod), the runtime sends **`SIGTERM`** (`15`) to **PID 1** so the process can close database connections and exit cleanly (`Exit 143` if killed directly by `SIGTERM`). If PID 1 has not exited after the grace period (10 seconds in Docker, 30 seconds by default in Kubernetes), the runtime sends uncatchable **`SIGKILL`** (`9`, exiting with **`137`** = `128 + 9`).
+
 ## Quick troubleshooting cheat sheet
 
 | Symptom | Likely cause | First command to run | Fix |
@@ -274,7 +282,7 @@ If you want to know how Docker and `containerd` implement what you just observed
    - `upperdir`: one private writable directory per container. Modifying an image file copies it up into `upperdir` (*copy-on-write*); deleting an image file writes a zero-byte *whiteout* marker.
    - `workdir`: an internal scratch directory OverlayFS uses for atomic moves.
    - `merged`: the unified `/` tree seen inside the container.
-3. **Inspecting kernel paths on Linux:** List a running container's 7 namespace links via `lsns -p <host-pid>` or `/proc/<host-pid>/ns/`, and check live cgroups v2 counters (`memory.current`, `cpu.stat`) under `/sys/fs/cgroup/`.
+3. **All 7 Linux namespaces, `runc`, `containerd-shim`, and cgroups v2 internals:** `containerd` delegates container setup to the OCI runtime **`runc`**, which configures all 7 namespaces (`pid`, `net`, `mnt`, `uts`, `ipc`, `cgroup`, and `user`—disabled by default in standard Docker Engine, which is why non-root `USER` matters) plus cgroups v2 (`cpu.max` CFS bandwidth quota in `100ms` slices causes tail-latency throttling without killing `PID 1`; `memory.max`; `pids.max`), starts `PID 1`, and exits. A lightweight **`containerd-shim`** remains per container to hold stdio and exit status so `containerd` upgrades don't kill running apps. On Linux, inspect namespaces via `lsns -p <host-pid>` or `/proc/<host-pid>/ns/`, and live cgroup counters (`memory.current`, `cpu.stat`) under `/sys/fs/cgroup/`.
 
 </details>
 

@@ -52,6 +52,26 @@ Look at how `stages/stage1/k8s/apps/booking/booking-dep.yaml` loads both into co
 
 Watch one subtle trap: **`$(POSTGRES_PASSWORD)` only expands variables declared earlier in the same `env:` list.** If you put `DATABASE_URL` above `POSTGRES_PASSWORD`, Kubernetes passes the literal string `$(POSTGRES_PASSWORD)` to Go instead of the password.
 
+Here is the trimmed shape of a `ConfigMap`, a `Secret` (`stringData:` lets you write plain text that Kubernetes base64-encodes into `data:`), and bulk injection via `envFrom:`:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: apollo-airlines-config, namespace: apollo-airlines}
+data:
+  FLIGHT_SERVICE_URL: "http://flight:8081"
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: apollo-airlines-secrets, namespace: apollo-airlines}
+stringData:
+  JWT_SECRET: "change-me-in-stage8"
+# ...and in a Deployment container to inject every key at once:
+# envFrom:
+#   - configMapRef: {name: apollo-airlines-config}
+#   - secretRef: {name: apollo-airlines-secrets}
+```
+
 ## Delivery and timing
 
 When a container starts, Kubernetes copies `ConfigMap` and `Secret` values specified under `env:` / `envFrom:` into the process's startup environment **once**.

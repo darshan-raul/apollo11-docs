@@ -108,6 +108,8 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 
 ## Chapter roadmap
 
+*(Tip: Stage 1 examples use flags like `-o jsonpath` and `kubectl patch`. Whenever a flag looks unfamiliar, jump to Sections 2 and 4 of [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero).)*
+
 | # | Chapter | Focus | Est. Time |
 |---|---|---|---|
 | — | [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero) | How `kubectl` works and how to write your own read commands (selectors, JSONPath, watches, debug, dry-runs). Needs Stage 1 running: skim it now, run it after the walkthrough | 60 min |

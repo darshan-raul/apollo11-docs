@@ -26,6 +26,16 @@ On purpose, Stage 1 runs `identity-db`, `flight-db`, and `booking-db` as Deploym
 | **`booking-db` / `flight-db` / `identity-db`** | `emptyDir: {}` at `/var/lib/postgresql/data` | Survives (same Pod sandbox) | **Lost** |
 | **Stage 3 `StatefulSet` + PVC** (next) | `PersistentVolumeClaim` | Survives | **Survives** (until node/disk loss) |
 
+```yaml
+# How booking-db-dep.yaml wires ephemeral scratch storage (trimmed)
+containers:
+  - name: postgres
+    image: postgres:15-alpine
+    volumeMounts: [{name: pgdata, mountPath: /var/lib/postgresql/data}]
+volumes:
+  - {name: pgdata, emptyDir: {}}
+```
+
 ## Hands-on proof: "self-heal" `booking-db` and watch all tables vanish
 
 1. **Check that `booking-db` currently has its `bookings` table:**

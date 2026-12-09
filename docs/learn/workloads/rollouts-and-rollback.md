@@ -26,6 +26,13 @@ You already saw how `Deployment` rolling updates (`maxSurge` / `maxUnavailable`)
 | Edit `ConfigMap/apollo-airlines-config` or `Secret` | No | **No** | Running Pods keep old `env` values ([Delivery and timing](./configmaps-and-secrets#delivery-and-timing)) |
 | Scale `spec.replicas` (`2` → `3`) | No | No | Scales the current active ReplicaSet up or down |
 
+### `RollingUpdate` vs. `Recreate`
+
+| Deployment `strategy.type` | Behavior | When to use |
+|---|---|---|
+| **`RollingUpdate`** *(default)* | Starts new Pods and waits for `readinessProbe` before terminating old Pods | Stateless services (`booking`, `search`, `frontend`) that tolerate brief `v1` + `v2` overlap |
+| **`Recreate`** | Terminates **all** existing Pods first, then starts new Pods | Single-writer workloads on a `ReadWriteOnce` PVC that cannot mount onto two Pods simultaneously |
+
 ## Hands-on: inspect history and trigger a clean rollout restart
 
 Check `booking`'s revision history and practice triggering a zero-downtime `rollout restart` (the exact command you run after editing a `ConfigMap` or `Secret`):

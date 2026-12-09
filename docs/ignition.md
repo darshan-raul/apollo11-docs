@@ -9,7 +9,7 @@ sidebar_label: "Ignition (First Cluster)"
 :::info[Page type · stage walkthrough]
 - Repo folder: [`stages/ignition`](https://github.com/darshan-raul/Apollo11/tree/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/ignition) at the [pinned commit](./labs/setup#prepare-the-verified-workspace). Run commands from the repo root.
 - Builds on: [Launchpad](./launchpad). Stop it first (`docker compose down` in `stages/launchpad`). You need Docker, `kind`, `kubectl` and `curl`.
-- Concepts behind this stage: [Why Kubernetes?](./learn/cluster/why-orchestration) · [Architecture and the basic flow](./learn/cluster/architecture) · [Pods](./learn/cluster/pods) · [The controller loop](./learn/cluster/controller-loop) · [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [Objects and the API server](./learn/cluster/objects-and-api)
+- Concepts behind this stage: [Why Kubernetes?](./learn/cluster/why-orchestration) · [Architecture and the basic flow](./learn/cluster/architecture) · [Objects and the API server](./learn/cluster/objects-and-api) · [Pods](./learn/cluster/pods) · [ReplicaSets](./learn/cluster/replicasets) · [Deployments](./learn/cluster/deployments) · [The controller loop](./learn/cluster/controller-loop)
 :::
 
 ## Where we left off
@@ -359,7 +359,7 @@ kubectl get pod apollo-shell      # NotFound
 - **Why:** a *bare* Pod has no owner. The kubelet only restarts containers in Pods it is told to run. The controller manager only acts on objects it owns. Nothing in the cluster holds "there should be an `apollo-shell`" as a goal, so nothing brings it back.
 - **The only way back:** a person runs `kubectl apply -f stages/ignition/pod.yaml` again. That creates a *new* object with a new UID, not a restart of the old one.
 - **Compared with Launchpad:** the same result as `docker rm -f` on a Compose container. The cluster stores desired state, but a bare Pod declares only "this one Pod", not "keep one running".
-- **What fixes it:** a controller that owns Pods and keeps their count. That is Stage 1's Deployment and ReplicaSet.
+- **What fixes it:** a controller that owns Pods and keeps their count—just like the ReplicaSet and Deployment you built in Ignition's chapters, which Stage 1 now applies to all 10 Apollo Airlines components.
 
 ## When something looks wrong
 
