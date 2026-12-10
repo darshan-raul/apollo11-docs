@@ -114,6 +114,14 @@ You will see `kube-proxy` configured in `iptables` mode, `KUBE-SERVICES` dispatc
 
 **Why `ping` fails on a `ClusterIP`:** `kube-proxy` only writes NAT rules for declared TCP/UDP `ports:` (`8081`), not ICMP `ping`. Always test Services with `curl` or `wget` on the declared port.
 
+### Production traffic policies (`externalTrafficPolicy`, `internalTrafficPolicy`, Topology Aware Routing)
+
+| Service field | Default | Production effect | Trade-off to watch |
+|---|---|---|---|
+| **`externalTrafficPolicy: Local`** | `Cluster` | Keeps traffic on the receiving node and **preserves client source IP** (via `healthCheckNodePort`); avoids the extra cross-node SNAT hop | Can skew traffic if a workload has uneven replicas across nodes |
+| **`internalTrafficPolicy: Local`** | `Cluster` | Routes east-west Pod callers only to endpoints on the **same node** | Fails if a caller node has zero Ready replicas for that Service |
+| **`trafficDistribution: PreferClose`** *(Topology Aware Routing)* | Cluster-wide | Prefers endpoints in the **same Availability Zone** to cut cross-AZ cloud transfer bills and latency | Falls back cross-zone only when local zone capacity drops |
+
 ## Under the hood (optional)
 
 <details>

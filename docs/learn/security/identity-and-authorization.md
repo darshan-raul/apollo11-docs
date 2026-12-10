@@ -90,6 +90,17 @@ An RBAC decision answers one question: does **any** binding give this subject th
 - **Subresources are separate grants.** `get pods` does not allow `kubectl logs` (`pods/log`) or `kubectl exec` (`pods/exec`, verb `create`).
 - **`resourceNames` narrows `get`/`update`/`patch`/`delete` only.** It cannot restrict `list` or `watch`, so "watch only this one Secret" is impossible without a field selector on the client side.
 - **Escalation guard:** you cannot create a Role granting permissions you don't hold yourself unless you have the `escalate` verb, and you cannot bind a role you don't hold without `bind`. Those two verbs are therefore as sensitive as `*`.
+- **Short-lived bound ServiceAccount tokens:** Modern Kubernetes issues time-bounded, audience-scoped JWTs via the `TokenRequest` API (`projected` volume with `expirationSeconds` and `audience`), automatically invalidating the token when the Pod deletes—avoid creating legacy long-lived static `Secret` tokens for ServiceAccounts.
+
+### Indirect RBAC privilege escalation (what security audits catch)
+
+| Grant | Why it escalates privilege beyond what it looks like |
+|---|---|
+| `create` on `pods` | Caller can launch a Pod in that namespace mounting **any** privileged `ServiceAccount` in the namespace |
+| `create` on `pods/exec` | Caller can exec into another Pod and read its mounted SA token, env secrets, or database socket |
+| `create` on `serviceaccounts/token` | Caller can mint a short-lived `TokenRequest` JWT as **any** `ServiceAccount` in the namespace |
+| `impersonate` on `users` / `groups` / `serviceaccounts` | Caller can act as another identity (`kubectl --as=...`) without holding its credentials |
+| Cluster-wide `get`/`list` `secrets`, or `create`/`update` `mutatingwebhookconfigurations` | Caller can read all cluster tokens or intercept/mutate every incoming Pod spec across all namespaces |
 
 ## Apollo example: a real binding that already runs
 

@@ -51,6 +51,14 @@ affinity:
 
 *(Note: `IgnoredDuringExecution` means already-running Pods are never evicted if a node's labels change later.)*
 
+| Taint `effect` | What it does | Where you see it |
+|---|---|---|
+| **`NoSchedule`** | Blocks new untolerated Pods from scheduling; existing Pods stay | Dedicated workload/GPU node pools, `control-plane` |
+| **`PreferNoSchedule`** | Scheduler tries to avoid the node, but places Pods there if no other room fits | Soft node isolation |
+| **`NoExecute`** | Blocks new scheduling **and evicts already-running untolerated Pods** (immediately, or after `tolerationSeconds`) | Built-in `node.kubernetes.io/not-ready:NoExecute` and `unreachable:NoExecute` default to `tolerationSeconds: 300` |
+
+- **`podAffinity` / `podAntiAffinity` vs. `topologySpreadConstraints`:** `podAffinity` co-locates Pods near peers (e.g., cache next to compute) while `podAntiAffinity` forbids sharing a node/zone—useful for hard separation, whereas `topologySpreadConstraints` distributes replicas evenly (`maxSkew: 1`) even when replica count exceeds node count.
+
 Look at `stages/stage4/k8s/apps/search/search-dep.yaml` combining both:
 
 ```yaml

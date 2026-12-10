@@ -17,6 +17,13 @@ On a single laptop, all three `kind` nodes share one disk and power supply. In a
 2. **HPA stops at node capacity:** HPA adds Pods; **Cluster Autoscaler** watches `Pending` (`Unschedulable`) Pods and adds EC2 worker nodes when current nodes are full.
 3. **Upgrades honor drains and PDBs:** Upgrading Kubernetes rolls worker nodes via `cordon` + `drain` (`Eviction API`), which blocks if a `PodDisruptionBudget` (`ALLOWED DISRUPTIONS: 0`) leaves zero headroom.
 
+## Kubernetes upgrade sequence, skew & node autoscaling
+
+- **Strict upgrade order:** Always upgrade **1) Control plane** (`1.33 → 1.34`, never skipping minor versions) → **2) Core add-ons** (`vpc-cni`, `coredns`, `kube-proxy`, `ebs-csi`) → **3) Worker node groups** via cordon + drain (rolling in-place or blue/green node group replacement).
+- **Version skew rule:** `kubelet` on worker nodes may lag behind `kube-apiserver` by up to **3 minor versions**, and must **never** be newer than `kube-apiserver`.
+- **Why upgrades stall:** Managed node-group drains respect `PodDisruptionBudget`s and `topologySpreadConstraints` (`maxSkew: 1` without enough headroom or `ALLOWED DISRUPTIONS: 0` blocks node replacement indefinitely).
+- **Cluster Autoscaler vs. Karpenter:** Stage 9's cloud prototype uses **Cluster Autoscaler** (which adjusts fixed cloud ASG sizes). Production EKS teams frequently adopt **Karpenter** to provision exact-fit Spot/On-Demand EC2 instances directly from `Pending` Pod requirements and actively consolidate underutilized nodes.
+
 ## Hands-on on `kind`: Inspect static control-plane Pods and drain a worker
 
 ### Part A — Inspect `kube-system` control-plane static Pods

@@ -43,7 +43,7 @@ Notice the dependency trap: Kubernetes controllers (**not** Terraform) create AW
       ~ instance_types = ["t3.medium"] -> ["t3.large"] # forces replacement
 ```
 
-- **State is the source of Terraform's truth.** The prototype uses a **local** backend ([`backend.tf`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/eks/terraform/backend.tf)). Lose `terraform.tfstate` and Terraform no longer knows it created a VPC, NAT gateway or cluster: `destroy` does nothing and the bill continues. The file's own comment shows the shared alternative: an S3 backend with a DynamoDB lock table, so two people cannot apply at once.
+- **State is the source of Terraform's truth.** The prototype uses a **local** backend ([`backend.tf`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/eks/terraform/backend.tf)). Lose `terraform.tfstate` and Terraform no longer knows it created a VPC, NAT gateway or cluster: `destroy` does nothing and the bill continues. The file's own comment shows the shared alternative: an S3 backend with a DynamoDB lock table (or Terraform 1.10+ native S3 locking `use_lockfile = true`) so two people cannot apply at once. **Crucial rule:** `terraform.tfstate` stores resource outputs, tokens, and generated passwords in **plaintext**, so production remote state buckets must enforce KMS/SSE encryption, versioning, and strict IAM access controls.
 - **A plan is a diff, not a promise.** Resources created by Kubernetes controllers (NLBs, EBS volumes) never appear in state. That is the ownership split this chapter is about.
 - **`-target` is an escape hatch**, not a workflow: it skips dependencies and leaves state partially converged. The prototype's ordered teardown uses it only to remove Kubernetes-facing resources first.
 
@@ -73,6 +73,12 @@ The `validate` failure is inferred from the file layout at the pinned commit. It
 
 - **Human/CI API access:** Managed through **EKS Access Entries** (mapping IAM users/roles cleanly to Kubernetes RBAC groups) instead of static `system:masters` certificates.
 - **Pod-to-AWS access:** Managed through **EKS Pod Identity**, which maps a Kubernetes `ServiceAccount` to a scoped IAM role through an EKS API association. **IRSA** (an OIDC provider plus a ServiceAccount annotation) is the supported alternative and is required on Fargate. [Operate: EKS basics](../../operate/eks-basics) compares the two side by side.
+
+| Dimension | EKS Pod Identity | IRSA (IAM Roles for Service Accounts) |
+|---|---|---|
+| **How credentials arrive** | `eks-pod-identity-agent` DaemonSet (`169.254.170.23`) injects short-lived creds | EKS OIDC issuer + projected SA token exchanged via STS `AssumeRoleWithWebIdentity` |
+| **Role trust policy** | Simple `pods.eks.amazonaws.com` service principal (reusable across clusters without editing trust policy per cluster OIDC URL) | Tied to each cluster's specific OIDC provider ARN/URL |
+| **Fargate & hybrid support** | EC2 / Auto Mode nodes (not yet Fargate) | Works on both EC2 worker nodes and AWS Fargate |
 
 <KnowledgeCheck
   title="Check your understanding"

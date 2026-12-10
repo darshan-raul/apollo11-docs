@@ -52,7 +52,7 @@ Before writing queries, keep three PromQL evaluation rules straight:
 
 4. **Histograms & `histogram_quantile()` (keep `le`!):**
    `histogram_quantile(0.95, sum by (le, service) (rate(http_request_duration_ms_bucket[5m])))`
-   Prometheus histograms store cumulative counts inside buckets labeled `le` ("less than or equal": `50`, `100`, `250`, `+Inf`). **Critical rule:** whenever you aggregate buckets with `sum`, you **must include `le` in `sum by (le, ...)`**—dropping `le` erases the bucket boundaries and breaks `histogram_quantile()`.
+   Prometheus histograms store cumulative counts inside buckets labeled `le` ("less than or equal": `50`, `100`, `250`, `+Inf`). **Critical rule:** whenever you aggregate buckets with `sum`, you **must include `le` in `sum by (le, ...)`**—dropping `le` erases the bucket boundaries and breaks `histogram_quantile()`. Notice two practical traps: `histogram_quantile()` linearly interpolates across bucket bounds (so align SLO thresholds with exact `le` boundaries), and if more than `5%` of requests exceed your highest finite bucket (`le="5000"`), `p95` silently caps at `5000` (returning the upper bound, not true latency).
 
 ### Aggregators, missing targets (`absent()`), and `offset`
 
@@ -61,6 +61,7 @@ Before writing queries, keep three PromQL evaluation rules straight:
 | **`count()`, `avg()`, `min()`, `max()`** | `count(up{namespace=~"apollo-airlines-(.*-)?apps"} == 1)` | Count matching series or compute fleet averages/extremes (`avg by (service) (...)`, `min(...)`, `max(...)`) |
 | **`topk()` / `bottomk()`** | `topk(3, sum by (service) (rate(http_requests_total[5m])))` | Return only the top or bottom `k` series by current value (useful in noisy fleets) |
 | **`absent()` / `absent_over_time()`** | `absent(up{job="booking"})` or `absent_over_time(up{job="booking"}[15m])` | Catch **missing** targets—when a broken `ServiceMonitor` drops a target, Prometheus writes **zero series** so `up == 0` stays empty and never fires; `absent*()` returns `1` when no series exist |
+| **`changes()` / `resets()`** | `changes(up{job="booking"}[10m]) > 6` | Detect flapping endpoints (`ApolloServiceFlapping`) or unexpected counter resets; pair flapping alerts with `keep_firing_for` on the rule so resolved-then-retripped alerts don't spam responders |
 | **`offset`** | `rate(http_requests_total[5m] offset 1d)` | Shift the evaluation window backward (`1h`, `1d`, `7d`) to compare live traffic against yesterday's baseline |
 
 Run instant (`/api/v1/query`) and time-range (`/api/v1/query_range`) queries live against Prometheus:
@@ -104,7 +105,7 @@ Instead of eyeballing raw numbers, `stages/stage6/helm/apollo11/templates/observ
 Look closely at three subtle design details in that YAML:
 - **Only `2xx` and `5xx` are eligible:** `4xx` responses (a wrong password `401` or sold-out flight `409`) mean `booking` validated input accurately—they must **not** burn reliability error budget.
 - **Why `and ... > 0` at the end:** When zero traffic arrives, dividing `0 / 0` yields `NaN`. Clamping "no traffic" to `100%` healthy would hide a complete DNS/Gateway outage where zero requests reach `booking`. Leaving it empty signals missing traffic.
-- **Multi-window burn-rate alerting (`14.4 × 0.005`):** *Burn rate* is the observed error ratio divided by the allowed one (`0.005`); burn rate 1 spends exactly the whole budget over the SLO window. `14.4` is the textbook page threshold for a 30-day window: it is the rate that spends 2% of the budget in one hour (`0.02 × 720 h / 1 h = 14.4`). Apollo's window is 28 days, so at `14.4×` the budget is gone in `28 / 14.4 ≈ 1.9` days (the 28-day equivalent of "2% per hour" would be `13.44`; the lab keeps the familiar constant). Checking **both** `5m` (fast detection) and `1h` (sustained confirmation) for `for: 2m` catches real incidents quickly without paging on a brief 10-second hiccup.
+- **Multi-window burn-rate alerting (`14.4 × 0.005`):** *Burn rate* is the observed error ratio divided by the allowed one (`0.005`); burn rate 1 spends exactly the whole budget over the SLO window. `14.4` is the textbook page threshold for a 30-day window: it is the rate that spends 2% of the budget in one hour (`0.02 × 720 h / 1 h = 14.4`). Apollo's window is 28 days, so at `14.4×` the budget is gone in `28 / 14.4 ≈ 1.9` days (the 28-day equivalent of "2% per hour" would be `13.44`; the lab keeps the familiar constant). Checking **both** `5m` (fast detection) and `1h` (sustained confirmation) for `for: 2m` catches real incidents quickly without paging on a brief 10-second hiccup. *(Note two practical points: recording rules follow Prometheus's `level:metric:operations` convention—`apollo:booking_error_ratio:5m`—to pre-compute expensive fan-outs, and in `slo-lab.sh` a 150-second outage triggers the `1h` gate on a fresh cluster only because there is no prior healthy hour of traffic diluting the `1h` ratio.)*
 
 Apollo implements only this fast, paging pair. A complete multi-window, multi-burn-rate policy (Google SRE Workbook) adds slower pairs that open tickets instead of paging:
 

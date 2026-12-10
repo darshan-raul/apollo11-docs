@@ -111,6 +111,22 @@ Watch the classic YAML trap inside `ingress:` / `egress:` rules:
 | `ports` are the **Pod's** container ports, not the Service's `port` | Allow `5432` on `booking-db`, `8081` on `flight`, the ports the containers listen on |
 | Replies on an allowed connection are allowed automatically | No rule is needed for return traffic |
 
+### Cloud metadata SSRF (`ipBlock`) & `kube-apiserver` egress gotcha
+
+- **Block cloud instance metadata with `ipBlock`:** When a Pod needs outbound internet HTTPS egress (such as calling an external payment API), use `ipBlock.except` so a compromised workload cannot hit cloud metadata endpoints (`169.254.169.254/32`) to steal node IAM credentials:
+
+```yaml
+# Allow external TCP/443 while blocking cloud instance metadata SSRF
+egress:
+  - to:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+          except: ["169.254.169.254/32"]
+    ports: [{protocol: TCP, port: 443}]
+```
+
+- **`kube-apiserver` egress gotcha:** Controllers running inside pods (ESO, Reloader, Alloy, Cert-Manager) talk to the Kubernetes API (`kubernetes.default.svc` on port `443`, which translates via `DNAT` to the control-plane host IP on port `6443` or `443`). Because the API server runs host-networked (not inside a regular Pod with labels), a standard `podSelector` rule cannot match it—allow the control-plane / API server CIDR via `ipBlock` (or CNI-specific `kube-apiserver` entity rules) whenever applying default-deny egress to a controller namespace.
+
 ### Apollo allow-list, written out (illustrative)
 
 ```yaml

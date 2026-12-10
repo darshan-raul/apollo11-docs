@@ -72,6 +72,18 @@ spec:
 | Vault role or policy denies the path | `permission denied` in `describe` | Same as above |
 | `creationPolicy: Owner` and the `ExternalSecret` is deleted | The generated Secret is garbage-collected, and new Pods fail with `CreateContainerConfigError` | Running Pods keep their env until restarted |
 
+### Encryption at rest (`etcd` + KMS v2) & secret-delivery options
+
+ESO still creates an ordinary Kubernetes `Secret` inside `etcd`, so **encryption at rest in `etcd`** matters just as much as secret sync: on self-managed clusters, configure an `EncryptionConfiguration` file with a KMS v2 provider (on EKS, enable cluster **Secrets Encryption** backed by an AWS KMS envelope key so Kubernetes Secrets stored in `etcd` are encrypted rather than plain base64).
+
+| Pattern | How secrets reach the Pod | Trade-off |
+|---|---|---|
+| **External Secrets Operator (ESO)** | Syncs external store → native K8s `Secret` | Native `env` / volume portability; copy still lives in `etcd` |
+| **Secrets Store CSI Driver** | Mounts directly from Vault/AWS Secrets Manager into a **`tmpfs`** volume | Avoids storing the Secret in `etcd` at all (unless optional sync is enabled) |
+| **Vault Agent Injector** | Sidecar writes credentials into a shared `tmpfs` memory volume | Dynamic lease renewal without K8s Secrets; adds one sidecar per Pod |
+
+- **`env` vs. `tmpfs` volume-mounted Secrets:** Injected `env` vars sit in process memory (`/proc/<pid>/environ`) and can leak into crash dumps or debug logs; mounting a Secret as a read-only `tmpfs` file reduces accidental log exposure and allows live reload by apps that re-read files.
+
 ## Delivery is not restart
 
 Rotating a secret in Vault and having ESO update the Kubernetes `Secret` does **not** update running applications injected via `env` (`secretKeyRef`). `kubelet` resolves environment variables **once when a container starts**; running processes never see a rotated env var until a new Pod is created.
@@ -103,6 +115,8 @@ Total: 0 (HIGH: 0, CRITICAL: 0)
 ```
 
 A Go binary section follows, listing Go module findings, if any. Add `--exit-code 1` to make the scan fail a script the way CI does.
+
+- **Signatures vs. Attestations (`cosign attest` / SBOMs / SLSA):** `cosign sign` proves **who** signed a container digest; pairing it with **`cosign attest`** attaches signed **SBOMs** (software bill of materials) and **SLSA build provenance** proving *how* the binary was built and from which exact source commit before admission allows it to deploy.
 
 Stage 8 completes cluster enforcement by signing images with **Cosign**, referencing **immutable `@sha256:...` digests** instead of mutable tags (`:latest`), syncing Vault secrets via ESO, and enforcing a **Kyverno** verification policy (`Audit` first, then `Enforce`) so `kube-apiserver` rejects unsigned or unscanned images:
 

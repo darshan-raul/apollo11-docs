@@ -98,6 +98,15 @@ Rather than rewriting flat config files and reloading worker processes on every 
 | **`CDS`** (Cluster Discovery Service) | `backendRefs` (`Service` targets) | Upstream logical service pools, load-balancing policy, and timeouts |
 | **`EDS`** (Endpoint Discovery Service) | `EndpointSlice` ready Pod IPs | Live healthy backend Pod `IP:port` endpoints for each cluster |
 
+### Production Gateway API & automated TLS
+
+Moving beyond basic host routing in production relies on four standard additions:
+
+- **`URLRewrite` filter:** Strips or rewrites path prefixes cleanly inside `HTTPRoute.spec.rules[].filters` (for example, forwarding `/api/flights` to `/flights`), replacing Ingress's vendor-specific annotations.
+- **Route `timeouts`:** Per-rule `timeouts.request` and `timeouts.backendRequest` let the gateway fail fast on stalled upstreams instead of tying up worker connections forever.
+- **`BackendTLSPolicy`:** Re-encrypts traffic from Envoy to backend Pods when compliance requires end-to-end TLS rather than plaintext inside the cluster after edge termination.
+- **Automated TLS with `cert-manager`:** In production, `cert-manager` replaces manual self-signed scripts (`generate-certs.sh`) by watching `ClusterIssuer → Certificate → Secret` CRDs and renewing ACME certificates automatically (using HTTP-01 for public hostnames or DNS-01 for wildcards and private domains).
+
 ## Step 1: Deploy Substage 5 and test routes + status
 
 Apply Substage 5 from `Apollo11/` (omit `--skip-build` so `frontend` rebuilds with `https://*.apollo.local` URLs):

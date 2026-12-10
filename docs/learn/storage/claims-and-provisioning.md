@@ -121,6 +121,10 @@ To practise this table on throw-away claims (a claim with a missing class, and a
 
 *(You will test this live by cordoning `identity-db-0`'s pinned node and watching Kubernetes refuse to move `identity-db-0` to the other worker in Step 7 of the [Stage 3 walkthrough](../../stage-3).)*
 
+### Non-root volume permissions (`fsGroup` & `OnRootMismatch`)
+
+When a non-root database container (`runAsUser: 999` for Postgres) mounts a freshly provisioned block volume owned by `root`, startup fails with `Permission denied` unless you set `pod.spec.securityContext.fsGroup` so `kubelet` makes the mount group-writable. On large data volumes containing millions of files, pair it with `fsGroupChangePolicy: OnRootMismatch` so `kubelet` only changes ownership when the root directory disagrees—preventing minutes-long container startup stalls on every restart.
+
 ## Under the hood (optional)
 
 <details>

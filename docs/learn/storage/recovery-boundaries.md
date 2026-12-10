@@ -102,6 +102,7 @@ Every night at `0 2 * * *`, `CronJob/pg-backup` spawns a `Job` that runs `pg_dum
 |---|---|---|---|
 | **Plain SQL + gzip** (used by Stage 3) | `pg_dump -h identity-db -U postgres -d identity \| gzip > identity.sql.gz` | `gunzip -c identity.sql.gz \| psql -h identity-db -U postgres -d identity_restore_test -v ON_ERROR_STOP=1` | Human-readable SQL; streams directly into `psql` without `pg_restore` |
 | **Custom archive** (`-Fc`) | `pg_dump -Fc -h identity-db -U postgres -d identity -f identity.dump` | `pg_restore -h identity-db -U postgres -d identity_restore_test --clean --if-exists -j 2 identity.dump` | Compressed binary archive; supports parallel jobs (`-j`) and selective single-table restores (`-t`) |
+| **CSI `VolumeSnapshot`** *(cloud / CSI)* | Apply `VolumeSnapshot` (`snapshot.storage.k8s.io/v1` referencing a `VolumeSnapshotClass`) | Create new `PVC` with `dataSource: {kind: VolumeSnapshot, name: ...}` | Fast block-level snapshot, but **crash-consistent only** on live DBs unless combined with WAL archiving or a pre-snapshot `CHECKPOINT`/quiesce hook |
 
 Rehearse restoring a real `.sql.gz` archive from `/backups` on `pvc/pg-backups` into a scratch database (`identity_restore_test`), verify row counts, and clean up (see the runnable Pod manifest in [Stage 3 · PostgreSQL operations](../../stage-3#postgresql-operations--backuprestore-rehearsal)):
 

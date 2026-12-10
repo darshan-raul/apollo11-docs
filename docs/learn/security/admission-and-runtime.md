@@ -135,6 +135,14 @@ spec:
 | Autogen | A Pod rule is automatically extended to Deployments, StatefulSets and other Pod controllers, so violations show up at `kubectl apply`, unlike PSA |
 | Webhook failure mode | Kyverno registers webhooks with the API server. If Kyverno Pods are down and the webhook fails closed, **matching creates and updates are rejected**, including your fix. Keep Kyverno replicated and exclude `kube-system` and Kyverno's own namespace |
 | Mutation order | Mutating webhooks (Kyverno `mutate`) run before validating ones, so a validate rule sees the mutated Pod |
+
+### Choosing PSA vs. `ValidatingAdmissionPolicy` (CEL) vs. Kyverno
+
+| Engine | Runs where | Best suited for |
+|---|---|---|
+| **Pod Security Admission (PSA)** | Built into `kube-apiserver` (`Pod` namespace labels) | Baseline / Restricted Pod security standards with zero setup |
+| **`ValidatingAdmissionPolicy` (CEL)** | Built into `kube-apiserver` (GA in K8s 1.30+, zero webhook dependency) | Fast, fail-safe custom validation rules (require `requests`, forbid `:latest`) without operating a webhook Deployment |
+| **Kyverno** | External admission webhook controller | Mutation, image signature verification (`verifyImages`), cross-resource lookups, and `PolicyReport` dashboards |
 ## The four planned Pod hardening settings
 
 | Setting | Purpose in Stage 8 |

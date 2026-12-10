@@ -45,6 +45,9 @@ Stage 4 fixes this in two steps:
 Using shell form (`CMD my-app` → `/bin/sh -c my-app`) in a Dockerfile makes `/bin/sh` PID 1, which often swallows `SIGTERM` so your app never drains and gets `SIGKILL`ed 30s later. Always use exec form (`CMD ["/app/booking-service"]`, `CMD ["python", "main.py"]`).
 :::
 
+- **Distroless-safe `preStop`:** Calling `/bin/sh -c "sleep 5"` fails on shell-less distroless images (see [Debugging distroless Pods](./distroless-debugging)). Use Kubernetes' native `preStop: {sleep: {seconds: 5}}` hook (GA in K8s 1.32) or an `httpGet` hook instead.
+- **Rolling updates do not consult PDBs:** Deployment `strategy.rollingUpdate` fields (`maxSurge`, `maxUnavailable`, `minReadySeconds`) govern normal deploy pacing—only the **Eviction API** (`kubectl drain`, node upgrades, VPA evictions) checks `PodDisruptionBudget`s.
+
 ## Watch a live graceful drain on `booking`
 
 ```bash

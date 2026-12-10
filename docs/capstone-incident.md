@@ -1,6 +1,6 @@
 ---
 title: "Capstone Incident Simulation (No Guardrails)"
-description: "Diagnose and fix four simultaneous multi-layer Kubernetes incidents cold using the 5-rung evidence ladder, then write a production postmortem."
+description: "Diagnose and fix six simultaneous multi-layer Kubernetes incidents cold using the 5-rung evidence ladder, then write a production postmortem."
 sidebar_label: "Capstone Incident Drill"
 ---
 
@@ -8,7 +8,7 @@ sidebar_label: "Capstone Incident Drill"
 
 :::info[No-guardrails challenge · after Capstone]
 - [Core Capstone](./capstone) traced a working booking end to end. This page tests whether you can **diagnose and fix broken Kubernetes systems cold** without step-by-step hints.
-- All four tickets run inside a self-contained `capstone-drill` namespace on `kind-apollo11` (or any test cluster) so you **never break** your working `apollo-airlines-apps` stack.
+- All six tickets run inside a self-contained `capstone-drill` namespace on `kind-apollo11` (or any test cluster) so you **never break** your working `apollo-airlines-apps` stack.
 - Follow the **5-rung evidence ladder** on every ticket before guessing: **1. Snapshot (`get -o wide`) → 2. Events → 3. Detail (`describe`) → 4. Logs → 5. Behavior (`curl` / `port-forward`)**.
 :::
 
@@ -18,11 +18,11 @@ Standalone drill manifests written for `kind` (`busybox:1.36.1` and `nginx:1.27-
 
 ## Rules of the drill
 
-1. Run the **Inject all 4 incidents** script below **without reading the collapsed `<details>` blocks**.
+1. Run the **Inject all 6 incidents** script below **without reading the collapsed `<details>` blocks**.
 2. Open a blank copy of [`EVIDENCE_TEMPLATE.md`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/EVIDENCE_TEMPLATE.md) (or a scratch file).
 3. Fix each ticket using `kubectl` so every health check passes, record what broke and why, and only then open the rubric.
 
-## Inject all 4 incidents
+## Inject all 6 incidents
 
 ```bash
 kubectl create namespace capstone-drill
@@ -143,12 +143,86 @@ spec:
   selector:
     matchLabels: {app: ticket-issuer}
 YAML
+
+# Incident E: HPA cannot scale because CPU target shows <unknown> (requires metrics-server from Stage 7, or inspect describe hpa)
+kubectl -n capstone-drill apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fare-estimator
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: fare-estimator}
+  template:
+    metadata:
+      labels: {app: fare-estimator}
+    spec:
+      containers:
+        - name: api
+          image: nginx:1.27-alpine
+          ports: [{containerPort: 80}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: fare-estimator-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: fare-estimator
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+YAML
+
+# Incident F: Stateful archive Pod stays Pending waiting on a nonexistent StorageClass
+kubectl -n capstone-drill apply -f - <<'YAML'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: audit-store-pvc
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: gp3-fast
+  resources:
+    requests:
+      storage: 128Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit-store
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: audit-store}
+  template:
+    metadata:
+      labels: {app: audit-store}
+    spec:
+      containers:
+        - name: store
+          image: busybox:1.36.1
+          command: ["sh", "-c", "sleep 300"]
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: audit-store-pvc}
+YAML
 ```
 
 Wait ~15 seconds, then start investigating `capstone-drill`:
 
 ```bash
-kubectl -n capstone-drill get deploy,pods,svc,pdb,endpointslices -o wide
+kubectl -n capstone-drill get deploy,pods,svc,pdb,hpa,pvc,endpointslices -o wide
 ```
 
 ---
@@ -254,6 +328,92 @@ kubectl -n capstone-drill patch deploy ticket-issuer --type='json' \
   -p='[{"op":"replace","path":"/spec/template/spec/containers/0/readinessProbe/httpGet/path","value":"/"}]'
 kubectl -n capstone-drill patch pdb ticket-issuer-pdb --type='merge' -p '{"spec":{"minAvailable":1}}'
 kubectl -n capstone-drill rollout status deployment/ticket-issuer --timeout=60s
+```
+
+</details>
+
+---
+
+### Ticket 5 (`fare-estimator-hpa`) — HPA refuses to scale (`<unknown>/70%`)
+- **Verify command (`requests.cpu` is declared on `deploy/fare-estimator` and `hpa/fare-estimator-hpa` reports `ValidMetricFound` when `metrics-server` is running):**
+
+```bash
+kubectl -n capstone-drill get deploy/fare-estimator -o jsonpath='{.spec.template.spec.containers[0].resources.requests}{"\n"}'
+kubectl -n capstone-drill describe hpa fare-estimator-hpa | grep -E 'Targets:|ScalingActive'
+```
+
+<details>
+<summary>Rubric & solution (open only after solving)</summary>
+
+- **Evidence ladder:**
+  - `get hpa` prints `TARGETS: cpu: <unknown>/70%`.
+  - `describe hpa fare-estimator-hpa` shows `ScalingActive: False` with `FailedGetResourceMetric` / `missing request for cpu in container api`.
+- **Root cause:** `Deployment/fare-estimator` omits `resources.requests.cpu`, so HPA has no denominator to compute CPU utilization percentage.
+- **Fix:** Set CPU/memory requests (and limits) on `deploy/fare-estimator`:
+
+```bash
+kubectl -n capstone-drill set resources deploy/fare-estimator --requests=cpu=50m,memory=64Mi --limits=cpu=100m,memory=128Mi
+kubectl -n capstone-drill rollout status deploy/fare-estimator --timeout=60s
+```
+
+</details>
+
+---
+
+### Ticket 6 (`audit-store`) — Pod stuck in `Pending` (`unbound immediate PersistentVolumeClaims`)
+- **Verify command (`pvc/audit-store-pvc` is `Bound` and `deploy/audit-store` is `1/1 Available`):**
+
+```bash
+kubectl -n capstone-drill get pvc/audit-store-pvc deploy/audit-store
+```
+
+<details>
+<summary>Rubric & solution (open only after solving)</summary>
+
+- **Evidence ladder:**
+  - `get pods` shows `audit-store` `Pending` (`0/1`).
+  - `describe pod` shows `FailedScheduling`: `pod has unbound immediate PersistentVolumeClaims`.
+  - `describe pvc audit-store-pvc` shows `ProvisioningFailed`: `storageclass.storage.k8s.io "gp3-fast" not found` (`kubectl get sc` shows `standard`).
+- **Root cause:** `PVC/audit-store-pvc` requests nonexistent `storageClassName: gp3-fast`, and `spec.storageClassName` is immutable on an existing PVC.
+- **Fix:** Recreate the PVC (delete Pod/Deployment hold or delete the unbound PVC and recreate it with `storageClassName: standard`, or omit `storageClassName` to use the cluster default):
+
+```bash
+kubectl -n capstone-drill delete pvc audit-store-pvc --wait=false
+kubectl -n capstone-drill delete deploy audit-store
+kubectl -n capstone-drill apply -f - <<'YAML'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: audit-store-pvc
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 128Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit-store
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: audit-store}
+  template:
+    metadata:
+      labels: {app: audit-store}
+    spec:
+      containers:
+        - name: store
+          image: busybox:1.36.1
+          command: ["sh", "-c", "sleep 300"]
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: audit-store-pvc}
+YAML
+kubectl -n capstone-drill rollout status deploy/audit-store --timeout=60s
 ```
 
 </details>

@@ -403,6 +403,8 @@ You will see `sh.helm.release.v1.apollo11.v1`—a Secret storing the compressed 
 
 ### How an upgrade changes live objects (Helm 4: server-side apply)
 
+First, the core idea behind **Server-Side Apply (SSA):** classic client-side `kubectl apply` computes a 3-way merge locally and stores the entire previous YAML in a `kubectl.kubernetes.io/last-applied-configuration` annotation (which overflows `etcd`'s 262 KiB annotation cap on large CRDs). **Server-Side Apply** moves merge tracking into `kube-apiserver` itself, storing field-by-field ownership inside `metadata.managedFields` per **field manager** so two tools or controllers never silently clobber each other's fields.
+
 The Release Secret holds the **previous manifest**; the upgrade produces the **new manifest**. Comparing the two tells Helm which objects were removed from the chart, so it can **delete** them. How the remaining objects are created or updated depends on the Helm major version and the apply method recorded on the release:
 
 | | Helm 3 (`--server-side=false`) | Helm 4 (the course and CI use `v4.3.1`) |
@@ -421,6 +423,8 @@ kubectl get deploy booking -n apollo-airlines-apps -o yaml --show-managed-fields
 ```
 
 Observed on a scratch release with Helm `v4.3.1`: after `kubectl patch deploy ... -p '{"spec":{"replicas":4}}'`, `helm upgrade --set replicas=2` failed with `Apply failed with 1 conflict: conflict with "kubectl-patch" using apps/v1: .spec.replicas` and recorded a `failed` revision; rerunning with `--force-conflicts` took the field back. That conflict is the SSA version of "two owners for one field", the same problem Argo CD and an HPA create in later stages.
+
+- **Auto-restarting Pods on `ConfigMap`/`Secret` changes in Helm:** Unlike Kustomize's hashed `configMapGenerator`, plain Helm updates to a `ConfigMap` don't change the Deployment's `spec.template`. Production charts add a template checksum annotation inside `spec.template.metadata.annotations` (`checksum/config: {{ include (print $.Template.BasePath "/config/configmap.yaml") . | sha256sum }}`) so any config change automatically triggers a rolling update.
 
 Now prove why **`STATUS: deployed` does not mean healthy Pods**:
 

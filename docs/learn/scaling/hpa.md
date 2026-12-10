@@ -61,6 +61,13 @@ Five rules govern every `search-hpa` decision:
 4. **Scale up fast, scale down slow (sliding stabilization window):** `scaleUp.stabilizationWindowSeconds: 0` adds Pods immediately on spikes. `scaleDown.stabilizationWindowSeconds: 300` is a **sliding window**, not a fixed sleep: every `15s`, HPA keeps the **highest** recommendation seen across the past 300 seconds, scaling in only after load stays low for a full 5 minutes.
 5. **HPA adds Pods, not nodes:** Default values set `minReplicas: 2, maxReplicas: 10` (`dev`: `1–3`, `prod`: `3–20` at `60%`). If nodes run out of CPU or `maxSkew: 1` (`nodeTaintsPolicy: Honor`) cannot fit another Pod on the two workers, extra replicas stay `Pending`.
 
+### Production HPA tuning: `behavior.policies`, `ContainerResource`, & KEDA
+
+- **`behavior.scaleUp` / `scaleDown.policies`:** Alongside `stabilizationWindowSeconds`, `behavior` lets you rate-limit scaling steps using multiple `policies` (`type: Percent` or `type: Pods` per `periodSeconds`, choosing the fastest `selectPolicy: Max`, slowest `Min`, or `Disabled` to block automatic scale-in).
+- **`type: ContainerResource` vs. `Resource`:** Target `type: ContainerResource` (`containerName: search`) whenever Pods run sidecars (Envoy proxies, log agents), so sidecar CPU doesn't dilute the app's utilization percentage.
+- **Initialization & readiness grace periods:** `kube-controller-manager` ignores startup CPU spikes on fresh Pods during `--horizontal-pod-autoscaler-cpu-initialization-period` (default `5m`) while a Pod is not yet Ready, and waits `--horizontal-pod-autoscaler-initial-readiness-delay` (`30s`) before counting newly Ready Pods in scale-down math.
+- **Queue-driven autoscaling with KEDA:** CPU utilization lags behind async backlog spikes—for Apollo's `notification` consumer, **KEDA** (`ScaledObject` watching `LLEN notifications:queue` in Redis) can scale replicas directly on queue depth and even scale to zero (`minReplicaCount: 0`) when the queue is empty.
+
 ## Hands-on: Inspect `search-hpa` and watch live scale-out
 
 First make sure Stage 7's baseline is restored (`search-hpa` active, `CACHE_ENABLED=true`):

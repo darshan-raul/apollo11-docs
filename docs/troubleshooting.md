@@ -53,6 +53,11 @@ sidebar_label: "Troubleshooting Bible"
 | `k6` `dropped_iterations > 0`, `vus_max` at cap | Responses too slow for the arrival rate, or k6 host overloaded | Compare `http_req_waiting` with `kubectl top pods` |
 | Redis `"cache":"unreachable"` | Redis down or wrong `REDIS_URL` | `redis-cli PING` & `INFO stats`; `kubectl get deploy search -o jsonpath='{..env}'` |
 | `kubectl drain` hangs | PDB at 0 allowed disruptions | `kubectl get pdb -A`; `kubectl describe pdb <name>` |
+| Call fails under `NetworkPolicy` | `bad address` = DNS port 53 blocked; `timed out` = packet dropped; `connection refused` = policy allowed, port closed | Inspect egress rules (`kube-dns` TCP/UDP 53) and target ingress `NetworkPolicy` |
+| `failed calling webhook ... connection refused` | Fail-closed admission webhook down (Kyverno / Cert-Manager) | Check webhook Pods; exclude `kube-system` or temporarily switch `failurePolicy` |
+| Pod `Evicted` (`DiskPressure` / `MemoryPressure`) | Node disk or RAM pressure threshold breached | `kubectl describe pod <pod>` (`Reason: Evicted`); `kubectl describe node <node>` |
+| Pod `Pending` with **zero** `FailedScheduling` events | `kube-scheduler` crashed or stuck | `kubectl get pods -n kube-system -l component=kube-scheduler` |
+| Namespace stuck `Terminating` | Deadlocked finalizer or broken `APIService` (`metrics-server`) | `kubectl get ns <ns> -o jsonpath='{.status.conditions}'`; `kubectl get apiservice` |
 
 ## 🪜 The Golden Rule: The 5-Rung Evidence Ladder
 
@@ -707,6 +712,21 @@ Full tasks: [Operate Prometheus](./operate/prometheus.md), [Alerting](./operate/
 | **Terraform (EKS)** | `terraform validate` in `stages/eks/terraform`: `Reference to undeclared module` | Known prototype defect 6 | See [EKS reference](./eks.md) |
 | **Falco** | Expected security alert never fires | Driver not started, rule syntax/load error, wrong `modern_ebpf` kernel hook, condition doesn't match, or kernel drops | Startup log (`modern BPF probe`, `schema validation: ok`); `kubectl -n falco exec ds/falco -c falco -- falco --validate /etc/falco/rules.d/apollo.yaml`; compare event fields with the condition; `grep -i drop` in logs; check `:8765/metrics` |
 | **Pod Security Admission** | Deployment applied, `READY 0/N`, no Pods | PSA `enforce` rejects the Pods, not the Deployment | `kubectl describe rs -l app=<name>` → `FailedCreate ... violates PodSecurity` |
+
+---
+
+## 🔒 8. Security, Admission, Cloud & Control-Plane Failures
+
+| Symptom / Error | Likely Cause | First Command / Fix |
+|---|---|---|
+| `NetworkPolicy` applied: `bad address` / `NXDOMAIN`, `timed out`, or `connection refused` | `bad address`: egress policy forgot CoreDNS UDP/TCP `53`; `timed out`: ingress or egress policy dropped packet silently; `connection refused`: policy *allowed* traffic, container port isn't listening | Check `NetworkPolicy` on **both** ends + `kube-dns` TCP/UDP `53` rule ([NetworkPolicy](./learn/security/network-policy)) |
+| `Error from server (InternalError): failed calling webhook ... connection refused` | Fail-closed `MutatingWebhookConfiguration` / `ValidatingWebhookConfiguration` (e.g., Kyverno, ESO) has 0 Ready webhook Pods—even fixes in that namespace get blocked | `kubectl get pods -n <webhook-ns>`; ensure controller exclusions cover `kube-system` and the webhook's own namespace |
+| `ExternalSecret` `SecretSyncedError`, or Pod still holds stale rotated secret | Vault/store unreachable, wrong `remoteRef` path, missing `auth.kubernetes` role, or Deployment wasn't restarted after Secret update | `kubectl describe externalsecret,clustersecretstore -A`; check Reloader annotation or `kubectl rollout restart` ([Secrets & supply chain](./learn/security/secrets-and-supply-chain)) |
+| Node `NotReady` or Pods marked `Evicted` (`DiskPressure` / `MemoryPressure`) | Node disk/RAM exhausted (`BestEffort` evicted first, then `Burstable` over requests) or `kubelet` stopped | `kubectl describe node <node>` → `Conditions`; prune unused images/ephemeral files; add `ephemeral-storage` limits |
+| Pod stays `Pending` with **zero** `FailedScheduling` events | `kube-scheduler` itself is crashed, paused, or misconfigured in `/etc/kubernetes/manifests/` | `kubectl get pods -n kube-system -l component=kube-scheduler`; inspect static Pod logs / manifest ([Operate Control Plane](./operate/control-plane-and-upgrades)) |
+| `kube-apiserver` `x509: certificate has expired` or `connection refused` on `:6443` | `kubeadm` control-plane certificates expired or static Pod manifest broken | Exec/SSH onto control-plane host: `kubeadm certs check-expiration`; inspect `/etc/kubernetes/manifests/*.yaml` and `crictl ps -a` |
+| Namespace stuck `Terminating` (beyond Argo CD `Application` finalizers) | Leftover CR finalizers after uninstalling an Operator, or a broken aggregated `APIService` (`DiscoveryFailed` on `v1beta1.metrics.k8s.io`) blocking discovery | `kubectl get ns <ns> -o jsonpath='{.status.conditions}'`; `kubectl get apiservice` (fix/delete dead `APIService`); inspect remaining objects via `kubectl api-resources --verbs=list --namespaced` |
+| Cloud/EKS: `terraform destroy` hangs or Pod Identity returns `AccessDenied` | Controller-managed AWS NLBs/ENIs still attached to VPC subnets; wrong Pod Identity association / IRSA trust policy | Delete `LoadBalancer` Services/Ingresses & wait for AWS LBC cleanup before `terraform destroy`; verify `eks-pod-identity-agent` + IAM policy ([Operate EKS basics](./operate/eks-basics)) |
 
 ---
 

@@ -59,6 +59,11 @@ kubectl describe limitrange,resourcequota -n apollo-airlines-apps
 - **`ResourceQuota` (`apollo-airlines-quota`):** Caps total Pods (`30`), CPU (`4`), and memory (`4Gi`) across the whole namespace (`apollo-ui-quota` caps `pods: "10", cpu: "1", memory: 1Gi`).
 - **Remember:** `LimitRange` and `ResourceQuota` check Pods at **admission time** (`kube-apiserver`); they never throttle or kill already-running containers (the node kernel does that).
 
+### Production trade-off: CPU limits & `ephemeral-storage`
+
+- **`Guaranteed` vs. omitting CPU limits (`Burstable`):** Stage 4 sets `requests == limits` on all 10 workloads (`Guaranteed` QoS). In production, many teams keep `memory` `request == limit` (preventing surprise OOM swaps) while **omitting `limits.cpu`**, because CPU is compressible: setting a strict CPU limit triggers Linux CFS `100ms` throttling tail-latency spikes even when a worker node has idle CPU available (`requests.cpu` already protects fair share during contention). Use `Guaranteed` when strict isolation or predictable per-tenant ceilings matter more than burst headroom.
+- **Bound `ephemeral-storage` too:** Declaring `requests.ephemeral-storage` and `limits.ephemeral-storage` prevents runaway container logs or `emptyDir` scratch files from filling the node disk and triggering `DiskPressure` / `PIDPressure` node evictions across neighboring Pods.
+
 ## Under the hood (optional)
 
 <details>

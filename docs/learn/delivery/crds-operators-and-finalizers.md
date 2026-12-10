@@ -82,6 +82,13 @@ kubectl get crds
 kubectl explain httproute.spec.rules --api-version=gateway.networking.k8s.io/v1
 ```
 
+### Production Operator & CRD internals
+
+- **CRD versioning (`served` vs. `storage`) & conversion webhooks:** One CRD can serve multiple API versions (`v1alpha1` and `v1` both `served: true`), while persisting exactly one **`storage: true`** version in `etcd`. Moving from `v1alpha1` to `v1` requires a conversion webhook (or multi-step storage version migration) so existing CRs stay readable.
+- **`/status` subresource & `observedGeneration`:** Separating `/status` lets controllers report readiness without triggering `spec` conflicts. Well-behaved Operators copy `metadata.generation` into `status.observedGeneration`—when `observedGeneration == generation`, you know the controller actually reconciled your latest `spec` change.
+- **Level-triggered Informer + Workqueue:** Controllers maintain an in-memory cache via `List` + `Watch` (Informer) and enqueue keys into a deduplicating Workqueue, making reconciliation idempotent even after controller restarts or missed events.
+- **CRD deletion blast radius:** Running `kubectl delete crd <name>` immediately cascade-deletes **every Custom Resource of that kind cluster-wide** (plus all child objects owned via `ownerReferences`). Always drain or back up CRs before uninstalling CRDs.
+
 ## OwnerReferences and garbage collection
 
 When an Operator (or a built-in controller like `Deployment` → `ReplicaSet` → `Pod`) creates child objects, it sets `metadata.ownerReferences` on each child pointing to the parent's `uid`. When you delete the parent, Kubernetes' garbage collector cleans up all owned children automatically using one of three propagation policies:
@@ -127,6 +134,18 @@ If the blocking resource is a CR whose controller was already uninstalled (and y
 
 ```bash
 kubectl patch application <name> -n argocd --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
+#### Try it safely: watch a finalizer block deletion in a scratch namespace
+
+```bash
+kubectl create ns fin-drill
+kubectl create cm fin-demo -n fin-drill --from-literal=k=v
+kubectl patch cm fin-demo -n fin-drill --type=merge -p '{"metadata":{"finalizers":["example.com/hold"]}}'
+kubectl delete cm fin-demo -n fin-drill --wait=false
+kubectl get cm fin-demo -n fin-drill -o jsonpath='{.metadata.deletionTimestamp}{"\n"}'   # non-empty!
+kubectl patch cm fin-demo -n fin-drill --type=merge -p '{"metadata":{"finalizers":null}}'  # disappears at once
+kubectl delete ns fin-drill
 ```
 
 <KnowledgeCheck

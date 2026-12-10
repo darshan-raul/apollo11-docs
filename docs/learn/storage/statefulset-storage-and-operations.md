@@ -74,6 +74,13 @@ kubectl get controllerrevisions -n apollo-airlines-apps -l app=booking-db
 
 StatefulSets keep their revision history as `ControllerRevision` objects, the counterpart of a Deployment's old ReplicaSets. [Operate PostgreSQL, Redis and PVCs](../../operate/postgres-and-pvcs.md#safe-statefulset-updates-and-major-version-upgrades) has the full workflow.
 
+### Update strategies & Pod management policies
+
+- **`updateStrategy.type: RollingUpdate`** *(default)* replaces Pods from highest ordinal to `0` (honoring optional `rollingUpdate.partition` for staged canaries).
+- **`updateStrategy.type: OnDelete`** never restarts Pods automatically after a manifest edit—Pods only recreate when explicitly deleted, which database operators use to switchover replicas safely before restarting the primary.
+- **`podManagementPolicy: OrderedReady`** *(default)* starts and scales ordinals sequentially (`0`, then `1`, then `2`), blocking on readiness at each step.
+- **`podManagementPolicy: Parallel`** starts or terminates all ordinals simultaneously once peer discovery or quorum coordination is handled by the app itself.
+
 ## Two separate deletion rules: PVC retention vs. PV reclaim
 
 | Policy | Where it lives | What it decides | Default in Stage 3 |

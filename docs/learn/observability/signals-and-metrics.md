@@ -22,6 +22,14 @@ description: "Choose between metrics, logs, and traces, understand the Prometheu
 | **Logs** | Discrete structured JSON events | *"What exact error message did `booking` print for that failure?"* | Loki (via Alloy) |
 | **Traces** | End-to-end waterfall of **one** request | *"Did that slow booking stall in `identity`, `flight`, or `booking-db`?"* | Tempo (via OTel Collector) |
 
+### What to measure: RED vs. USE vs. Four Golden Signals
+
+| Method | Signals | Best applied to |
+|---|---|---|
+| **RED** | **R**ate, **E**rrors, **D**uration (request rate, 5xx %, latency histograms) | Request-driven HTTP microservices (`booking`, `flight`, `search`, `identity`) |
+| **USE** | **U**tilization, **S**aturation (queues/throttling), **E**rrors | Infrastructure resources: worker nodes, CPU/memory, PVCs, PostgreSQL/Redis pools |
+| **Four Golden Signals** | **L**atency, **T**raffic, **E**rrors, **S**aturation | SRE baseline combining user-facing behavior with capacity pressure |
+
 ## Before you deploy: how Prometheus stores and classifies metrics
 
 ### The Prometheus time-series data model
@@ -46,6 +54,8 @@ Prometheus client libraries expose four metric types:
 | **Summary** | Client-side sliding quantiles (e.g., `0.5`, `0.95`, `0.99`) plus `_sum` and `_count` | Computes exact percentiles inside each Pod | Read quantiles per instance only |
 
 **Why Stage 6 uses Histograms instead of Summaries:** A Summary calculates quantiles locally inside one Pod's memory. Because mathematical percentiles cannot be averaged or summed across instances (the average of three Pods' `p95` latencies is **not** the fleet `p95`), Summaries break as soon as a Deployment scales past one replica. Histograms emit raw cumulative bucket counts (`le="50"`, `le="100"`, …), which sum cleanly across every Pod before `histogram_quantile()` computes the fleet percentile on the Prometheus server.
+
+- **Prometheus 3 Native Histograms:** Prometheus 3.x (used in Stage 6) also supports sparse exponential **Native Histograms**, which eliminate fixed `le` bucket tuning and cut the cardinality cost of classic multi-`_bucket` time series when client SDKs and scrape configs opt into `scrape_native_histograms`.
 
 ### Cardinality explosion mechanics (and `c.FullPath()`)
 

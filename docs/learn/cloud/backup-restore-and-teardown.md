@@ -73,6 +73,12 @@ velero schedule create apollo11-nightly --schedule="0 2 * * *" \
 - **Restore does not overwrite.** `velero restore create` puts objects back into their original namespaces and **skips** any that already exist, reporting them as warnings. Restoring over a live namespace neither rolls back data nor proves anything.
 - **A real rehearsal** either deletes the namespace first (incident simulation) or uses `--namespace-mappings` into a clean namespace. Then you query the restored data.
 
+### What Velero + EBS snapshots still don't solve
+
+- **Same-region / same-account blast radius:** Standard EBS CSI snapshots live inside the same AWS region and account—true cross-region disaster recovery requires copying snapshots/backups to another region or bucket (`S3 Replication` + `BackupStorageLocation` sync).
+- **`CHECKPOINT` is not true PITR:** Running `psql -c CHECKPOINT` before a snapshot shortens PostgreSQL crash recovery, **not** point-in-time recovery. True continuous PITR to any timestamp requires streaming WAL segments (`pg_basebackup` + WAL archive to S3, as CloudNativePG + Barman provide).
+- **Cluster-scoped resources (`--include-cluster-resources`):** Restoring into a brand-new cluster with `--include-namespaces` can miss cluster-scoped dependencies (`StorageClass`, `ClusterRole`, `PriorityClass`) unless they are already provisioned or `--include-cluster-resources=true` is intentionally verified.
+
 | Failure | Symptom | First check |
 |---|---|---|
 | Storage location unreachable or IAM wrong | `velero backup-location get` shows `Unavailable`; backups `Failed` | Bucket name and region, plus the Velero ServiceAccount's IAM role (EKS Pod Identity) |

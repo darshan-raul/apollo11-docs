@@ -33,6 +33,12 @@ Helm charts and container images move easily (`Artifact` and `API` portability),
 - On `kind`, all 3 "nodes" die together on laptop reboot, and nothing bills per hour.
 - In AWS, Availability Zones fail independently, cloud load balancers take minutes to provision, and forgetting a single `LoadBalancer` Service or PVC leaves ongoing hourly charges.
 
+### Cloud networking, cost & database realities
+
+- **AWS VPC CNI ENI/IP limits & Prefix Delegation (`/28`):** Every Pod on EKS receives a real VPC IP from its node's Elastic Network Interfaces. Small instances (`t3.small`) cap at ~11 Pods by default and can exhaust narrow VPC subnets; enabling VPC CNI **Prefix Delegation** assigns `/28` IP blocks per ENI to raise Pod density safely.
+- **Multi-AZ NAT Gateways & cross-AZ data transfer:** A single NAT Gateway is both a single-AZ outage point and adds cross-AZ egress charges from private subnets; likewise, Pod-to-Pod calls crossing Availability Zones bill per GB unless bounded with **Topology Aware Routing** (`trafficDistribution: PreferClose`).
+- **Managed DB (RDS/Aurora) vs. in-cluster StatefulSet:** Running PostgreSQL inside a single-replica zonal EBS StatefulSet works for Stage 3 learning, whereas cloud production typically uses managed RDS/Aurora (automated multi-AZ failover, PITR backups, minor patching) or an HA Kubernetes operator like CloudNativePG across three AZs.
+
 ### Inspecting automated TLS (`cert-manager`) on a cloud cluster
 
 In Stage 9's target architecture, `cert-manager` automates ACME certificate issuance instead of `generate-certs.sh`. Each issuance walks a CRD chain (`ClusterIssuer` → `Certificate` → `CertificateRequest` → `Order` → `Challenge`):

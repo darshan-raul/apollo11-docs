@@ -62,6 +62,10 @@ Expected output includes:
 
 Every Kubernetes object (`Deployment`, `Secret`, `CRD`, `PVC`) lives inside `etcd`. Backups of app databases (Stage 3 / Velero) do not protect `etcd` if you lose a self-managed control plane.
 
+:::note[etcd Raft quorum math & loss of quorum]
+`etcd` requires a strict Raft majority of **`(N / 2) + 1`** members healthy to accept writes (`3` nodes tolerate `1` failure; `5` tolerate `2`; **never** run `2` `etcd` nodes—both must be healthy, giving *worse* availability than `1`). If `etcd` loses quorum, `kube-apiserver` stops accepting cluster state writes (`create`/`update`/`scale`), while existing containers keep running on worker nodes until quorum is restored.
+:::
+
 Look at the certificate flags passed to `etcd` inside `/etc/kubernetes/manifests/etcd.yaml`, then run `etcdctl` inside the `etcd` Pod (or on the control-plane node if `etcdctl` is installed):
 
 ```bash
