@@ -6,16 +6,15 @@ sidebar_label: "Flight Plan & Overview"
 
 import FlightPlanHub from '@site/src/components/FlightPlanHub';
 import ToolMap from '@site/src/components/ToolMap';
+import bannerUrl from './images/apollo11-banner.webp';
 
 # Apollo11: the learner's flight plan
 
-<div className="apollo-overview-banner">
-
-![Apollo11 banner: a Kubernetes astronaut and a Helm robot floating in a space station cupola above Earth](./images/apollo11-banner.webp)
-
-</div>
-
-<FlightPlanHub section="hero" />
+<FlightPlanHub
+  section="hero"
+  bannerSrc={bannerUrl}
+  bannerAlt="Apollo11 banner: a Kubernetes astronaut and a Helm robot floating in a space station cupola above Earth"
+/>
 
 ## Start here · Mission onboarding
 

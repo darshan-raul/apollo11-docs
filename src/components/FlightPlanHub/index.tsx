@@ -21,10 +21,14 @@ const ONBOARDING_LINKS = [
 
 export interface FlightPlanHubProps {
   section?: 'all' | 'hero' | 'onboarding' | 'stages';
+  bannerSrc?: string;
+  bannerAlt?: string;
 }
 
 export default function FlightPlanHub({
   section = 'all',
+  bannerSrc,
+  bannerAlt,
 }: FlightPlanHubProps): React.JSX.Element {
   const {totalDone, totalLessons, getStageStats} = useLessonProgress();
   const pct = totalLessons > 0 ? Math.round((totalDone / totalLessons) * 100) : 0;
@@ -33,38 +37,62 @@ export default function FlightPlanHub({
   const showOnboarding = section === 'all' || section === 'onboarding';
   const showStages = section === 'all' || section === 'stages';
 
+  const heroCopy = (
+    <div>
+      <p className={styles.eyebrow}>
+        APOLLO11 KUBERNETES COURSE · FREE &amp; OPEN SOURCE
+      </p>
+      <h2 className={styles.heroTitle}>
+        Take one real airline from Docker Compose to production-shaped Kubernetes
+      </h2>
+      <p className={styles.heroLead}>
+        Every stage solves a real operational bottleneck in the 10-component{' '}
+        <strong>Apollo Airlines</strong> platform. Read concepts alongside runnable{' '}
+        <code>kind</code> labs, fault drills, and verification scripts—or follow as a pure
+        architectural study track.
+      </p>
+    </div>
+  );
+
+  const progressElement = (
+    <div className={styles.progressBox}>
+      <div className={styles.progressHeader}>
+        <span>Course progress</span>
+        <strong>
+          {totalDone} / {totalLessons} read
+        </strong>
+      </div>
+      <div className={styles.progressTrack} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+        <div className={styles.progressFill} style={{width: `${pct}%`}} />
+      </div>
+      <span className={styles.progressHint}>Saved locally in your browser</span>
+    </div>
+  );
+
   return (
     <div className={section === 'all' ? styles.hub : styles.hubSection}>
       {showHero && (
         <section className={styles.heroCard}>
-          <div className={styles.heroTop}>
-            <div>
-              <p className={styles.eyebrow}>
-                APOLLO11 KUBERNETES COURSE · FREE &amp; OPEN SOURCE
-              </p>
-              <h2 className={styles.heroTitle}>
-                Take one real airline from Docker Compose to production-shaped Kubernetes
-              </h2>
-              <p className={styles.heroLead}>
-                Every stage solves a real operational bottleneck in the 10-component{' '}
-                <strong>Apollo Airlines</strong> platform. Read concepts alongside runnable{' '}
-                <code>kind</code> labs, fault drills, and verification scripts—or follow as a pure
-                architectural study track.
-              </p>
-            </div>
-            <div className={styles.progressBox}>
-              <div className={styles.progressHeader}>
-                <span>Course progress</span>
-                <strong>
-                  {totalDone} / {totalLessons} read
-                </strong>
+          {bannerSrc ? (
+            <div className={`${styles.heroTop} ${styles.heroTopWithBanner}`}>
+              <div className={styles.heroContent}>
+                {heroCopy}
+                {progressElement}
               </div>
-              <div className={styles.progressTrack} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-                <div className={styles.progressFill} style={{width: `${pct}%`}} />
+              <div className={styles.heroMedia}>
+                <img
+                  src={bannerSrc}
+                  alt={bannerAlt ?? ''}
+                  className={styles.heroBannerImg}
+                />
               </div>
-              <span className={styles.progressHint}>Saved locally in your browser</span>
             </div>
-          </div>
+          ) : (
+            <div className={styles.heroTop}>
+              {heroCopy}
+              {progressElement}
+            </div>
+          )}
 
           <div className={styles.trustRow}>
             <span className={styles.trustPill}>Launchpad → Stage 7 runnable today</span>
