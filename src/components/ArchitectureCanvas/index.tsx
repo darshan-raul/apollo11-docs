@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import styles from './styles.module.css';
 
 export type ArchTone =
@@ -51,6 +51,7 @@ export default function ArchitectureCanvas({
   const [selectedId, setSelectedId] = useState<string>(
     flatItems[0]?.id ?? '',
   );
+  const [playing, setPlaying] = useState<boolean>(false);
 
   const currentIdx = Math.max(
     0,
@@ -59,20 +60,52 @@ export default function ArchitectureCanvas({
   const activeItem = flatItems[currentIdx] ?? flatItems[0];
   const connectedSet = new Set(activeItem?.connectsTo ?? []);
 
+  useEffect(() => {
+    if (!playing || flatItems.length <= 1) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setSelectedId((prevId) => {
+        const idx = Math.max(
+          0,
+          flatItems.findIndex((item) => item.id === prevId),
+        );
+        return flatItems[(idx + 1) % flatItems.length]?.id ?? prevId;
+      });
+    }, 2800);
+    return () => window.clearInterval(timer);
+  }, [playing, flatItems]);
+
   const prev = () => {
     if (flatItems.length === 0) return;
+    setPlaying(false);
     const nextIdx = (currentIdx - 1 + flatItems.length) % flatItems.length;
     setSelectedId(flatItems[nextIdx].id);
   };
 
   const next = () => {
     if (flatItems.length === 0) return;
+    setPlaying(false);
     const nextIdx = (currentIdx + 1) % flatItems.length;
     setSelectedId(flatItems[nextIdx].id);
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      next();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      prev();
+    }
+  };
+
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.toolbar}>
         <div>
           <span className={styles.kicker}>INTERACTIVE ARCHITECTURE MAP</span>
@@ -90,6 +123,13 @@ export default function ArchitectureCanvas({
             onClick={prev}
             aria-label="Previous component">
             ← Prev
+          </button>
+          <button
+            type="button"
+            className={styles.ctrlBtn}
+            onClick={() => setPlaying((p) => !p)}
+            aria-label={playing ? 'Pause animation' : 'Play animation'}>
+            {playing ? '⏸ Pause' : '▶ Play'}
           </button>
           <button
             type="button"
@@ -140,7 +180,11 @@ export default function ArchitectureCanvas({
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setSelectedId(item.id)}
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      setPlaying(false);
+                      setSelectedId(item.id);
+                    }}
                     className={[
                       styles.itemCard,
                       styles[`tone_${item.tone}`],

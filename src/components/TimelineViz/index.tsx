@@ -52,8 +52,25 @@ export default function TimelineViz({
   const progressPct =
     stages.length > 1 ? Math.round((idx / (stages.length - 1)) * 100) : 100;
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (stages.length === 0) return;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setPlaying(false);
+      setIdx((prev) => (prev + 1) % stages.length);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setPlaying(false);
+      setIdx((prev) => (prev - 1 + stages.length) % stages.length);
+    }
+  };
+
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.toolbar}>
         <div>
           <span className={styles.kicker}>INTERACTIVE TIMELINE</span>
@@ -68,6 +85,7 @@ export default function TimelineViz({
           <button
             type="button"
             className={styles.ctrlBtn}
+            aria-label="Previous stage"
             onClick={() => {
               setPlaying(false);
               setIdx((prev) => (prev - 1 + stages.length) % stages.length);
@@ -77,12 +95,14 @@ export default function TimelineViz({
           <button
             type="button"
             className={styles.ctrlBtn}
+            aria-label={playing ? 'Pause timeline' : 'Play timeline'}
             onClick={() => setPlaying((p) => !p)}>
             {playing ? '⏸ Pause' : '▶ Play'}
           </button>
           <button
             type="button"
             className={`${styles.ctrlBtn} ${styles.ctrlPrimary}`}
+            aria-label="Next stage"
             onClick={() => {
               setPlaying(false);
               setIdx((prev) => (prev + 1) % stages.length);

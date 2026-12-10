@@ -49,8 +49,31 @@ export default function DiagnosticTree({
     }
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (branches.length === 0) return;
+    const currentIdx = Math.max(
+      0,
+      branches.findIndex((b) => b.id === active?.id),
+    );
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setSelectedId(branches[(currentIdx + 1) % branches.length].id);
+      setCopied(false);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setSelectedId(
+        branches[(currentIdx - 1 + branches.length) % branches.length].id,
+      );
+      setCopied(false);
+    }
+  };
+
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.header}>
         <span className={styles.kicker}>INTERACTIVE DIAGNOSTIC TRIAGE</span>
         <h4 className={styles.title}>{title}</h4>
@@ -66,6 +89,7 @@ export default function DiagnosticTree({
               <button
                 key={branch.id}
                 type="button"
+                aria-pressed={isSelected}
                 onClick={() => {
                   setSelectedId(branch.id);
                   setCopied(false);

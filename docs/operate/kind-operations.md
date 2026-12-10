@@ -205,11 +205,85 @@ grep -m3 -i 'error' /tmp/apollo11-ops-logs/apollo11-ops-worker/kubelet.log
 - `crictl` speaks to containerd directly ([Ignition walkthrough](../ignition.md#node-level-runtime-debugging-with-crictl)).
 - **After a host reboot or Docker restart:** node containers restart under Docker's restart policy, can get new container IPs, and take a few minutes to become `Ready`. If nodes stay `NotReady` or the API server refuses connections, collect logs with `kind export logs` and recreate; for a learning cluster, recreating is faster than repairing.
 
+<DiagnosticTree
+  title="kind Cluster & Runtime Failure Triage"
+  subtitle="Select the symptom you hit to get the owner, first diagnostic command, and recovery step."
+  branches={[
+    {
+      id: "port-allocated",
+      symptom: "port is already allocated",
+      badge: "Create time",
+      tone: "danger",
+      owner: "Host port clash on control-plane mapping",
+      command: "docker ps --format '{{.Names}} {{.Ports}}' && ss -ltnp | grep -E ':(6443|3008[0-4]|30443|31080)\\b'",
+      lookFor: "Another kind cluster (apollo11 vs apollo11-dev), Launchpad, or host process holding the port.",
+      fix: "Stop or delete the conflicting cluster/process, or use a free port (like 31080) and recreate."
+    },
+    {
+      id: "wrong-cluster-name",
+      symptom: 'no nodes found for cluster "kind"',
+      badge: "Missing --name",
+      tone: "warn",
+      owner: "kind CLI default cluster name",
+      command: "kind get clusters",
+      lookFor: "Cluster is named apollo11 or apollo11-ops, not the default name kind.",
+      fix: "Always pass --name apollo11 (or --name apollo11-ops) to kind load, kind export, and kind delete."
+    },
+    {
+      id: "stale-latest",
+      symptom: "Rebuilt image not in running Pods",
+      badge: "Stale tag",
+      tone: "control",
+      owner: "Pod template unchanged / :latest policy",
+      command: "docker exec apollo11-worker crictl images | grep apollo11",
+      lookFor: "Running Pods still point to the old image digest, or :latest defaulted to imagePullPolicy: Always.",
+      fix: "Run kind load docker-image <tag> --name apollo11 then kubectl rollout restart, or use unique tags per build."
+    },
+    {
+      id: "lost-context",
+      symptom: "Context kind-apollo11 missing",
+      badge: "kubeconfig",
+      tone: "edge",
+      owner: "~/.kube/config or KUBECONFIG",
+      command: "kubectl config get-contexts && kind export kubeconfig --name apollo11",
+      lookFor: "Empty current-context after deleting another cluster or overwritten kubeconfig.",
+      fix: "Restore the entry with kind export kubeconfig --name apollo11 and switch with kubectl config use-context."
+    },
+    {
+      id: "not-ready",
+      symptom: "Node NotReady / 6443 connection refused",
+      badge: "Node / Docker",
+      tone: "danger",
+      owner: "Stopped node container or host Docker restart",
+      command: "docker ps -a --filter label=io.x-k8s.kind.cluster=apollo11 && kind export logs /tmp/kind-logs --name apollo11",
+      lookFor: "Exited kind containers, inotify limits on Linux, or kubelet failing after host sleep/reboot.",
+      fix: "Start stopped containers with docker start, or inspect exported kubelet.log and recreate the cluster."
+    }
+  ]}
+/>
+
 | You see | Likely cause | First command |
 |---|---|---|
 | `The connection to the server 127.0.0.1:6443 was refused` | Node containers stopped, or Docker restarted | `docker ps -a --filter label=io.x-k8s.kind.cluster=apollo11`; `docker start apollo11-control-plane apollo11-worker apollo11-worker2` |
 | Context `kind-apollo11` missing | `~/.kube/config` overwritten or `KUBECONFIG` points elsewhere | `kind export kubeconfig --name apollo11` |
 | `too many open files` on Linux | inotify limits with 3 nodes | [Ignition troubleshooting](../ignition.md#when-something-looks-wrong) |
+
+## Break and fix
+
+Run these on `apollo11-ops` before deleting it in Task 5.
+
+1. **Selective node load (`ErrImageNeverPull`).** Tag `busybox:1.36.1` as `apollo11/demo:dev`, run a Pod using `--image-pull-policy=Never` on `apollo11-ops-worker` (`nodeSelector: {disk: ssd}`) to observe `ErrImageNeverPull`, then load the image **only** into `apollo11-ops-worker` and prove `apollo11-ops-control-plane` still does not have it.
+2. **Recover a deleted context.** Run `kubectl config delete-context kind-apollo11-ops`, then restore access without recreating the cluster.
+3. **Broken node evidence.** Stop `apollo11-ops-worker` (`docker stop apollo11-ops-worker`), find the node condition and status in `kubectl`, collect a log bundle with `kind export logs`, and recover the node.
+
+<details>
+<summary>How to check / solutions</summary>
+
+1. Load with `kind load docker-image apollo11/demo:dev --name apollo11-ops --nodes apollo11-ops-worker`, then delete and recreate the Pod. Check: `docker exec apollo11-ops-worker crictl images | grep apollo11/demo` matches while `docker exec apollo11-ops-control-plane crictl images | grep apollo11/demo` does not. Delete the demo Pod when done.
+2. Run `kind export kubeconfig --name apollo11-ops`. Check: `kubectl --context kind-apollo11-ops get nodes`.
+3. After about 40 s `kubectl --context kind-apollo11-ops get nodes` shows `apollo11-ops-worker` as `NotReady`, and `kubectl describe node apollo11-ops-worker` shows `NodeStatusUnknown`. `kind export logs /tmp/ops-broken-logs --name apollo11-ops` captures control-plane logs while the stopped node's section is missing or partial. `docker start apollo11-ops-worker` returns the node to `Ready`. Clean up `/tmp/ops-broken-logs`.
+
+</details>
 
 ## Task 5: Two clusters, one delete
 
@@ -227,23 +301,6 @@ rm -rf /tmp/apollo11-ops.yaml /tmp/apollo11-ops-logs
 - Always pass `--name` to `kind delete cluster`. Without it kind deletes the cluster named `kind`.
 - Deleting a cluster removes its kubeconfig entries. If it was the current context, `current-context` is left empty and every tool fails until you switch.
 - More on contexts: [Contexts and a second cluster](../flight-deck/contexts-and-clusters.md).
-
-## Break and fix
-
-Run these on `apollo11-ops` before deleting it in Task 5 (or recreate it with `kind create cluster --config /tmp/apollo11-ops.yaml` if you already ran Task 5's cleanup).
-
-1. **Selective node load (`ErrImageNeverPull`).** Tag `busybox:1.36.1` as `apollo11/demo:dev`, run a Pod using `--image-pull-policy=Never` on `apollo11-ops-worker` (`nodeSelector: {disk: ssd}`) to observe `ErrImageNeverPull`, then load the image **only** into `apollo11-ops-worker` and prove `apollo11-ops-control-plane` still does not have it.
-2. **Recover a deleted context.** Run `kubectl config delete-context kind-apollo11-ops`, then restore access without recreating the cluster.
-3. **Broken node evidence.** Stop `apollo11-ops-worker` (`docker stop apollo11-ops-worker`), find the node condition and status in `kubectl`, collect a log bundle with `kind export logs`, and recover the node.
-
-<details>
-<summary>How to check / solutions</summary>
-
-1. Load with `kind load docker-image apollo11/demo:dev --name apollo11-ops --nodes apollo11-ops-worker`, then delete and recreate the Pod. Check: `docker exec apollo11-ops-worker crictl images | grep apollo11/demo` matches while `docker exec apollo11-ops-control-plane crictl images | grep apollo11/demo` does not. Delete the demo Pod when done.
-2. Run `kind export kubeconfig --name apollo11-ops`. Check: `kubectl --context kind-apollo11-ops get nodes`.
-3. After about 40 s `kubectl --context kind-apollo11-ops get nodes` shows `apollo11-ops-worker` as `NotReady`, and `kubectl describe node apollo11-ops-worker` shows `NodeStatusUnknown`. `kind export logs /tmp/ops-broken-logs --name apollo11-ops` captures control-plane logs while the stopped node's section is missing or partial. `docker start apollo11-ops-worker` returns the node to `Ready`. Clean up `/tmp/ops-broken-logs`.
-
-</details>
 
 ## Check yourself
 
@@ -276,3 +333,7 @@ You do not upgrade in place. Change the node `image:` in the kind config, delete
 
 Port mappings can only be set at creation. Opening them early avoids deleting and recreating the cluster when Stage 2 adds NodePorts and Traefik.
 </details>
+
+**Next:** [Stage 1 · Liftoff briefing](../missions/liftoff.md) deploys all 10 Apollo Airlines workloads onto `kind-apollo11`.
+
+Related: [Ignition walkthrough](../ignition.md) · [Architecture and the basic flow](../learn/cluster/architecture.md) · [Pods: more than a container](../learn/cluster/pods.md) · [The controller loop](../learn/cluster/controller-loop.md)

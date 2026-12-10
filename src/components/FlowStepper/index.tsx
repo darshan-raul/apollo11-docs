@@ -546,10 +546,17 @@ export default function FlowStepper({
               <g
                 key={node.id}
                 onClick={() => {
-                  const targetStep = steps.findIndex((s) =>
-                    s.activeNodes.includes(node.id),
-                  );
-                  if (targetStep !== -1) {
+                  const matchingIndices = steps
+                    .map((s, idx) => (s.activeNodes.includes(node.id) ? idx : -1))
+                    .filter((idx) => idx !== -1);
+                  if (matchingIndices.length > 0) {
+                    const nextAfterCurrent = matchingIndices.find(
+                      (idx) => idx > stepIndex,
+                    );
+                    const targetStep =
+                      nextAfterCurrent !== undefined
+                        ? nextAfterCurrent
+                        : matchingIndices[0];
                     setPlaying(false);
                     setStepIndex(targetStep);
                   }
@@ -627,6 +634,11 @@ export default function FlowStepper({
       </div>
 
       <div className={styles.footer}>
+        {playing && steps.length > 1 && (
+          <div className={styles.playProgressTrack} aria-hidden="true">
+            <div key={stepIndex} className={styles.playProgressFill} />
+          </div>
+        )}
         <div className={styles.dots} role="tablist" aria-label="Diagram steps">
           {steps.map((s, idx) => (
             <button

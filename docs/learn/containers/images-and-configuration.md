@@ -18,13 +18,36 @@ description: "Prove build-time ARG vs runtime ENV yourself, read Apollo's Docker
 
 If you bake a database password or a service URL into an image, that image works in only one environment and leaks credentials to anyone who pulls it or inspects `docker history`. The clean rule is: **bake code and dependencies once at build time; inject environment-specific settings at run time.**
 
-| Input | Phase | Why |
-|---|---|---|
-| Compiled binary, Python packages, `ca-certificates` | **Build time** (`Dockerfile`) | Same across your laptop, CI, and every cluster |
-| Default listening port (`EXPOSE` / default `PORT`) | **Build time** (overridable default) | Sensible fallback; runtime env can override |
-| `DATABASE_URL`, `FLIGHT_SERVICE_URL`, `REDIS_URL` | **Run time** (`environment:` / `ConfigMap`) | Service addresses differ between Compose and Kubernetes |
-| `JWT_SECRET`, `POSTGRES_PASSWORD` | **Run time** (`.env` / `Secret`) | Never baked into pullable image layers |
-| Compiled SPA endpoints (`VITE_*`) | **Build time** (`ARG`) in Vite SPAs | Bundled straight into static `.js` files by `npm run build` |
+<ComparisonView
+  title="Build Time vs. Run Time Configuration"
+  subtitle="Bake immutable code once during docker build; inject environment URLs and secrets when containers start."
+  left={{
+    title: "Build Time (Dockerfile / ARG)",
+    badge: "Immutable layer",
+    tone: "control",
+    summary: "Baked into the image snapshot once so the exact same artifact can move from your laptop to CI and clusters.",
+    points: [
+      {label: "App artifacts", value: "Compiled binaries, Python wheels, ca-certificates"},
+      {label: "Defaults", value: "Default listening port (EXPOSE / fallback PORT)"},
+      {label: "Vite SPAs", value: "VITE_* endpoints (compiled into static .js files)"},
+      {label: "Never bake", value: "Passwords, JWT secrets, or cluster-specific DB URLs"}
+    ],
+    verdict: "Changing any build-time input (like VITE_BOOKING_URL) requires rebuilding the image."
+  }}
+  right={{
+    title: "Run Time (-e / .env / Secret)",
+    badge: "Injected at boot",
+    tone: "data",
+    summary: "Supplied when creating the container so one immutable image works across Compose, staging, and Kubernetes.",
+    points: [
+      {label: "Service URLs", value: "DATABASE_URL, FLIGHT_SERVICE_URL, REDIS_URL"},
+      {label: "Secrets", value: "JWT_SECRET, POSTGRES_PASSWORD via .env or Secret"},
+      {label: "Overrides", value: "ENV defaults can be overridden without rebuilding"},
+      {label: "Reload rule", value: "Processes read env once at boot—recreate on edit"}
+    ],
+    verdict: "Editing .env leaves running containers unchanged until Compose recreates them."
+  }}
+/>
 
 ## Step 1: Prove build-time `ARG` vs. run-time `ENV` yourself
 
@@ -105,7 +128,52 @@ CMD ["/app/booking-service"]
 Three habits to copy in your own Dockerfiles:
 - **Copy dependency manifests before source code:** `COPY go.mod go.sum ./` + `RUN go mod download` sits above `COPY . .`. When you edit Go source files, Docker reuses the cached dependency layer instead of re-downloading modules on every build. (Once any line misses cache, every line below it rebuilds.)
 - **Use multi-stage builds:** Stage 1 (`golang:1.22-alpine`) compiles the binary; Stage 2 (`alpine:3.19`) copies only `/booking-service`, leaving the Go compiler and source files behind.
+- **Build static binaries for Alpine (`CGO_ENABLED=0 GOOS=linux`):** Standard Go builds dynamically link against `glibc`, which is missing in Alpine's `musl`-based user space—causing a confusing `exec /app/booking-service: no such file or directory` at runtime. Setting `CGO_ENABLED=0` produces a self-contained static Linux binary that runs on Alpine or `distroless` without extra C libraries.
 - **Avoid hardcoding credentials in `ENV`:** Launchpad sets a local fallback `DATABASE_URL` in `booking/Dockerfile` and overrides it from `.env` in `docker-compose.yml`—later stages remove `ENV DATABASE_URL` from the Dockerfile completely.
+
+<LayerStack
+  title="Inside booking/Dockerfile: Multi-Stage Build & Cache Boundary"
+  subtitle="Click any layer or press Next → to see what stays cached on a Go code edit vs. what ships in the final image."
+  direction="bottom-up"
+  layers={[
+    {
+      id: "stage2-bin",
+      name: "Stage 2 · COPY --from=builder /booking-service + USER apollo",
+      badge: "~25 MB final",
+      sublabel: "Only ca-certificates + compiled static binary",
+      tone: "data",
+      items: ["COPY --from=builder", "USER apollo", "CMD [\"/app/booking-service\"]"],
+      detail: "The final runtime image starts fresh from alpine:3.19, installs ca-certificates, switches to non-root USER apollo, and copies only the compiled binary from the builder stage—no Go compiler or source code ships."
+    },
+    {
+      id: "stage1-src",
+      name: "Stage 1 · COPY . . + RUN CGO_ENABLED=0 go build",
+      badge: "Rebuilds on edit",
+      sublabel: "Cache invalidates here when main.go changes",
+      tone: "warn",
+      items: ["COPY . .", "CGO_ENABLED=0 GOOS=linux go build"],
+      detail: "Because source files change often, placing COPY . . below go mod download ensures only this compile step re-runs on code edits."
+    },
+    {
+      id: "stage1-deps",
+      name: "Stage 1 · COPY go.mod go.sum ./ + RUN go mod download",
+      badge: "CACHED",
+      sublabel: "Skipped on source-only edits",
+      tone: "control",
+      items: ["COPY go.mod go.sum ./", "RUN go mod download"],
+      detail: "Docker hashes go.mod and go.sum. As long as dependencies do not change, BuildKit reuses this cached layer instead of re-downloading Go modules on every build."
+    },
+    {
+      id: "stage1-base",
+      name: "Stage 1 Base · FROM golang:1.22-alpine AS builder",
+      badge: "Discarded",
+      sublabel: "Hundreds of MB (compiler + toolchain)",
+      tone: "edge",
+      items: ["Go 1.22 toolchain", "Build-only stage"],
+      detail: "Provides the Go compiler and build tools for Stage 1, then gets left behind so your runtime image stays small with a minimal attack surface."
+    }
+  ]}
+/>
 
 Python's `identity/Dockerfile` uses the same dependency-first caching (`COPY requirements.txt .` before `COPY --chown=apollo:apollo . .`) and sets `PYTHONUNBUFFERED=1` so logs stream straight to `docker compose logs` instead of buffering in Python.
 
@@ -178,8 +246,9 @@ The `${VAR:?message}` syntax stops Compose immediately with a clear error if `.e
 When an image leaves your laptop (Docker Hub, GitHub Container Registry, Amazon ECR), it carries a full reference such as `ghcr.io/darshan-raul/apollo11/stage5/booking:sha-abc123`:
 
 - **`registry/org/repo:tag`:** Without a registry hostname, Docker assumes Docker Hub (`docker.io/library/...` for official images like `postgres:15-alpine`).
-- **Tags are mutable pointers:** A tag like `:latest` or `:v1` can be pushed to twice—two worker nodes pulling `:latest` ten minutes apart can quietly run completely different bytes.
+- **Tags are mutable pointers:** A tag like `:latest` or `:v1` can be pushed to twice—two worker nodes pulling `:latest` ten minutes apart can quietly run completely different bytes. *(Launchpad leaves `frontend/Dockerfile`'s `FROM nginx:alpine` and optional `dozzle:latest` unpinned for local convenience; production stages pin exact versions and digests.)*
 - **Digests (`@sha256:...`) are immutable:** Every OCI image manifest has a content hash (`docker inspect --format='{{index .RepoDigests 0}}' <image>`). Production GitOps pipelines pin Git commit tags (`:sha-abc123`) or full `@sha256:...` digests so rollbacks and multi-node scale-outs always run identical bytes.
+- **CPU architecture (`linux/amd64` vs. `linux/arm64`):** `docker build` builds for your laptop's CPU architecture by default. Building an image on an Apple Silicon Mac (`arm64`) and pushing it to an `amd64` Linux server fails at startup with `exec format error` unless you cross-build with `--platform linux/amd64` (or publish a multi-arch manifest with `docker buildx`).
 
 ## Quick troubleshooting & common traps
 

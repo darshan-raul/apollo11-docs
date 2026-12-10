@@ -71,7 +71,7 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
           badge: ":6443",
           sublabel: "REST gateway + Watch hub",
           tone: "control",
-          connectsTo: ["etcd", "sched", "cm", "w1", "w2"],
+          connectsTo: ["etcd", "sched", "cm", "worker1", "worker2"],
           detail: "The front door to cluster state. Validates YAML, enforces permissions, and streams updates to all watchers."
         },
         {
@@ -88,6 +88,7 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
           badge: "Placement",
           sublabel: "Picks a worker node",
           tone: "control",
+          connectsTo: ["api"],
           detail: "Watches unscheduled Pods and writes which worker node should run them."
         },
         {
@@ -96,6 +97,7 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
           badge: "Loops",
           sublabel: "Reconciles desired counts",
           tone: "control",
+          connectsTo: ["api"],
           detail: "Runs controller loops (Deployments, ReplicaSets, Jobs, Endpoints) comparing desired vs. actual state."
         }
       ]
@@ -107,11 +109,12 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
       tone: "worker",
       items: [
         {
-          id: "w1",
+          id: "worker1",
           name: "kubelet + containerd + CNI",
           badge: "10.244.1.x",
           sublabel: "kube-proxy + kindnet",
           tone: "workload",
+          connectsTo: ["api"],
           detail: "Runs Pods assigned to worker 1, executes health probes, and reports Pod status."
         }
       ]
@@ -123,11 +126,12 @@ You will see `kube-apiserver-apollo11-control-plane`, `etcd-apollo11-control-pla
       tone: "worker",
       items: [
         {
-          id: "w2",
+          id: "worker2",
           name: "kubelet + containerd + CNI",
           badge: "10.244.2.x",
           sublabel: "kube-proxy + kindnet",
           tone: "workload",
+          connectsTo: ["api"],
           detail: "Second worker node so replicas can spread across separate machines."
         }
       ]

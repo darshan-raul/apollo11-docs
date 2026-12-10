@@ -24,61 +24,58 @@ Every connection starts from the **caller's** network namespace:
 - When **your browser** dials `localhost`, it talks to your **laptop**.
 - When **`booking`** dials `localhost`, it talks to **`booking` itself**—where nothing is listening on port `8081`.
 
-<ArchitectureCanvas
+<FlowStepper
   title="Why localhost Means Different Machines for Browser vs. Containers"
-  subtitle="Each container has its own network namespace (lo + eth0), bridged together on launchpad_apollo-airlines."
-  flow={["Host Browser (host loopback)", "Published Port (:8082)", "Compose Bridge + DNS", "booking eth0 <-> flight eth0"]}
+  subtitle="Press Play or Next → to trace how packets leave the host browser vs. inside booking's network namespace."
+  viewBox="0 0 920 360"
   zones={[
+    {id: "z-host", label: "Your Laptop (Host NS)", x: 16, y: 18, width: 210, height: 112, tone: "edge"},
+    {id: "z-booking", label: "booking Container NS", x: 16, y: 152, width: 210, height: 196, tone: "worker"},
+    {id: "z-bridge", label: "Bridge · launchpad_apollo-airlines", x: 266, y: 18, width: 620, height: 330, tone: "data"}
+  ]}
+  nodes={[
+    {id: "browser", label: "Browser / curl", sublabel: "Host localhost:8081", x: 30, y: 54, width: 182, height: 56, tone: "edge"},
+    {id: "booking-eth", label: "booking eth0", sublabel: "172.x.0.6", x: 30, y: 186, width: 182, height: 54, tone: "workload"},
+    {id: "booking-lo", label: "booking lo (127.0.0.1)", sublabel: "Nothing on :8081", x: 30, y: 278, width: 182, height: 54, tone: "danger"},
+    {id: "host-port", label: "Published Port", sublabel: "-p 8081:8081 DNAT", x: 310, y: 54, width: 184, height: 56, tone: "edge"},
+    {id: "dns", label: "Docker DNS", sublabel: "127.0.0.11 -> 172.x.0.4", x: 310, y: 186, width: 184, height: 54, tone: "control"},
+    {id: "flight", label: "flight eth0 :8081", sublabel: "0.0.0.0:8081 (172.x.0.4)", x: 640, y: 120, width: 214, height: 60, tone: "data"}
+  ]}
+  edges={[
+    {id: "e-browser-port", from: "browser", to: "host-port", label: ":8081"},
+    {id: "e-port-flight", from: "host-port", to: "flight", label: "DNAT"},
+    {id: "e-lo-fail", from: "booking-eth", to: "booking-lo", label: "refused"},
+    {id: "e-dns", from: "booking-eth", to: "dns", label: "DNS", dashed: true},
+    {id: "e-bridge", from: "dns", to: "flight", label: "flight:8081"}
+  ]}
+  steps={[
     {
-      id: "host",
-      title: "Your Laptop (Host)",
-      subtitle: "Browser & host terminal",
-      tone: "edge",
-      items: [
-        {
-          id: "host-net",
-          name: "Host localhost",
-          badge: "Host NS",
-          sublabel: "localhost:3000 & 8080–8083",
-          tone: "edge",
-          connectsTo: ["booking"],
-          detail: "Reaches containers only through explicitly published ports: [host:container] mappings."
-        }
-      ]
+      badge: "Step 1 · Host Browser",
+      title: "Browser calls http://localhost:8081 via the published host port",
+      description: "React executes in your laptop's browser outside Docker's network. Calling localhost:8081 hits Docker's published -p 8081:8081 port forwarder (iptables DNAT) and reaches flight's eth0 interface.",
+      activeNodes: ["browser", "host-port", "flight"],
+      activeEdges: ["e-browser-port", "e-port-flight"]
     },
     {
-      id: "bridge",
-      title: "Docker Bridge Network",
-      subtitle: "launchpad_apollo-airlines",
-      tone: "worker",
-      items: [
-        {
-          id: "dns",
-          name: "Docker DNS",
-          badge: "127.0.0.11",
-          sublabel: "Resolves service names",
-          tone: "control",
-          connectsTo: ["booking", "flight"],
-          detail: "Resolves names like flight and booking-db to current container IPs even if containers are recreated."
-        },
-        {
-          id: "booking",
-          name: "booking container",
-          badge: "172.x.0.6",
-          sublabel: "lo (no :8081) · eth0 :8082",
-          tone: "workload",
-          connectsTo: ["flight"],
-          detail: "Inside booking, localhost:8081 hits booking itself and fails. It must call http://flight:8081."
-        },
-        {
-          id: "flight",
-          name: "flight container",
-          badge: "172.x.0.4",
-          sublabel: "eth0 :8081",
-          tone: "data",
-          detail: "Reachable by siblings over the bridge on port 8081 even without publishing a host port."
-        }
-      ]
+      badge: "Step 2 · Loopback Trap",
+      title: "Inside booking, localhost:8081 hits booking's own loopback (Connection refused)",
+      description: "Every container has its own network namespace and its own 127.0.0.1 (lo). When booking dials localhost:8081, the packet never leaves booking—and nothing inside booking listens on 8081.",
+      activeNodes: ["booking-eth", "booking-lo"],
+      activeEdges: ["e-lo-fail"]
+    },
+    {
+      badge: "Step 3 · Docker DNS",
+      title: "booking resolves the service name 'flight' via embedded DNS (127.0.0.11)",
+      description: "On user-defined networks (like launchpad_apollo-airlines), Docker injects nameserver 127.0.0.11 into /etc/resolv.conf, mapping 'flight' to its current bridge IP (172.x.0.4).",
+      activeNodes: ["booking-eth", "dns"],
+      activeEdges: ["e-dns"]
+    },
+    {
+      badge: "Step 4 · Bridge Traffic",
+      title: "booking reaches flight:8081 over the bridge (even without host ports)",
+      description: "Because flight binds 0.0.0.0:8081 (not 127.0.0.1), packets arriving on flight's eth0 succeed—just as booking reaches redis:6379 and booking-db:5432 with zero published host ports.",
+      activeNodes: ["booking-eth", "dns", "flight"],
+      activeEdges: ["e-dns", "e-bridge"]
     }
   ]}
 />

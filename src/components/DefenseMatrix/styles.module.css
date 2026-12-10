@@ -221,16 +221,22 @@
 }
 
 .connectorBlocked .line {
+  background: #16a34a;
+}
+
+.connectorExposed .line {
   background: repeating-linear-gradient(
     90deg,
-    #16a34a 0 5px,
+    #ef4444 0 5px,
     transparent 5px 9px
   );
   animation: pulseDash 1.2s linear infinite;
 }
 
-.connectorExposed .line {
-  background: #ef4444;
+@media (prefers-reduced-motion: reduce) {
+  .connectorExposed .line {
+    animation: none;
+  }
 }
 
 @keyframes pulseDash {

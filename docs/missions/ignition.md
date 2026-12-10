@@ -132,8 +132,8 @@ Follow the [Ignition walkthrough](../ignition) from `Apollo11/stages/ignition` o
 <LabCard
   title="Ignition: Stand Up kind-apollo11 & Run First Pod Experiments"
   badge="14 CHECKS"
-  directory="Apollo11/stages/ignition"
-  command="kind create cluster --config kind-config.yaml && kubectl apply -f pod.yaml && bash scripts/verify.sh"
+  directory="Apollo11 (repo root)"
+  command="kind get clusters | grep -qx apollo11 || kind create cluster --config stages/ignition/kind-config.yaml && kubectl apply -f stages/ignition/pod.yaml && bash stages/ignition/scripts/verify.sh"
   environment="kind + kubectl (3-node cluster)"
   duration="25–30 min"
   verify="kind-apollo11 Ready, apollo-shell Pod Serving HTTP, and 14/14 checks pass."
@@ -146,6 +146,6 @@ In the walkthrough you will:
 - **Inspect** the troubleshooting ladder: `kubectl get`, `kubectl describe`, cluster events, container logs, and a real HTTP response.
 - **Break & recover** both an in-place container crash and a bare Pod deletion, then pass `scripts/verify.sh` (14 checks).
 
-After Stage 1, [Operate kind clusters](../operate/kind-operations.md) has you write a kind config and load images yourself, and [Debug broken workloads](../operate/debugging-workloads.md) applies Ignition's one-column rule to faults you are not told about.
+Right after the walkthrough, [Operate kind clusters](../operate/kind-operations.md) has you write a kind config, export node logs, and run Break-and-Fix drills yourself (Tasks 1, 2, 4, 5, and Break-and-Fix all run in Ignition; only Task 3 uses Stage 1). After Stage 1, [Debug broken workloads](../operate/debugging-workloads.md) applies Ignition's one-column rule to faults you are not told about.
 
 **Start reading:** [Why Kubernetes?](../learn/cluster/why-orchestration).

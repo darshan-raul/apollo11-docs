@@ -202,13 +202,64 @@ kubectl wait --for=condition=Ready pod/apollo-shell --timeout=90s
 
 Before inspecting the container on the node with `crictl`, trace the full **runtime execution chain** from your laptop down to the Linux kernel:
 
-```text
-kubectl ─▶ kube-apiserver ─▶ kubelet ─(CRI gRPC)─▶ containerd ─▶ containerd-shim ─▶ runc ─▶ Linux namespaces + cgroups
-```
+<LayerStack
+  title="Runtime Execution Chain: kubectl to Linux Kernel"
+  subtitle="Every layer hands off via a strict API or socket—containerd-shim decouples live containers from containerd restarts."
+  direction="top-down"
+  layers={[
+    {
+      id: "kubectl",
+      name: "1. kubectl (Operator CLI)",
+      badge: "HTTPS :6443",
+      sublabel: "kubectl apply -f stages/ignition/pod.yaml",
+      tone: "edge",
+      items: ["Reads kubeconfig", "POST/PATCH JSON"],
+      detail: "Submits your Pod manifest to kube-apiserver and exits 0 as soon as etcd persists it—before scheduling or image pulling starts."
+    },
+    {
+      id: "apiserver",
+      name: "2. kube-apiserver + kube-scheduler",
+      badge: "Control plane",
+      sublabel: "Persists in etcd -> sets spec.nodeName",
+      tone: "control",
+      items: ["Authn / Authz", "Admission", "Watch hub"],
+      detail: "kube-apiserver validates and stores the Pod in etcd; kube-scheduler picks a healthy worker node and writes spec.nodeName."
+    },
+    {
+      id: "kubelet",
+      name: "3. kubelet (Node Agent)",
+      badge: "CRI gRPC",
+      sublabel: "RunPodSandbox -> CreateContainer -> StartContainer",
+      tone: "workload",
+      items: ["Watches own node", "Executes probes", "Restarts exited containers"],
+      detail: "Watches kube-apiserver for Pods bound to its node and translates the Pod spec into CRI gRPC calls to containerd."
+    },
+    {
+      id: "containerd",
+      name: "4. containerd + containerd-shim",
+      badge: "unix:///run/containerd/containerd.sock",
+      sublabel: "Pulls image -> shim holds stdio & exit status",
+      tone: "warn",
+      items: ["Pulls busybox:1.36.1", "Decouples container lifetime", "Spoken to by crictl"],
+      detail: "containerd pulls images and delegates startup; containerd-shim stays alive as the container's parent so containerd can restart without killing Pods. crictl speaks CRI straight to this socket."
+    },
+    {
+      id: "runc",
+      name: "5. runc → Linux Namespaces + cgroups",
+      badge: "OCI / Kernel",
+      sublabel: "Configures net/pid/mnt/uts isolation, starts PID 1, then exits",
+      tone: "data",
+      items: ["Linux namespaces", "cgroups", "httpd PID 1"],
+      detail: "runc sets up the container's Linux namespaces and cgroups, launches the container process (PID 1), and exits immediately."
+    }
+  ]}
+/>
 
 1. **Control plane (`kubectl → kube-apiserver → kubelet`):** `kubectl apply` stores the Pod in `etcd`; `kube-scheduler` binds `spec.nodeName`; that node's `kubelet` watches the assignment and translates the Pod spec into Container Runtime Interface (CRI) gRPC calls (`RunPodSandbox`, `CreateContainer`, `StartContainer`).
 2. **Runtime & OCI handoff (`containerd → containerd-shim → runc`):** `containerd` pulls the image, calls **`runc`** (the OCI runtime) to configure the container's **Linux namespaces + cgroups** and start `PID 1`, and then `runc` exits. **`containerd-shim`** stays running as the lightweight parent holding open stdio streams and exit status—**decoupling container lifetime from `containerd`** so `containerd` can restart or upgrade without killing live Pods.
 3. **Why `crictl` works when the control plane is down:** `crictl` speaks the same **CRI gRPC** protocol straight to `unix:///run/containerd/containerd.sock`, bypassing `kube-apiserver` and `kubelet` completely.
+
+*(In the JSONPath expressions below, `{range ...}...{end}` loops over array items, and `[?(@.type=="InternalIP")]` filters for the matching address entry.)*
 
 ```bash
 kubectl get pod apollo-shell -o wide
@@ -278,6 +329,8 @@ kill $PF
 
 ### Step 7: See the kubelet restart a crashed container
 
+(`-o custom-columns='NAME:.metadata.name,...'` prints only the exact JSON fields you choose instead of `kubectl get`'s default columns.)
+
 ```bash
 kubectl get pod apollo-shell \
   -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,RESTARTS:.status.containerStatuses[0].restartCount'
@@ -343,7 +396,7 @@ kubectl delete pod needs-ssd bad-image
 
 - **The one-column rule:** no node means the scheduler. A node but no running container means the kubelet, the runtime, the image or the registry. A container that keeps restarting means the app.
 - **Neither is a dead end:** the scheduler retries `needs-ssd` if a node later gets `disk=ssd`. The kubelet retries the image pull forever. Neither moves the Pod or gives up.
-- **Why a selector can't reach the control plane:** a `nodeSelector` only narrows the candidates. It never overrides a taint; that needs a toleration.
+- **Why a selector can't reach the control plane:** a `nodeSelector` only narrows the candidates. It never overrides a taint; that needs a **toleration** (an explicit opt-in on the Pod saying it accepts a node's repel taint).
 - More in [Pods](./learn/cluster/pods) and [Scheduling](./learn/reliability/scheduling).
 
 ### Step 9: Delete the bare Pod
@@ -362,6 +415,63 @@ kubectl get pod apollo-shell      # NotFound
 - **What fixes it:** a controller that owns Pods and keeps their count—just like the ReplicaSet and Deployment you built in Ignition's chapters, which Stage 1 now applies to all 10 Apollo Airlines components.
 
 ## When something looks wrong
+
+<DiagnosticTree
+  title="Ignition Failure Triage"
+  subtitle="Select the symptom you observe to jump to the responsible component, first command, and fix."
+  branches={[
+    {
+      id: "port-clash",
+      symptom: "kind create fails on ports",
+      badge: "6443 / 30080",
+      tone: "danger",
+      owner: "Host listener or Launchpad container",
+      command: "docker ps && kind get clusters && ss -ltnp | grep -E ':(6443|3008[0-4]|30443)\\b'",
+      lookFor: "Launchpad still running, another kind/k3d/minikube cluster, or apollo11-dev holding host ports.",
+      fix: "Run docker compose down in stages/launchpad or delete the conflicting cluster before creating apollo11."
+    },
+    {
+      id: "already-exists",
+      symptom: "node(s) already exist",
+      badge: "apollo11",
+      tone: "warn",
+      owner: "Existing kind cluster",
+      command: "kind get clusters && kubectl config use-context kind-apollo11",
+      lookFor: "apollo11 already created (for example during Chapter 2 Architecture).",
+      fix: "Keep the existing cluster with use-context kind-apollo11, or run kind delete cluster --name apollo11 to start fresh."
+    },
+    {
+      id: "pending",
+      symptom: "Pod Pending (NODE <none>)",
+      badge: "FailedScheduling",
+      tone: "warn",
+      owner: "kube-scheduler",
+      command: "kubectl describe pod <pod> | sed -n '/^Events:/,$p'",
+      lookFor: "FailedScheduling event (unmatched nodeSelector, untolerated taint, or insufficient CPU/RAM).",
+      fix: "Fix node labels/nodeSelector or free cluster capacity; kubelet has not seen the Pod yet."
+    },
+    {
+      id: "image-pull",
+      symptom: "ErrImagePull / ImagePullBackOff",
+      badge: "kubelet / CRI",
+      tone: "control",
+      owner: "kubelet + containerd",
+      command: "kubectl describe pod <pod> | sed -n '/^Events:/,$p'",
+      lookFor: "Failed pull for bad tag or local-only :latest image missing from worker containerd.",
+      fix: "Fix the image tag, set imagePullPolicy: IfNotPresent, or load local images with kind load docker-image."
+    },
+    {
+      id: "crash-loop",
+      symptom: "CrashLoopBackOff",
+      badge: "App PID 1",
+      tone: "danger",
+      owner: "Application container process",
+      command: "kubectl logs <pod> --previous",
+      lookFor: "Startup crash, missing env/config, or non-zero exit code in container stdout/stderr.",
+      fix: "Inspect the previous container's logs and fix the command, args, or environment configuration."
+    }
+  ]}
+/>
 
 | You see | Likely cause | First command |
 |---|---|---|
@@ -382,7 +492,7 @@ The [troubleshooting page](./troubleshooting) has more. After Stage 1, [Debug br
 
 | Limitation you can see now | Why it hurts | Fixed in |
 |---|---|---|
-| A deleted Pod stays deleted | Recovery needs a person, exactly like Compose | [Stage 1](./stage-1): Deployments and ReplicaSets |
+| A deleted Pod stays deleted | `stages/ignition/pod.yaml` is a bare Pod—recovery needs a person, exactly like Compose | [Stage 1](./stage-1): Deployments and ReplicaSets |
 | Only one copy of the workload | One Pod failing is a full outage | [Stage 1](./stage-1): `replicas` |
 | The Pod has only an IP, and a new Pod gets a new one | Nothing can find it by name | [Stage 1](./stage-1): Services and cluster DNS |
 | Access only via `port-forward` | A debugging tunnel, not a way to serve users | [Stage 1](./stage-1) `ClusterIP` + `port-forward`; [Stage 2](./stage-2) adds `NodePort`, Ingress, and Gateway API |
@@ -424,6 +534,6 @@ kubectl get pods                                                # No resources f
 - Why killing the process raised the restart count but kept the UID.
 - Why the deleted Pod stayed deleted, and what kind of object would bring it back.
 
-**Operate it yourself:** [Operate kind clusters](./operate/kind-operations.md) covers image loading, versions, log export, lost contexts and writing your own kind config, with break-and-fix drills.
+**Operate it yourself (recommended next step):** [Operate kind clusters](./operate/kind-operations.md) covers writing your own kind config, port mappings, node log export, lost contexts, and Break-and-Fix drills (Tasks 1, 2, 4, 5, and Break-and-Fix run right now; Task 3 uses Stage 1).
 
-**Next:** [Stage 1: Liftoff briefing](./missions/liftoff) wraps this Pod in a Deployment, so a deleted Pod comes back, and moves all of Apollo onto the cluster.
+**After Operate, continue to:** [Stage 1: Liftoff briefing](./missions/liftoff) wraps Apollo's workloads in Deployments, so a deleted Pod comes back, and moves all 10 services onto the cluster.

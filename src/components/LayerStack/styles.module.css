@@ -4,6 +4,11 @@
   border: 1px solid var(--apollo-border);
   background: var(--apollo-surface-muted);
   overflow: hidden;
+  outline: none;
+}
+
+.wrapper:focus-visible {
+  border-color: var(--apollo-accent);
 }
 
 .toolbar {
@@ -226,4 +231,14 @@
   font-size: 0.88rem;
   line-height: 1.55;
   color: var(--apollo-ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .layerCard {
+    transition: none;
+  }
+
+  .layerCard:hover {
+    transform: none;
+  }
 }

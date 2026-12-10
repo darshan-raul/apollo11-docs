@@ -20,18 +20,18 @@ Whether you are scaling a `Deployment`, healing a deleted Pod, or updating `Serv
 <FlowStepper
   title="The Kubernetes Reconciliation Control Loop"
   subtitle="Controllers never SSH into nodes—they watch kube-apiserver, compare desired vs. observed state, and write updates back through the API."
-  viewBox="0 0 900 320"
+  viewBox="0 0 900 310"
   zones={[
-    {id: "api", label: "API State & Store", x: 18, y: 18, width: 250, height: 280, tone: "control"},
-    {id: "ctrl", label: "Controller Loop (e.g. ReplicaSet)", x: 300, y: 18, width: 320, height: 280, tone: "worker"},
-    {id: "nodes", label: "Cluster Runtime", x: 650, y: 18, width: 232, height: 280, tone: "data"}
+    {id: "api", label: "API State & Store", x: 18, y: 18, width: 248, height: 274, tone: "control"},
+    {id: "ctrl", label: "Controller Loop (e.g. ReplicaSet)", x: 316, y: 18, width: 556, height: 120, tone: "worker"},
+    {id: "nodes", label: "Cluster Runtime", x: 632, y: 170, width: 240, height: 122, tone: "data"}
   ]}
   nodes={[
-    {id: "spec", label: "Desired spec", sublabel: "replicas: 2 in etcd", x: 42, y: 66, width: 202, height: 56, tone: "control"},
-    {id: "obs", label: "Observed status", sublabel: "1 Ready Pod in cluster", x: 42, y: 204, width: 202, height: 56, tone: "workload"},
-    {id: "cmp", label: "Diff: spec vs. status", sublabel: "Delta = +1 Pod needed", x: 344, y: 66, width: 232, height: 56, tone: "warn"},
-    {id: "act", label: "Act via kube-apiserver", sublabel: "POST new Pod (or patch)", x: 344, y: 204, width: 232, height: 56, tone: "control"},
-    {id: "world", label: "Scheduler + kubelet", sublabel: "Place & start Pod", x: 676, y: 135, width: 180, height: 58, tone: "data"}
+    {id: "spec", label: "Desired spec", sublabel: "replicas: 2 in etcd", x: 40, y: 62, width: 204, height: 56, tone: "control"},
+    {id: "obs", label: "Observed status", sublabel: "1 Ready Pod in cluster", x: 40, y: 214, width: 204, height: 56, tone: "workload"},
+    {id: "cmp", label: "Diff: spec vs. status", sublabel: "Delta = +1 Pod needed", x: 338, y: 62, width: 214, height: 56, tone: "warn"},
+    {id: "act", label: "Act via kube-apiserver", sublabel: "POST new Pod (or patch)", x: 650, y: 62, width: 204, height: 56, tone: "control"},
+    {id: "world", label: "Scheduler + kubelet", sublabel: "Place & start Pod", x: 650, y: 214, width: 204, height: 56, tone: "data"}
   ]}
   edges={[
     {id: "e1", from: "spec", to: "cmp", label: "Informer Watch"},

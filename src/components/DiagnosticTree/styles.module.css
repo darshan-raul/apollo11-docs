@@ -4,6 +4,11 @@
   border: 1px solid var(--apollo-border);
   background: var(--apollo-surface-muted);
   overflow: hidden;
+  outline: none;
+}
+
+.wrapper:focus-visible {
+  border-color: var(--apollo-accent);
 }
 
 .header {
@@ -189,5 +194,11 @@
 @media (max-width: 720px) {
   .metaGrid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .symptomBtn {
+    transition: none;
   }
 }

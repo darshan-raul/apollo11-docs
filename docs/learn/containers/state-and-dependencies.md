@@ -40,15 +40,74 @@ saved
 
 ## Where container data lives
 
-| Storage tier | Survives `docker stop` + `start`? | Survives `docker rm` / `compose down`? | Lost when |
-|---|---|---|---|
-| **Process RAM & `tmpfs` mounts (`/tmp` only where Compose declares `tmpfs:`; otherwise `/tmp` is the writable layer)** | No | No | Container stops or process exits |
-| **Container writable layer** | Yes | **No** | Container is removed or recreated |
-| **Docker named volume** | Yes | **Yes** | `docker compose down -v`, `docker volume rm`, or disk loss |
-| **Host bind mount** | Yes | Yes (files stay on host) | Host file is deleted or moved |
-| **Off-host backup** | Yes | Yes | Untested restore procedure or stale snapshot |
+<LayerStack
+  title="Five Container Storage Lifetimes (Fastest/Shortest → Durable)"
+  subtitle="Click any tier or press Next → to see what survives stop, container replacement, and docker compose down -v."
+  direction="top-down"
+  layers={[
+    {
+      id: "ram",
+      name: "1. Process RAM & tmpfs mounts (/tmp)",
+      badge: "Lost on stop",
+      sublabel: "Never touches disk · cleared when process exits",
+      tone: "danger",
+      items: ["tmpfs: [/tmp]", "NGINX pid & temp buffers"],
+      detail: "RAM and Compose tmpfs mounts vanish as soon as the container stops or crashes. Ideal for temporary scratch files inside read_only containers."
+    },
+    {
+      id: "layer",
+      name: "2. Container writable layer (OverlayFS upperdir)",
+      badge: "Lost on rm / down",
+      sublabel: "Survives docker stop/start · deleted by docker rm",
+      tone: "warn",
+      items: ["docker stop keeps it", "docker compose down deletes it"],
+      detail: "Every container gets a private writable disk layer that outlives a stop/start, but disappears permanently when the container is removed or recreated."
+    },
+    {
+      id: "volume",
+      name: "3. Docker named volume (flight-db-data)",
+      badge: "Survives compose down",
+      sublabel: "Deleted only by docker compose down -v or volume rm",
+      tone: "data",
+      items: ["Managed by Docker", "Persists across image upgrades"],
+      detail: "Named volumes live outside the container lifecycle so database tables survive container replacement and docker compose down. Still lives on one host disk."
+    },
+    {
+      id: "bind",
+      name: "4. Host bind mount (./code/flight/init.sql)",
+      badge: "Host path",
+      sublabel: "Maps a host file/dir directly into the container",
+      tone: "control",
+      items: ["Live host edits", "Can mask image files if dir overlaps"],
+      detail: "Binds a host file or directory straight into the container filesystem. Great for local config or init SQL, but watch out for host/container UID permission mismatches."
+    },
+    {
+      id: "backup",
+      name: "5. Off-host backup (pg_dump / snapshot)",
+      badge: "Survives host loss",
+      sublabel: "Lives outside the Docker host",
+      tone: "edge",
+      items: ["Tested restore required", "Survives down -v & disk failure"],
+      detail: "A named volume protects against container replacement, not host disk failure or accidental down -v. Only off-host backups and tested restores protect against data loss."
+    }
+  ]}
+/>
 
 Notice the crucial boundary: **a named volume is not a backup.** It protects data across container upgrades on one machine, but `docker compose down -v` or a dead disk still wipes it.
+
+### Quick 30-second bind-mount check (and two traps)
+
+Unlike named volumes (managed by Docker), a **bind mount** maps a specific path from your laptop directly into the container:
+
+```bash
+echo 'hello from host' > /tmp/msg.txt
+docker run --rm -v /tmp/msg.txt:/app/msg.txt:ro alpine:3.20 cat /app/msg.txt
+rm /tmp/msg.txt
+```
+
+Two bind-mount traps to avoid:
+- **Directory masking:** Mounting a host folder onto `/app` hides whatever files were already inside the image's `/app` directory. Mount single files (like `init.sql`) or dedicated subpaths instead.
+- **UID permission mismatches:** Files created on your laptop carry your host UID; if a container runs as a non-root `USER` with a different UID, writes to a read-write bind mount fail with `Permission denied`.
 
 ## Step 2: How Apollo persists PostgreSQL (and the `init.sql` trap)
 
@@ -78,9 +137,10 @@ In `stages/launchpad/docker-compose.yml`, all three PostgreSQL databases (`ident
       - apollo-airlines
 ```
 
-Watch out for two traps here:
+Watch out for three Compose/Postgres details here:
 1. **`init.sql` runs only on an empty volume:** On first boot, when `/var/lib/postgresql/data` is empty, `postgres:15-alpine` runs `/docker-entrypoint-initdb.d/init.sql` (creating tables and seeding 186 flights). Once `flight-db-data` is initialized, Postgres **skips `init.sql` forever**. If you edit `init.sql` later, recreating the container does nothing unless you wipe the volume first (`docker compose down -v`).
-2. **Launchpad's `redis` has no volume:** In Launchpad, `redis` runs strictly in memory (persistent Redis storage arrives in Stage 3).
+2. **Why `$$POSTGRES_USER` uses a double dollar sign:** Compose treats a single `$VAR` as host/dotenv interpolation when parsing `docker-compose.yml`. Writing `$$POSTGRES_USER` escapes it into a literal `$POSTGRES_USER` so the shell *inside* the `flight-db` container expands its own `POSTGRES_USER` environment variable when the healthcheck runs.
+3. **Launchpad's `redis` has no volume:** In Launchpad, `redis` runs strictly in memory (persistent Redis storage arrives in Stage 3).
 
 ## Step 3: Startup order vs. runtime health (`/healthz` vs. `/readyz`)
 

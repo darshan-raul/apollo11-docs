@@ -4,6 +4,11 @@
   border: 1px solid var(--apollo-border);
   background: var(--apollo-surface-muted);
   overflow: hidden;
+  outline: none;
+}
+
+.wrapper:focus-visible {
+  border-color: var(--apollo-accent);
 }
 
 .toolbar {
@@ -261,3 +266,14 @@
 .fill_edge { background: #06b6d4; }
 .fill_warn { background: #f59e0b; }
 .fill_danger { background: #ef4444; }
+
+@media (prefers-reduced-motion: reduce) {
+  .railFill,
+  .barFill,
+  .nodeBtn,
+  .dot,
+  .nodeActive .dot {
+    transition: none;
+    transform: none;
+  }
+}

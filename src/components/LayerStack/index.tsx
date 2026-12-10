@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import styles from './styles.module.css';
 
 export type LayerTone =
@@ -33,14 +33,46 @@ export default function LayerStack({
   layers,
 }: LayerStackProps): React.JSX.Element {
   const [activeIdx, setActiveIdx] = useState(0);
+  const [playing, setPlaying] = useState(false);
   const current = layers[activeIdx] ?? layers[0];
 
-  const prev = () =>
+  useEffect(() => {
+    if (!playing || layers.length <= 1) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setActiveIdx((idx) => (idx + 1) % layers.length);
+    }, 2600);
+    return () => window.clearInterval(timer);
+  }, [playing, layers.length]);
+
+  const prev = () => {
+    if (layers.length === 0) return;
+    setPlaying(false);
     setActiveIdx((idx) => (idx - 1 + layers.length) % layers.length);
-  const next = () => setActiveIdx((idx) => (idx + 1) % layers.length);
+  };
+  const next = () => {
+    if (layers.length === 0) return;
+    setPlaying(false);
+    setActiveIdx((idx) => (idx + 1) % layers.length);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      next();
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      prev();
+    }
+  };
 
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.toolbar}>
         <div>
           <span className={styles.kicker}>
@@ -54,13 +86,25 @@ export default function LayerStack({
           <span className={styles.counter}>
             {activeIdx + 1} / {layers.length}
           </span>
-          <button type="button" className={styles.ctrlBtn} onClick={prev}>
+          <button
+            type="button"
+            className={styles.ctrlBtn}
+            onClick={prev}
+            aria-label="Previous layer">
             ← Prev
           </button>
           <button
             type="button"
+            className={styles.ctrlBtn}
+            onClick={() => setPlaying((p) => !p)}
+            aria-label={playing ? 'Pause animation' : 'Play animation'}>
+            {playing ? '⏸ Pause' : '▶ Play'}
+          </button>
+          <button
+            type="button"
             className={`${styles.ctrlBtn} ${styles.ctrlPrimary}`}
-            onClick={next}>
+            onClick={next}
+            aria-label="Next layer">
             Next →
           </button>
         </div>
@@ -73,7 +117,11 @@ export default function LayerStack({
             <button
               key={layer.id}
               type="button"
-              onClick={() => setActiveIdx(idx)}
+              aria-pressed={isSelected}
+              onClick={() => {
+                setPlaying(false);
+                setActiveIdx(idx);
+              }}
               className={[
                 styles.layerCard,
                 styles[`tone_${layer.tone}`],

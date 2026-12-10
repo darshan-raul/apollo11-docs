@@ -33,6 +33,7 @@ The commands and expected output on this page were written against `stages/launc
   ```
 
 - **Run commands from:** `stages/launchpad` unless a task says otherwise.
+- **Compose version:** Check `docker compose version` — Compose `v2.24` or newer is required for the `!override` and `!reset` YAML tags in Tasks 8–10 (older Compose versions can edit a temporary copy of `docker-compose.yml` and `git restore` afterwards).
 - **Names Compose generates:**
 
   | Thing | Name pattern | Example |
@@ -403,6 +404,63 @@ If it fails:
 
 Use the same order every time, and stop when you know the cause. It mirrors the course's Kubernetes evidence ladder.
 
+<DiagnosticTree
+  title="Container Debugging Triage (Tasks 6–10)"
+  subtitle="Pick the symptom you see to jump straight to the owner, first diagnostic command, and fix."
+  branches={[
+    {
+      id: "restarting",
+      symptom: "Restarting (3)",
+      badge: "uvicorn exit",
+      tone: "danger",
+      owner: "Startup config or DB auth (identity)",
+      command: "docker compose logs --tail=40 -t identity",
+      lookFor: "psycopg2.OperationalError or Application startup failed before uvicorn binds :8080.",
+      fix: "Fix DATABASE_URL / .env credentials and run docker compose up -d --wait identity."
+    },
+    {
+      id: "unhealthy",
+      symptom: "Up (unhealthy)",
+      badge: "/readyz 503",
+      tone: "warn",
+      owner: "Downstream dependency (Go services)",
+      command: "docker inspect -f '{{json .State.Health}}' launchpad-booking-1 | jq '{Status, FailingStreak, last: .Log[-1].Output}'",
+      lookFor: "503 Service Unavailable JSON detail naming the unreachable DB or upstream service.",
+      fix: "Run getent hosts + nc -zv against the named dependency, then restore that DB or service."
+    },
+    {
+      id: "oom-137",
+      symptom: "Exited (137)",
+      badge: "SIGKILL",
+      tone: "danger",
+      owner: "OOM kill or 10s stop timeout",
+      command: "docker inspect -f 'OOM={{.State.OOMKilled}} Exit={{.State.ExitCode}}' <container>",
+      lookFor: "OOMKilled=true (hit cgroup memory cap) or OOMKilled=false after docker stop (PID 1 ignored SIGTERM).",
+      fix: "Raise memory limit / fix leak for OOM, or use exec-form CMD / --init so PID 1 handles SIGTERM."
+    },
+    {
+      id: "port-in-use",
+      symptom: "address already in use",
+      badge: "Host port clash",
+      tone: "control",
+      owner: "Host process or other container",
+      command: "docker ps --filter publish=8081 --format '{{.Names}} {{.Ports}}' && ss -ltnp 'sport = :8081'",
+      lookFor: "A squatter container in docker ps or a host PID in ss (Linux) / lsof (macOS).",
+      fix: "Stop the conflicting listener or remap the host port with ports: !override in an override file."
+    },
+    {
+      id: "ro-fs",
+      symptom: "Read-only file system",
+      badge: "Exited (1)",
+      tone: "warn",
+      owner: "Missing tmpfs or wrong log/temp path",
+      command: "docker compose logs --tail=20 frontend",
+      lookFor: "Permission denied or Read-only file system (errno 30) on /var/run or /tmp/*_temp.",
+      fix: "Keep read_only: true and point writable paths to /tmp backed by tmpfs: [/tmp]."
+    }
+  ]}
+/>
+
 | Rung | Command | Answers |
 |---|---|---|
 | 1 Status | `docker compose ps -a` | Running, restarting, exited (with code), healthy or unhealthy? |
@@ -754,6 +812,7 @@ Restore with `git restore docker-compose.yml && docker compose up -d --wait` unl
 2. **Isolate Redis.** Put `redis` on a new Compose network `cache` that only `notification` joins, while everything else in Launchpad stays healthy.
 3. **Trace a dependency failure without logs.** Run `docker compose stop flight-db`. Using only `docker inspect` `.State.Health` data (no `docker compose logs`), identify which services turn unhealthy and in what order. Restore with `docker compose start flight-db`.
 4. **Reclaim space without losing database rows.** Free Launchpad's locally built images and build cache without deleting `identity-db-data`, then prove the volume and its rows survive a restart.
+5. **Containerise `identity` (Python/FastAPI) from scratch.** Copy `stages/launchpad/code/identity` to `/tmp/identity-lab`, delete its `Dockerfile`, write a clean `Dockerfile` (with `requirements.txt` cached before `COPY . .`, `PYTHONUNBUFFERED=1`, non-root `USER apollo`, `--host 0.0.0.0`, and `EXPOSE 8080`) plus `.dockerignore`, build it, and verify it passes `--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges` (clean up `/tmp/identity-lab` and the test image afterward).
 
 <details>
 <summary>How to check / solutions</summary>
@@ -762,6 +821,7 @@ Restore with `git restore docker-compose.yml && docker compose up -d --wait` unl
 2. Add `networks: { cache: {} }` at the top level; set `redis.networks: [cache]` and `notification.networks: [apollo-airlines, cache]`. Check: `docker compose exec notification wget -qO- localhost:8084/readyz` succeeds, and `docker compose exec booking getent hosts redis` returns nothing (exit `2`).
 3. `flight-db` stops → `flight`'s `/readyz` returns `503` → `search` and `booking` (which call `flight`'s readiness) follow. `.State.Health.Log[-1].Output` shows `503` for each and `FailingStreak` climbs from `flight` first; `identity`, `notification` and `frontend` stay healthy.
 4. Run `docker compose down --rmi local` then `docker builder prune`. Check: `docker volume ls | grep identity-db-data` still lists the volume; `docker compose up -d --build --wait` and the identity row query from [Launchpad Step 6](../launchpad.md#step-6-see-which-data-survives-a-restart-and-a-recreate) still return your user.
+5. In `/tmp/identity-lab/Dockerfile`: start from `python:3.12-slim`, set `ENV PYTHONUNBUFFERED=1`, `COPY requirements.txt .` and `RUN pip install --no-cache-dir -r requirements.txt` before `COPY . .`, create user `apollo` with `chown`, set `USER apollo`, and end with `CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]`. Verify `docker build -t identity-lab:1 /tmp/identity-lab` succeeds and `docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges identity-lab:1 python -c "import fastapi, uvicorn; print('ok')"` prints `ok`, then clean up `rm -rf /tmp/identity-lab && docker image rm identity-lab:1`.
 
 </details>
 

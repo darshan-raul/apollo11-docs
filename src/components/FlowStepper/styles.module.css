@@ -105,6 +105,16 @@
 .svgStage {
   padding: 1rem 1rem 0.75rem;
   overflow-x: auto;
+  scrollbar-width: thin;
+  background:
+    linear-gradient(to right, var(--apollo-surface-muted) 20%, transparent),
+    linear-gradient(to left, var(--apollo-surface-muted) 20%, transparent),
+    radial-gradient(farthest-side at 0 50%, rgba(15, 23, 42, 0.14), transparent),
+    radial-gradient(farthest-side at 100% 50%, rgba(15, 23, 42, 0.14), transparent);
+  background-position: 0 0, 100% 0, 0 50%, 100% 50%;
+  background-repeat: no-repeat;
+  background-size: 36px 100%, 36px 100%, 14px 100%, 14px 100%;
+  background-attachment: local, local, scroll, scroll;
 }
 
 .svg {
@@ -316,12 +326,39 @@
 
 /* Footer narration */
 .footer {
+  position: relative;
   background: var(--apollo-surface);
   border-top: 1px solid var(--apollo-border);
   padding: 0.85rem 1.15rem 1rem;
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
+}
+
+.playProgressTrack {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: transparent;
+  overflow: hidden;
+}
+
+.playProgressFill {
+  height: 100%;
+  width: 0%;
+  background: var(--apollo-accent);
+  animation: playProgress 2.8s linear forwards;
+}
+
+@keyframes playProgress {
+  from {
+    width: 0%;
+  }
+  to {
+    width: 100%;
+  }
 }
 
 .dots {
@@ -377,7 +414,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .edgeLineActive {
+  .edgeLineActive,
+  .playProgressFill {
     animation: none;
   }
 }

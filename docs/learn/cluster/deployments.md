@@ -58,9 +58,9 @@ kubectl rollout status deployment/apollo-web
 kubectl get rs -l app=apollo-web
 ```
 
-Notice `apollo-web-<hash>` has `DESIRED 3 / READY 3`.
+Notice `apollo-web-<hash>` has `DESIRED 3 / READY 3`. (`readinessProbe` tells `kubelet` to `GET /` on port `8080` every `2s`; only Pods returning `200` count as Ready and allow the rollout to advance.)
 
-Now update the Deployment to `v2` and watch the rollout:
+Now update the Deployment to `v2` and watch the rollout (again using `--type='json'` to patch only the container command field inline—normally you edit the YAML file and re-run `kubectl apply`):
 
 ```bash
 kubectl patch deployment apollo-web --type='json' \

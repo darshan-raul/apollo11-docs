@@ -26,6 +26,12 @@ You do not need the Apollo repository yet. Run a tiny Linux shell inside a conta
 docker run -it --rm alpine:3.20 sh
 ```
 
+Quick flag guide for `docker run` (used in Steps 1–2):
+- **`-it`** (`-i` interactive stdin + `-t` pseudo-terminal): gives you a live shell prompt inside the container.
+- **`--rm`**: automatically removes the container's writable disk record as soon as `sh` exits, leaving nothing behind.
+- **`-d`** (*detached*): runs the container in the background and prints its container ID instead of tying up your terminal.
+- **`-p 8088:80`** (*publish*): maps host port `8088` on your machine to container port `80` inside the container.
+
 Inside that prompt, run three quick commands, then exit:
 
 ```sh
@@ -49,15 +55,42 @@ That speed is the biggest clue about what a container really is. There is **no v
 - **Cgroups v2 (how much it can *use*):** Enforce hard resource caps—exceeding `memory.max` triggers an OOM `SIGKILL` (`Exit 137`), `cpu.max` throttles CPU slices without killing `PID 1`, and `pids.max` stops fork bombs.
 - **Shared host Linux kernel:** One kernel serves all containers (no guest OS boot), keeping startup under a second. *(See `Under the hood (optional)` below for `containerd-shim`, `runc`, all 7 namespace types, and `/proc/<pid>/ns/` paths.)*
 
+**How Docker actually launches a container (`CLI → Daemon → Runtime`):** When you type `docker run`, the `docker` CLI does not start a container itself—it sends an HTTP API request over `/var/run/docker.sock` to the root-owned Docker daemon (`dockerd`). `dockerd` manages images, networks, and volumes, then asks `containerd` and the low-level OCI runtime `runc` to create the namespaces and cgroups and exec your process. (That is why giving a container access to `/var/run/docker.sock` is so sensitive, as you will see in [Least privilege for containers](./least-privilege).)
+
 :::note[On macOS and Windows]
 Namespaces and cgroups exist only in the Linux kernel. Docker Desktop runs a single lightweight Linux VM in the background, and all of your containers share that VM's kernel.
 :::
 
-| Aspect | Virtual Machine | Container |
-|---|---|---|
-| **Kernel** | Boots its own separate guest kernel via a hypervisor | Shares the single host Linux kernel |
-| **Boot & footprint** | Seconds to minutes · GBs of RAM and disk per OS | Milliseconds · shares read-only image files on disk |
-| **Isolation boundary** | Hardware virtualization (strongest boundary) | Kernel namespaces + cgroups (fast, lightweight) |
+<ComparisonView
+  title="Virtual Machine vs. Container"
+  subtitle="Both isolate workloads, but they draw the boundary at completely different layers."
+  left={{
+    title: "Virtual Machine",
+    badge: "Hardware isolation",
+    tone: "warn",
+    summary: "A hypervisor emulates hardware so each workload boots its own complete guest operating system and kernel.",
+    points: [
+      {label: "Kernel", value: "Separate guest Linux/Windows kernel per VM"},
+      {label: "Boot time", value: "Seconds to minutes"},
+      {label: "Footprint", value: "GBs of RAM and disk per OS image"},
+      {label: "Boundary", value: "Hardware virtualization (strongest tenant boundary)"}
+    ],
+    verdict: "Best when workloads need separate OS kernels or multi-tenant hardware isolation."
+  }}
+  right={{
+    title: "Container",
+    badge: "Kernel isolation",
+    tone: "data",
+    summary: "An ordinary host process wrapped in Linux namespaces (visibility) and cgroups (resource caps).",
+    points: [
+      {label: "Kernel", value: "Shares the single host Linux kernel"},
+      {label: "Boot time", value: "Milliseconds"},
+      {label: "Footprint", value: "MBs · shares read-only image layers on disk"},
+      {label: "Boundary", value: "Kernel namespaces + cgroups + capabilities"}
+    ],
+    verdict: "Best for packaging microservices rapidly and densely on shared compute."
+  }}
+/>
 
 ## Step 2: Build your first container image
 
@@ -251,6 +284,17 @@ CMD ["/app/booking-service"]
 - Just like your `hello-apollo` `Dockerfile`, Apollo's `booking` image packages a Linux base (`alpine:3.19`), system certificates, the compiled binary, and a default startup command (`CMD`).
 - When you edit `booking` code later and run `docker compose up -d --build booking`, Compose automates Experiment B for you: it builds a new image and replaces the old container so the running process actually updates.
 
+## Logs (`stdout`/`stderr`) and live resource usage
+
+Two everyday habits carry straight from Docker into Kubernetes:
+
+- **Write logs to `stdout` and `stderr`, not files inside `/var/log`:** Docker captures every line a container prints to standard output (`docker logs <container>` or `docker compose logs <service>`). Writing log files inside the container's writable layer breaks under `read_only: true`, fills disk silently, and vanishes on `docker rm`. *(Remember: `docker rm` deletes container log files too—Stage 6 ships them off-node to Loki.)*
+- **Inspect live RAM and CPU usage with `docker stats`:** Before guessing why a laptop slows down or a container hits `Exit 137`, check live cgroup usage without entering the container:
+
+```bash
+docker stats --no-stream
+```
+
 ## PID 1, `ENTRYPOINT` vs. `CMD`, and graceful shutdown
 
 How a container starts determines whether it shuts down cleanly without dropping passenger requests:
@@ -258,6 +302,49 @@ How a container starts determines whether it shuts down cleanly without dropping
 - **`ENTRYPOINT` vs. `CMD`:** `ENTRYPOINT` sets the fixed executable (not meant to be overridden casually); `CMD` provides default arguments to `ENTRYPOINT` (or the default command when no `ENTRYPOINT` is set).
 - **Exec form vs. shell form:** Always write JSON **exec form** (`CMD ["./booking"]`) instead of string **shell form** (`CMD ./booking`). Shell form wraps your binary in `/bin/sh -c "./booking"`, making `sh` **PID 1**. Most shells do not forward Unix signals to child processes, so your app never learns it needs to finish in-flight HTTP requests before exiting.
 - **`SIGTERM` (`143`) vs. `SIGKILL` (`137`):** When you run `docker stop` (or Kubernetes deletes a Pod), the runtime sends **`SIGTERM`** (`15`) to **PID 1** so the process can close database connections and exit cleanly (`Exit 143` if killed directly by `SIGTERM`). If PID 1 has not exited after the grace period (10 seconds in Docker, 30 seconds by default in Kubernetes), the runtime sends uncatchable **`SIGKILL`** (`9`, exiting with **`137`** = `128 + 9`).
+
+<TimelineViz
+  title="What Happens During docker stop (10-Second Grace Window)"
+  subtitle="Step through or press Play to compare an exec-form / --init container against a PID 1 process that ignores SIGTERM."
+  stages={[
+    {
+      id: "sigterm",
+      time: "t = 0s",
+      badge: "Signal Sent",
+      title: "Docker sends SIGTERM (15) to PID 1",
+      tone: "control",
+      description: "docker stop asks PID 1 to drain in-flight HTTP requests, close database pools, and exit cleanly. Unlike normal Linux processes, PID 1 has no default terminate action—it only acts if it handles SIGTERM or uses --init.",
+      metrics: [
+        {label: "Signal", value: "SIGTERM (15)", percent: 100, tone: "control"},
+        {label: "Grace Timer", value: "0s / 10s", percent: 0, tone: "edge"}
+      ]
+    },
+    {
+      id: "graceful",
+      time: "t = 0–2s",
+      badge: "Clean Exit (143)",
+      title: "App handler or tini (--init) exits within the grace window",
+      tone: "data",
+      description: "With exec-form CMD and a signal handler (or docker run --init), the process drains open requests and exits before the 10s timer expires—returning exit code 143 (128 + 15) or 0.",
+      metrics: [
+        {label: "Stop Latency", value: "< 1–2s", percent: 15, tone: "data"},
+        {label: "Exit Code", value: "143 / 0", percent: 100, tone: "data"}
+      ]
+    },
+    {
+      id: "sigkill",
+      time: "t = 10s",
+      badge: "Forced Kill (137)",
+      title: "Grace window expires: kernel sends uncatchable SIGKILL (9)",
+      tone: "danger",
+      description: "If shell-form CMD (/bin/sh -c) swallowed SIGTERM or the app hung, Docker stops waiting at 10s and sends SIGKILL (9). Active requests drop mid-flight and the container exits with 137 (128 + 9).",
+      metrics: [
+        {label: "Stop Latency", value: "10.0s (timeout)", percent: 100, tone: "danger"},
+        {label: "Exit Code", value: "137 (SIGKILL)", percent: 100, tone: "danger"}
+      ]
+    }
+  ]}
+/>
 
 ## Quick troubleshooting cheat sheet
 

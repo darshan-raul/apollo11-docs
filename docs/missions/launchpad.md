@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/launchpad`)
 - **Prerequisites:** Basic Linux shell, Git, and YAML fluency
-- **Estimated study time:** 2.5–3.5 hours (5 chapters + Compose walkthrough)
+- **Estimated study time:** 2.5–3.5 hours (5 chapters + Compose walkthrough) + ~2 hours ([Operate Docker & Compose](../operate/docker-and-compose))
 - **Architectural shift:** Ten uncoordinated source repositories → a reproducible 10-container Docker Compose stack on one shared bridge network, with named volumes, dependency-aware readiness, and non-root read-only containers
 :::
 
@@ -35,7 +35,7 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
           id: "browser",
           name: "Browser / curl",
           badge: "Host",
-          sublabel: "localhost:3000 & 8080–8083",
+          sublabel: "localhost:3000 & 8080–8084",
           tone: "edge",
           connectsTo: ["fe", "apps"],
           detail: "Because React executes inside your host browser outside Docker's bridge network, frontend calls published localhost ports rather than Compose service names."
@@ -43,7 +43,7 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
       ]
     },
     {
-      id: "apps",
+      id: "app-zone",
       title: "Compose Bridge · App Containers",
       subtitle: "non-root · read_only · cap_drop ALL",
       tone: "worker",
@@ -54,8 +54,7 @@ Before Kubernetes enters the picture, you need a clean mental model of what a co
           badge: "NGINX :3000",
           sublabel: "USER nginx · /tmp tmpfs",
           tone: "edge",
-          connectsTo: ["apps"],
-          detail: "Serves the Vite/React SPA from read-only rootfs, writing nginx.pid and proxy temp directories into RAM-backed /tmp tmpfs."
+          detail: "Serves the Vite/React static JS bundle to your host browser from a read-only rootfs, writing nginx.pid and proxy temp directories into RAM-backed /tmp tmpfs."
         },
         {
           id: "apps",

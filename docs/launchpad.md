@@ -82,10 +82,17 @@ Docker Compose reads a declarative `compose.yaml` (or `docker-compose.yml`) and 
 
 ## Warm-up: author a minimal 2-service `compose.yaml` from scratch
 
-Before running Apollo's ten-service stack, write and run a minimal two-service `compose.yaml` in `/tmp/hello-compose` so every keyword in `stages/launchpad/docker-compose.yml` is concrete:
+Before running Apollo's ten-service stack, write and run a minimal two-service `compose.yaml` in `/tmp/hello-compose` with a small `Dockerfile` (`build: .`) and `.env` variable so every keyword in `stages/launchpad/docker-compose.yml` is concrete:
 
 ```bash
 mkdir -p /tmp/hello-compose && cd /tmp/hello-compose
+cat <<'EOF' > Dockerfile
+FROM nginx:1.27-alpine
+COPY index.html /usr/share/nginx/html/index.html
+EOF
+echo '<h1>Hello Launchpad</h1>' > index.html
+echo 'GREETING=hello-launchpad' > .env
+
 cat <<'EOF' > compose.yaml
 services:
   db:
@@ -101,9 +108,11 @@ services:
       - hello-net
 
   web:
-    image: nginx:1.27-alpine
+    build: .
     ports:
       - "18080:80"
+    environment:
+      GREETING: ${GREETING:?missing .env}
     depends_on:
       db:
         condition: service_healthy
@@ -118,40 +127,87 @@ networks:
     driver: bridge
 EOF
 
-docker compose up -d --wait
+docker compose up -d --build --wait
 docker compose ps
+docker compose exec web printenv GREETING
 curl -fsSI http://127.0.0.1:18080/ | head -n 1
-docker compose down -v
+docker compose down -v --rmi local
 cd - >/dev/null && rm -rf /tmp/hello-compose
 ```
 
 ```text
 NAME                  IMAGE               STATUS                   PORTS
 hello-compose-db-1    redis:7-alpine      Up ... (healthy)         6379/tcp
-hello-compose-web-1   nginx:1.27-alpine   Up ...                   0.0.0.0:18080->80/tcp
+hello-compose-web-1   hello-compose-web   Up ...                   0.0.0.0:18080->80/tcp
+hello-launchpad
 HTTP/1.1 200 OK
 ```
 
-Notice the four building blocks you just authored: a **named volume** (`hello-data`), a **`healthcheck`**, **`depends_on` with `condition: service_healthy`** so `web` waits for `db`, and a custom **bridge network** (`hello-net`). `docker compose down -v` removes the containers, network, and temporary `hello-data` volume cleanly.
+Notice the six building blocks you just authored: a local **`build: .`**, **`.env` interpolation (`${GREETING:?...}`)**, a **named volume** (`hello-data`), a **`healthcheck`**, **`depends_on` with `condition: service_healthy`** so `web` waits for `db`, and a custom **bridge network** (`hello-net`). `docker compose down -v --rmi local` removes the containers, built image, network, and temporary `hello-data` volume cleanly.
 
 ## Walkthrough
 
 ### Step 1: Read one service end to end before starting anything
 
-The application shape:
+The application request flow across the 10-container stack:
 
-```text
-Browser :3000
-    │
-    ├── identity :8080 ───────────────► identity-db :5432
-    ├── flight :8081 ─────────────────► flight-db :5432
-    ├── search :8083 ─────────────────► flight :8081
-    └── booking :8082
-          ├── identity :8080
-          ├── flight :8081
-          ├── booking-db :5432
-          └── notification :8084 ─────► redis :6379
-```
+<FlowStepper
+  title="Apollo Airlines Launchpad Request Path (with X-Request-ID)"
+  subtitle="Press Play or Next → to follow a passenger booking across host ports and internal Compose DNS."
+  viewBox="0 0 920 380"
+  zones={[
+    {id: "z-host", label: "Host Browser", x: 10, y: 112, width: 170, height: 120, tone: "edge"},
+    {id: "z-api", label: "Compose Bridge · APIs", x: 214, y: 16, width: 454, height: 344, tone: "worker"},
+    {id: "z-data", label: "Compose Bridge · State", x: 698, y: 16, width: 212, height: 344, tone: "data"}
+  ]}
+  nodes={[
+    {id: "browser", label: "Browser :3000", sublabel: "React on host", x: 22, y: 148, width: 146, height: 56, tone: "edge"},
+    {id: "search", label: "search :8083", sublabel: "Go / Gin", x: 236, y: 48, width: 156, height: 54, tone: "workload"},
+    {id: "booking", label: "booking :8082", sublabel: "Go / Gin orchestrator", x: 236, y: 148, width: 156, height: 56, tone: "control"},
+    {id: "identity", label: "identity :8080", sublabel: "Python / FastAPI", x: 236, y: 274, width: 156, height: 54, tone: "workload"},
+    {id: "flight", label: "flight :8081", sublabel: "Go / Gin", x: 484, y: 48, width: 162, height: 54, tone: "workload"},
+    {id: "notification", label: "notification :8084", sublabel: "Go / Gin async", x: 484, y: 210, width: 162, height: 54, tone: "workload"},
+    {id: "fl-db", label: "flight-db :5432", sublabel: "Postgres + vol", x: 716, y: 48, width: 176, height: 52, tone: "data"},
+    {id: "bk-db", label: "booking-db :5432", sublabel: "Postgres + vol", x: 716, y: 132, width: 176, height: 52, tone: "data"},
+    {id: "redis", label: "redis :6379", sublabel: "In-memory", x: 716, y: 210, width: 176, height: 52, tone: "warn"},
+    {id: "id-db", label: "identity-db :5432", sublabel: "Postgres + vol", x: 716, y: 292, width: 176, height: 52, tone: "data"}
+  ]}
+  edges={[
+    {id: "e-b-book", from: "browser", to: "booking", label: ":8082"},
+    {id: "e-b-search", from: "browser", to: "search", label: ":8083"},
+    {id: "e-s-f", from: "search", to: "flight", label: ":8081"},
+    {id: "e-bk-fl", from: "booking", to: "flight", label: "flight:8081"},
+    {id: "e-bk-id", from: "booking", to: "identity", label: "identity:8080"},
+    {id: "e-bk-db", from: "booking", to: "bk-db", label: "booking-db"},
+    {id: "e-bk-notif", from: "booking", to: "notification", label: ":8084", dashed: true},
+    {id: "e-id-db", from: "identity", to: "id-db", label: "identity-db"},
+    {id: "e-fl-db", from: "flight", to: "fl-db", label: "flight-db"},
+    {id: "e-n-red", from: "notification", to: "redis", label: ":6379"}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Search & Auth",
+      title: "Host browser calls published localhost ports directly",
+      description: "React executes in your browser on the host, calling localhost:8083 (search -> flight -> flight-db) and localhost:8080 (identity -> identity-db) to log in.",
+      activeNodes: ["browser", "search", "flight", "fl-db", "identity", "id-db"],
+      activeEdges: ["e-b-search", "e-s-f", "e-fl-db", "e-id-db"]
+    },
+    {
+      badge: "Step 2 · Verify Token & Flight",
+      title: "Browser sends POST /api/bookings with Bearer token and X-Request-ID",
+      description: "booking receives the request on localhost:8082, validates the caller via http://identity:8080 over Compose DNS, and reserves a seat via http://flight:8081.",
+      activeNodes: ["browser", "booking", "identity", "flight"],
+      activeEdges: ["e-b-book", "e-bk-id", "e-bk-fl"]
+    },
+    {
+      badge: "Step 3 · Persist & Notify",
+      title: "booking writes to booking-db and triggers notification -> redis",
+      description: "booking persists the confirmed booking row in booking-db:5432, then asynchronously calls http://notification:8084 which writes to redis:6379.",
+      activeNodes: ["booking", "bk-db", "notification", "redis"],
+      activeEdges: ["e-bk-db", "e-bk-notif", "e-n-red"]
+    }
+  ]}
+/>
 
 Booking has the most dependencies, so follow it. First its image, [`code/booking/Dockerfile`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/launchpad/code/booking/Dockerfile):
 
@@ -265,7 +321,9 @@ docker compose logs booking identity flight notification | grep "$RID"
 - **What you see:** a booking with `"status": "CONFIRMED"` and a `bookingReference` like `AA-2026-XXXXXX`, and log lines from four services carrying the same request ID.
 - **What happens, in order:** booking checks its own auth, then asks identity who you are, asks flight whether the flight exists, writes the row to `booking-db`, and tells notification (asynchronously, after the row is written).
 - **Why the request ID:** booking forwards `X-Request-ID` to every service it calls. It is a hand-made trace. Stage 6 replaces it with real tracing.
-- **The UI does the same:** open `http://localhost:3000`, log in with the same account. The browser calls the same APIs.
+- **Watch the browser client live (DevTools check):**
+  1. Open `http://localhost:3000` in your browser and open **DevTools → Network** before signing in.
+  2. Log in with `passenger@apolloairlines.com` / `pass123` and create a booking: notice the request URLs in Network are `http://localhost:8080/...` and `http://localhost:8082/...` (never `identity:8080` or `booking:8082`), proving that the React bundle runs on your host laptop outside Docker's bridge network.
 
 Cancel the booking to keep the data clean:
 
@@ -393,6 +451,63 @@ docker inspect -f 'readonly={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.Ca
 
 ## When something looks wrong
 
+<DiagnosticTree
+  title="Launchpad Failure Triage"
+  subtitle="Select the symptom you observe to get the owner, first command, and fix."
+  branches={[
+    {
+      id: "env-missing",
+      symptom: "variable not set on up",
+      badge: ".env",
+      tone: "warn",
+      owner: "Compose YAML interpolation",
+      command: "cp .env.example .env && docker compose config --quiet && echo valid",
+      lookFor: "Error mentioning POSTGRES_USER, POSTGRES_PASSWORD, or JWT_SECRET.",
+      fix: "Copy .env.example to .env in stages/launchpad/ before running docker compose up."
+    },
+    {
+      id: "identity-loop",
+      symptom: "identity Restarting (3)",
+      badge: "Python crash",
+      tone: "danger",
+      owner: "identity startup lifespan",
+      command: "docker compose logs --tail=40 identity",
+      lookFor: "psycopg2.OperationalError (password auth failed or connection refused to identity-db).",
+      fix: "Fix DATABASE_URL / .env credentials and run docker compose up -d --wait identity (remember Postgres keeps old passwords in its volume until down -v)."
+    },
+    {
+      id: "go-unhealthy",
+      symptom: "Go service Up (unhealthy) / 503",
+      badge: "/readyz",
+      tone: "warn",
+      owner: "Downstream DB or peer service",
+      command: "curl -s localhost:8082/readyz && docker compose logs --tail=40 booking",
+      lookFor: "JSON detail naming which downstream DB or peer (/readyz) failed.",
+      fix: "Start or fix the named dependency (e.g., flight-db, redis); Go services stay running and recover automatically."
+    },
+    {
+      id: "conn-refused",
+      symptom: "Connection refused to localhost",
+      badge: "Network NS",
+      tone: "control",
+      owner: "Container loopback vs. Compose DNS",
+      command: "docker compose exec booking getent hosts flight && docker compose exec booking wget -qO- http://flight:8081/healthz",
+      lookFor: "App env var set to http://localhost:8081 instead of http://flight:8081.",
+      fix: "Use Compose service names for container-to-container calls and published localhost ports only from your host/browser."
+    },
+    {
+      id: "port-clash",
+      symptom: "port is already allocated",
+      badge: "Host port",
+      tone: "danger",
+      owner: "Host process or another container",
+      command: "docker ps --filter publish=8081 --format '{{.Names}} {{.Ports}}' && ss -ltnp 'sport = :8081'",
+      lookFor: "Another container (docker ps) or host process (ss on Linux / lsof on macOS) holding 3000 or 8080–8084.",
+      fix: "Stop the conflicting listener or remap the host port in a Compose override file."
+    }
+  ]}
+/>
+
 | You see | Likely cause | First command |
 |---|---|---|
 | `variable not set` on `up` | No `.env` file | `cp .env.example .env` |
@@ -450,6 +565,6 @@ To reclaim disk later: `docker system df` shows usage; `docker compose down --rm
 - What `restart: always` reacts to, and what it ignores.
 - Where single-host Docker Compose stops (no multi-node scheduling, no desired-state reconciliation)—setting up Ignition's Compose-to-Kubernetes mapping.
 
-**Operate it yourself:** [Operate Docker and Compose](./operate/docker-and-compose.md) drills the day-two loop this walkthrough only shows once: render config, change and roll one service, read healthcheck history, use profiles, watch the build cache, reclaim disk, and six unscripted challenges.
+**Operate it yourself (recommended next step):** [Operate Docker and Compose](./operate/docker-and-compose.md) drills the day-two loop this walkthrough only shows once: containerise a service from scratch, render config, change and roll one service, inspect healthcheck history, use profiles, watch the build cache, reclaim disk, and solve five unscripted challenges.
 
-**Next:** [Ignition · First Cluster briefing](./missions/ignition) introduces Kubernetes and walks through building a three-node cluster and running the first Pod.
+**After Operate, continue to:** [Ignition · First Cluster briefing](./missions/ignition) to build a three-node `kind` cluster and run your first Kubernetes Pod.

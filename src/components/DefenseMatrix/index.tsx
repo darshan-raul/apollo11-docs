@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import styles from './styles.module.css';
 
 export interface DefenseRow {
@@ -29,20 +29,47 @@ export default function DefenseMatrix({
 }: DefenseMatrixProps): React.JSX.Element {
   // -1 means "overview / show all"; 0..rows.length-1 steps through individual paths
   const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [playing, setPlaying] = useState<boolean>(false);
 
   const activeRow =
     activeIndex >= 0 && activeIndex < rows.length ? rows[activeIndex] : null;
 
+  useEffect(() => {
+    if (!playing || rows.length <= 1) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setActiveIndex((idx) => (idx < 0 || idx >= rows.length - 1 ? 0 : idx + 1));
+    }, 2600);
+    return () => window.clearInterval(timer);
+  }, [playing, rows.length]);
+
   const prev = () => {
+    setPlaying(false);
     setActiveIndex((idx) => (idx <= 0 ? rows.length - 1 : idx - 1));
   };
 
   const next = () => {
+    setPlaying(false);
     setActiveIndex((idx) => (idx < 0 || idx >= rows.length - 1 ? 0 : idx + 1));
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      next();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      prev();
+    }
+  };
+
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.toolbar}>
         <div>
           <span className={styles.kicker}>INTERACTIVE BOUNDARY MATRIX</span>
@@ -59,6 +86,13 @@ export default function DefenseMatrix({
           </button>
           <button
             type="button"
+            className={styles.ctrlBtn}
+            onClick={() => setPlaying((p) => !p)}
+            aria-label={playing ? 'Pause animation' : 'Play animation'}>
+            {playing ? '⏸ Pause' : '▶ Play'}
+          </button>
+          <button
+            type="button"
             className={`${styles.ctrlBtn} ${styles.ctrlPrimary}`}
             onClick={next}
             aria-label="Next path">
@@ -71,7 +105,10 @@ export default function DefenseMatrix({
                 ? `${styles.ctrlBtn} ${styles.ctrlActive}`
                 : styles.ctrlBtn
             }
-            onClick={() => setActiveIndex(-1)}>
+            onClick={() => {
+              setPlaying(false);
+              setActiveIndex(-1);
+            }}>
             All paths
           </button>
         </div>
@@ -96,7 +133,10 @@ export default function DefenseMatrix({
               <button
                 key={row.id}
                 type="button"
-                onClick={() => setActiveIndex(idx)}
+                onClick={() => {
+                  setPlaying(false);
+                  setActiveIndex(idx);
+                }}
                 className={[
                   styles.rowBtn,
                   isSelected ? styles.rowSelected : '',

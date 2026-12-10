@@ -4,6 +4,11 @@
   border: 1px solid var(--apollo-border);
   background: var(--apollo-surface-muted);
   overflow: hidden;
+  outline: none;
+}
+
+.wrapper:focus-visible {
+  border-color: var(--apollo-accent);
 }
 
 .toolbar {
@@ -206,6 +211,8 @@
 }
 
 .itemConnected {
+  background: var(--apollo-accent-soft);
+  border-color: var(--apollo-accent);
   border-style: dashed;
   box-shadow: 0 0 0 1px var(--apollo-accent-border);
 }
@@ -334,4 +341,15 @@
   font-size: 0.88rem;
   line-height: 1.55;
   color: var(--apollo-ink-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .itemCard,
+  .ctrlBtn {
+    transition: none;
+  }
+
+  .itemCard:hover {
+    transform: none;
+  }
 }

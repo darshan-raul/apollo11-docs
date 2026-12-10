@@ -1,6 +1,6 @@
 ---
 title: "Objects and the API server"
-description: "Use kubectl api-resources, explain, --dry-run, and diff against kind-apollo11, read any object's GVK/metadata/spec/status, and apply the 4-rung evidence ladder."
+description: "Use kubectl api-resources, explain, --dry-run, and diff against kind-apollo11, read any object's GVK/metadata/spec/status, and apply the 5-rung evidence ladder."
 ---
 
 # Objects and the API server
@@ -10,10 +10,10 @@ description: "Use kubectl api-resources, explain, --dry-run, and diff against ki
 :::info[What you will build and learn]
 - Use four `kubectl` discovery and safety commands (`api-resources`, `explain`, `--dry-run`, `diff`) against `kind-apollo11` so you never guess YAML fields.
 - Read any Kubernetes resource by its four standard blocks (`apiVersion`/`kind`, `metadata`, `spec`, `status`).
-- Apply the **4-rung evidence ladder** so you never confuse `kubectl apply` succeeding with a working application.
+- Apply the **5-rung evidence ladder** so you never confuse `kubectl apply` succeeding with a working application.
 :::
 
-Every command you ran in Ignition—`apply`, `get`, `delete`, `patch`—talked over HTTPS to **`kube-apiserver`**. Now that you have used Pods, ReplicaSets, and Deployments live, here is how `kubectl` discovers their schemas and what `kube-apiserver` does before saving them.
+Every `kubectl` command—whether inspecting `kube-system` in [Architecture and the basic flow](./architecture) or creating Pods, ReplicaSets, and Deployments in the next three chapters—talks over HTTPS to **`kube-apiserver`**. Before creating your first workload, learn how `kubectl` discovers object schemas and what `kube-apiserver` checks before saving anything.
 
 ## Step 1: Four `kubectl` tools so you never guess YAML
 
@@ -62,7 +62,7 @@ kubectl diff -f stages/ignition/pod.yaml
 ```
 
 - `--dry-run=server` runs your manifest through `kube-apiserver`'s full auth, defaulting, and schema checks, then discards it instead of saving to `etcd`.
-- `kubectl diff` compares your file against the live object in the cluster and shows exactly what would change before you mutate anything.
+- `kubectl diff` compares your file against the live object in the cluster and shows exactly what would change before you mutate anything. (When `apollo-shell` does not exist yet—as expected here in Chapter 3—`kubectl diff` prints the entire manifest as `+` additions and exits with status `1`, meaning "differences found", not an error. Because `pod.yaml` omits `metadata.namespace`, Ignition operates in the `default` namespace.)
 
 ## Reading any Kubernetes object
 
@@ -87,6 +87,68 @@ Both live under `metadata`, so beginners often mix them up—here is the rule se
 ## Step 0 + the 5-rung evidence ladder
 
 Never stop at `kubectl apply` exiting `0`. API acceptance is only **Step 0** (YAML passed schema validation and was saved in `etcd`); now climb the **5-rung evidence ladder** used throughout this course:
+
+<LayerStack
+  title="Step 0 + The 5-Rung Evidence Ladder"
+  subtitle="Climb from API acceptance down to real HTTP behavior—and stop at the first rung that explains a failure."
+  direction="top-down"
+  layers={[
+    {
+      id: "rung-0",
+      name: "Step 0 · API Accepted",
+      badge: "kubectl apply -f ...",
+      sublabel: "Gate: Authn, Authz, Admission & OpenAPI schema -> stored in etcd",
+      tone: "control",
+      items: ["exits 0", "etcd persisted", "no Pod scheduled yet"],
+      detail: "Proves only that kube-apiserver accepted your YAML and saved it to etcd. Scheduling, image pulls, and container startup happen asynchronously afterward."
+    },
+    {
+      id: "rung-1",
+      name: "Rung 1 · Snapshot",
+      badge: "kubectl get pods -o wide",
+      sublabel: "Reads phase, READY count, RESTARTS, and assigned node",
+      tone: "workload",
+      items: ["Pending vs Running", "0/1 vs 1/1", "NODE column"],
+      detail: "Tells you what state the Pod is in and whether kube-scheduler picked a worker node—but not why a Pending or 0/1 Pod is stuck."
+    },
+    {
+      id: "rung-2",
+      name: "Rung 2 · Events",
+      badge: "kubectl events",
+      sublabel: "Chronological decisions from scheduler, kubelet, and probes",
+      tone: "warn",
+      items: ["FailedScheduling", "Pulling / Pulled", "Unhealthy / BackOff"],
+      detail: "Reveals which control-plane or node component acted last and why it stopped (taints, missing image tag, or failing probe)."
+    },
+    {
+      id: "rung-3",
+      name: "Rung 3 · Detail",
+      badge: "kubectl describe pod <pod>",
+      sublabel: "Full resolved spec, conditions, exit codes, and volume/env wiring",
+      tone: "edge",
+      items: ["Containers & Images", "Exit Code 137 / 1", "Pod Conditions"],
+      detail: "Shows the exact image tag, environment variables, probes, container state/exit reason, and Pod conditions—everything except stdout."
+    },
+    {
+      id: "rung-4",
+      name: "Rung 4 · Logs",
+      badge: "kubectl logs <pod> [--previous]",
+      sublabel: "Container stdout/stderr from current or crashed previous container",
+      tone: "danger",
+      items: ["App startup errors", "DB auth failures", "--previous after crash"],
+      detail: "Shows what the application process actually printed before crashing or while failing readiness checks."
+    },
+    {
+      id: "rung-5",
+      name: "Rung 5 · Behavior",
+      badge: "kubectl port-forward + curl",
+      sublabel: "End-to-end HTTP check against the live listening socket",
+      tone: "data",
+      items: ["HTTP 200 OK", "Real payload", "Actual proof"],
+      detail: "Proves the application answers real requests end-to-end. Running (1/1) means a process exists; only a real HTTP response proves it works."
+    }
+  ]}
+/>
 
 | Step | Command | Proves | Does NOT prove |
 |---|---|---|---|

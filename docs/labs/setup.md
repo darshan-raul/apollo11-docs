@@ -15,8 +15,8 @@ on a local Docker or Kubernetes environment.
 
 | Tool | Needed for | Managed by `mise.toml`? |
 |---|---|---|
-| Git, Docker (+ Compose v2), curl | Launchpad onward | Checked by `prep.sh` (install OS/Docker daemon yourself) |
-| `kubectl`, `kind`, `helm`, `jq`, `kustomize` | Ignition onward | Yes (`latest`) |
+| Git, Docker (+ Compose v2), curl, `jq` | Launchpad onward | Checked by `prep.sh` (Docker/Git/curl by OS; `jq` via `mise.toml`) |
+| `kubectl`, `kind`, `helm`, `kustomize` | Ignition onward | Yes (`latest`) |
 | `k9s` | [Flight deck](../flight-deck/k9s) after Stage 1, then any stage (optional) | Yes (`latest`) |
 | Headlamp desktop app | [Flight deck](../flight-deck/headlamp) after Stage 1, then any stage (optional) | No (not installed by `prep.sh`) |
 | `argocd` | Stages 5–7 GitOps demos | Yes (`latest`) |
@@ -139,6 +139,7 @@ Each should print a version and `docker ps` must succeed. Before Stage 2, read [
 
 | Directory | What you author before running `apply.sh` |
 |---|---|
+| `learner-work/launchpad/` | *(Newer than the `18c887e` pin)* Containerise `search` (`Dockerfile`, `.dockerignore`, `compose.yaml`) for [Operate Docker & Compose Task 1](../operate/docker-and-compose.md#task-1-containerise-search-from-scratch) |
 | `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml` (on Apollo11 `main` the objects are named `booking-lab` / `booking-lab-config`, and `mystery-faults.sh` adds hidden-fault practice; both are newer than the docs pin) |
 | `learner-work/stage3/` | Convert `booking-db` from `Deployment` + `emptyDir` to `StatefulSet` + `volumeClaimTemplates` + headless `Service` |
 | `learner-work/stage4/` | Upgrade `booking-dep.yaml` (`/healthz/{startup,live,ready}`, Guaranteed QoS, `preStop`, `terminationGracePeriodSeconds: 30`) + author `booking-pdb.yaml` |

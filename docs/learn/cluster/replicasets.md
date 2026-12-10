@@ -18,7 +18,7 @@ In [Pods](./pods), deleting `apollo-shell` left it gone forever because nothing 
 
 ## Step 1: Build and launch a 3-Pod ReplicaSet
 
-Apply this `ReplicaSet` directly onto your running `kind-apollo11` cluster:
+Apply this `ReplicaSet` directly onto your running `kind-apollo11` cluster (`-f - <<'YAML'` feeds an inline YAML heredoc from stdin into `kubectl apply` without creating a file):
 
 ```bash
 kubectl apply -f - <<'YAML'
@@ -48,7 +48,7 @@ spec:
 YAML
 ```
 
-Watch the three Pods spread across `apollo11-worker` and `apollo11-worker2`:
+Watch the three Pods spread across `apollo11-worker` and `apollo11-worker2` (`-l` filters by label selector, and `rs,pods` queries multiple resource types at once using `rs` as the shortname for `replicasets`):
 
 ```bash
 kubectl wait --for=condition=Ready pod -l app=shell,tier=practice --timeout=60s
@@ -91,9 +91,61 @@ kubectl get pods -l app=shell -o wide --show-labels
 
 Look closely: **4 Pods** are now running! Because `$TARGET` no longer matches `tier=practice`, the ReplicaSet only counts 2 matching Pods and immediately launches a 3rd replacement—while leaving your quarantined Pod untouched so you can `kubectl exec` or inspect its logs.
 
+<FlowStepper
+  title="ReplicaSet Selection & Label Quarantine"
+  subtitle="ReplicaSets count Pods matching spec.selector—changing a Pod's label removes it from the count without deleting it."
+  viewBox="0 0 940 265"
+  zones={[
+    {id: "rs", label: "ReplicaSet Controller", x: 18, y: 18, width: 270, height: 234, tone: "control"},
+    {id: "cluster", label: "Cluster Pods (Labels Decide Membership)", x: 326, y: 18, width: 596, height: 234, tone: "worker"}
+  ]}
+  nodes={[
+    {id: "ctrl", label: "apollo-shell-rs", sublabel: "selector: tier=practice (want 3)", x: 34, y: 98, width: 238, height: 60, tone: "control"},
+    {id: "healthy", label: "Matched Pods (tier=practice)", sublabel: "2 healthy Pods remain", x: 344, y: 46, width: 254, height: 58, tone: "workload"},
+    {id: "quarantine", label: "Quarantined Pod", sublabel: "Relabeled: tier=quarantine", x: 700, y: 46, width: 204, height: 58, tone: "warn"},
+    {id: "replaced", label: "Replacement Pod", sublabel: "New name, UID & IP (3/3)", x: 520, y: 174, width: 220, height: 58, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "ctrl", to: "healthy", label: "Counts 2 < 3"},
+    {id: "e2", from: "healthy", to: "quarantine", label: "Relabeled"},
+    {id: "e3", from: "ctrl", to: "replaced", label: "Spawns 3rd Pod"},
+    {id: "e4", from: "replaced", to: "healthy", label: "Matches selector", dashed: true}
+  ]}
+  steps={[
+    {
+      badge: "Step 1 · Steady",
+      title: "3 Pods match app=shell,tier=practice",
+      description: "apollo-shell-rs watches kube-apiserver and counts 3 matching Pods, so desired (3) equals observed (3).",
+      activeNodes: ["ctrl", "healthy"],
+      activeEdges: ["e1"]
+    },
+    {
+      badge: "Step 2 · Quarantine",
+      title: "Operator relabels one Pod to tier=quarantine",
+      description: "kubectl label pod --overwrite removes tier=practice from that Pod. It stays running on its node, untouched for debugging.",
+      activeNodes: ["healthy", "quarantine"],
+      activeEdges: ["e2"]
+    },
+    {
+      badge: "Step 3 · Reconcile",
+      title: "ReplicaSet sees 2 matching Pods (< 3) and creates a replacement",
+      description: "Because only 2 Pods match selector tier=practice, apollo-shell-rs immediately creates a 3rd Pod with a new name, UID, and IP.",
+      activeNodes: ["ctrl", "replaced"],
+      activeEdges: ["e3"]
+    },
+    {
+      badge: "Step 4 · 4 Running",
+      title: "3 matched Pods serve traffic while 1 quarantined Pod stays alive",
+      description: "Cluster now runs 4 Pods total: 3 owned and counted by the ReplicaSet plus your isolated Pod ready for exec/logs inspection.",
+      activeNodes: ["healthy", "replaced", "quarantine"],
+      activeEdges: ["e4"]
+    }
+  ]}
+/>
+
 ### Experiment C — Why a ReplicaSet cannot roll out a new version
 
-Try updating the ReplicaSet's `template` from `v1` to `v2`:
+Try updating the ReplicaSet's `template` from `v1` to `v2` (`--type='json'` sends an RFC 6902 JSON Patch targeting a specific YAML path—handy for quick live tests, whereas normal updates edit a manifest file and re-run `kubectl apply`):
 
 ```bash
 kubectl patch rs apollo-shell-rs --type='json' \
