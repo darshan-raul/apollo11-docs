@@ -211,7 +211,7 @@ export default function ArchitectureCanvas({
       </div>
 
       {activeItem && (
-        <div className={styles.inspector}>
+        <div className={styles.inspector} aria-live="polite">
           <div className={styles.inspectorHead}>
             <span
               className={`${styles.inspectorTone} ${styles[`pill_${activeItem.tone}`]}`}>

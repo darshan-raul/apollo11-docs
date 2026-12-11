@@ -325,7 +325,7 @@ No. `--readonly` only disables mutating keystrokes in the `k9s` TUI. Your `kubec
 1. Without leaving k9s, find which Deployments in `apollo-airlines` read the Secret `apollo-airlines-secrets`, and which ServiceAccount each of them runs as.
 2. In k9s only, find the `deployment.kubernetes.io/revision` of the ReplicaSet currently serving `search`, and how many old ReplicaSets it keeps.
 3. Save the last 5 minutes of logs from both `booking` Pods to files, without typing a `kubectl` command.
-4. Solve at least one fault in the k9s-only round of [Debug broken workloads, Task 4](../operate/debugging-workloads.md#task-4-multi-tool-rounds-with-fault-drillsh-kubectl-k9s-headlamp).
+4. Solve at least one fault in the k9s-only round of [Debug broken workloads, Task 4](../operate/debugging-workloads.md#task-4-multi-tool-rounds-kubectl-k9s-headlamp).
 
 <details>
 <summary>How to check / solutions</summary>
@@ -333,7 +333,7 @@ No. `--readonly` only disables mutating keystrokes in the `k9s` TUI. Your `kubec
 1. `:secrets`, select `apollo-airlines-secrets`, `u` (UsedBy) lists the Pods; `Shift-J` on a Pod and again on its ReplicaSet reaches the Deployment; `y` on a Pod shows `serviceAccountName`. Check with `kubectl get deploy -n apollo-airlines -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.serviceAccountName}{"\n"}{end}'`.
 2. `:deploy`, select `search`, `z` (ReplicaSets), select the one with `READY 2`, `y` and read `metadata.annotations`. The number of ReplicaSets listed (minus one) is the history kept, capped by `revisionHistoryLimit` (default `10`).
 3. `:pods`, `/booking`, `l` on each Pod, `3` (last 5m), `Ctrl-S`. k9s prints the file path (under its screen-dumps directory; `k9s info` shows it).
-4. `bash stages/stage1/scripts/fault-drill.sh --verify` is the check.
+4. `bash learner-work/stage1/work/fault-deck.sh verify` is the check.
 
 </details>
 

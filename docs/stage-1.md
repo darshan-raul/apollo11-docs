@@ -50,7 +50,7 @@ Stage 1 closes both gaps, and moves the rest of what Compose did (config, secret
 | `k8s/kustomization.yaml` | Lists every file above | A single list for rendering; Kustomize proper comes in Stage 5 |
 | `scripts/apply.sh` | Builds, loads and applies in dependency order | Replaces `docker compose up` |
 | `scripts/verify.sh`, `teardown.sh` | Full 197-check verification, and clean removal | — |
-| `../../learner-work/stage1/` | Authoring lab (`booking-cm.yaml`, `booking-dep.yaml`, `ClusterIP` `booking-svc.yaml`) and `check.sh`; on `main` (newer than `18c887e`), objects are named `booking-lab` / `booking-lab-config` and `mystery-faults.sh` is included | Authoring and debugging practice (see [setup](./labs/setup#the-learner-work-author-before-bootstrap-labs)) |
+| `../../learner-work/stage1/` | Authoring lab: starter and solution `booking-cm.yaml`, `booking-dep.yaml`, `ClusterIP` `booking-svc.yaml`, plus the offline `check.sh` | Authoring practice (see [setup](./labs/setup#the-learner-work-author-before-bootstrap-labs)) |
 
 ## Walkthrough
 
@@ -102,7 +102,7 @@ spec:
 
 ### Practice before bootstrapping (`learner-work/stage1/`)
 
-[`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) holds an authoring lab: write a ConfigMap, Deployment and `ClusterIP` Service from starter templates. *(Pin note: on the pinned commit `18c887e` these lab objects are named `booking`; on `Apollo11` `main` they are named `booking-lab` so applying them creates a separate copy alongside live `booking` — see [setup](./labs/setup#the-learner-work-author-before-bootstrap-labs).)* Check the files offline now, and apply them after Step 2 (`learner-work/stage1/README.md` has the apply and `curl` steps).
+[`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) holds an authoring lab: complete a ConfigMap, Deployment and `ClusterIP` Service for `booking` from starter templates. Write and check them offline now; run them live after Step 2.
 
 ```bash
 kubectl explain deployment.spec.strategy
@@ -116,8 +116,56 @@ bash learner-work/stage1/check.sh
 bash learner-work/stage1/check.sh --solution   # compare against the reference solution
 ```
 
-- **Why `booking-lab` on `main` (vs `booking` on `18c887e`):** using a distinct name (`booking-lab`) creates new objects next to the real `booking` instead of replacing it, so a mistake in your file cannot take `booking` down. (On `18c887e`, run this exercise before Step 2 or in a scratch namespace if you don't want to overwrite live `booking`.)
-- **Why it still needs the Secret:** booking builds `DATABASE_URL` from `POSTGRES_PASSWORD`. A ConfigMap alone leaves the Pod `Running` but `0/1`, which is the readiness failure from Step 4.
+#### Run your manifests next to the real `booking` (after Step 2)
+
+Your files use the same names as the real objects (`booking`, `booking-config`) and the same label (`app: booking`). Applying them as they are would **replace** the live `booking` Deployment, and your Pods would also join the real `Service/booking`. Instead, put a small Kustomize file next to them. `kubectl apply -k` reads it, renames every object and rewrites the label before sending anything, and your three files stay unchanged:
+
+```bash
+cat > learner-work/stage1/work/kustomization.yaml <<'EOF'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - booking-cm.yaml
+  - booking-dep.yaml
+  - booking-svc.yaml
+nameSuffix: -lab              # booking -> booking-lab, booking-config -> booking-config-lab (references follow)
+labels:
+  - pairs: {app: booking-lab} # replaces app: booking everywhere...
+    includeSelectors: true    # ...including both selectors, so live booking never mixes with yours
+patches:                      # add the Secret-backed settings the lab contract leaves out
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: booking, namespace: apollo-airlines}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: booking
+                env:
+                  - name: POSTGRES_PASSWORD
+                    valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}}
+                  - name: DATABASE_URL
+                    value: "postgresql://postgres:$(POSTGRES_PASSWORD)@booking-db:5432/booking?sslmode=disable"
+                  - name: JWT_SECRET
+                    valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: JWT_SECRET}}
+EOF
+
+kubectl kustomize learner-work/stage1/work | grep -E 'name:|app:'     # preview: everything is *-lab
+kubectl apply -k learner-work/stage1/work
+kubectl rollout status deploy/booking-lab -n apollo-airlines
+kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=booking \
+  -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\n"}{end}'   # only the real booking-<hash> Pods
+kubectl run -n apollo-airlines --rm -i --restart=Never lab-probe --image=busybox:1.36.1 -- \
+  wget -qO- -T 5 http://booking-lab:8082/readyz                              # {"status":"ok"}
+kubectl delete -k learner-work/stage1/work
+```
+
+Recorded on `kind-apollo11` on 2026-12-11 with the reference solution: `booking-lab` reached 2/2 Ready, `/readyz` through `Service/booking-lab` returned `{"status":"ok"}`, the real `Service/booking` kept only its own two Pods, and `delete -k` removed all three lab objects. (`check.sh` still passes with `kustomization.yaml` in the folder.)
+
+- **Why the patch adds the Secret:** the lab contract wires only `booking-config`. Without the patch, booking falls back to defaults compiled into its code (`getEnv` in `main.go`) for `DATABASE_URL` and `JWT_SECRET`. In the recorded run it still became `1/1` Ready, which is the real lesson: **Ready proves the probe passed, not that the Pod is configured the way you meant.** Wire credentials explicitly from the Secret, as `stages/stage1/k8s/apps/booking/booking-dep.yaml` does.
+- **Why Kustomize here:** it changes names and labels consistently in one place (the ConfigMap reference inside the Deployment follows the rename). You meet Kustomize properly in [Stage 5](./learn/delivery/kustomize-comparison).
+- **Next step up:** the [Jobs chapter](./learn/workloads/jobs-and-initialization#try-it-yourself-author-a-job-that-reads-the-seeded-data) has you write a Job from an empty file, and [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) writes every Stage 1 object kind from scratch.
 
 ### Step 2: Apply in dependency order
 
@@ -140,18 +188,18 @@ bash stages/stage1/scripts/apply.sh   # add --skip-build to reuse loaded images,
   subtitle="Kubernetes has no built-in cross-object depends_on; apply.sh waits at each boundary before starting the next tier."
   viewBox="0 0 960 280"
   nodes={[
-    {id: "cfg", label: "1. Config, Secret & SAs", sublabel: "Phase 1 · apollo-airlines", x: 30, y: 30, width: 195, height: 62, tone: "control"},
-    {id: "db", label: "2. Postgres & Redis", sublabel: "Phase 2-3 · Wait Ready", x: 315, y: 30, width: 195, height: 62, tone: "data"},
-    {id: "jobs", label: "3. 3 Init Jobs", sublabel: "Phase 4 · Wait Complete", x: 600, y: 30, width: 195, height: 62, tone: "warn"},
-    {id: "pf", label: "6. kubectl port-forward", sublabel: "127.0.0.1:3000, 8080-83", x: 30, y: 168, width: 195, height: 62, tone: "edge"},
-    {id: "svc", label: "5. ClusterIP Services", sublabel: "10 internal DNS names", x: 315, y: 168, width: 195, height: 62, tone: "edge"},
-    {id: "apps", label: "4. 6 App Deployments", sublabel: "Phase 5-6 · 2 replicas", x: 600, y: 168, width: 195, height: 62, tone: "workload"}
+    {id: "cfg", label: "Phase 1: Config, Secret, SAs", sublabel: "Namespace + 13 ServiceAccounts", x: 30, y: 30, width: 215, height: 62, tone: "control"},
+    {id: "db", label: "Phases 2–3: Postgres & Redis", sublabel: "apply, then wait Ready", x: 330, y: 30, width: 215, height: 62, tone: "data"},
+    {id: "jobs", label: "Phase 4: 3 init Jobs", sublabel: "wait for Complete", x: 630, y: 30, width: 215, height: 62, tone: "warn"},
+    {id: "pf", label: "After apply: port-forward", sublabel: "127.0.0.1:3000, 8080–8083", x: 30, y: 168, width: 215, height: 62, tone: "edge"},
+    {id: "svc", label: "10 ClusterIP Services", sublabel: "applied with each tier", x: 330, y: 168, width: 215, height: 62, tone: "edge"},
+    {id: "apps", label: "Phases 5–6: 6 app Deployments", sublabel: "apply, then wait rollouts", x: 630, y: 168, width: 215, height: 62, tone: "workload"}
   ]}
   edges={[
     {id: "e1", from: "cfg", to: "db", label: "Env & identity", tone: "control"},
     {id: "e2", from: "db", to: "jobs", label: "pg_isready", tone: "data"},
     {id: "e3", from: "jobs", to: "apps", label: "186 flights seeded", tone: "warn"},
-    {id: "e4", from: "apps", to: "svc", label: "app: <name>", tone: "workload"},
+    {id: "e4", from: "svc", to: "apps", label: "selects app: <name>", tone: "workload"},
     {id: "e5", from: "pf", to: "svc", label: "Local tunnel", dashed: true, tone: "edge"}
   ]}
   steps={[
@@ -179,7 +227,7 @@ bash stages/stage1/scripts/apply.sh   # add --skip-build to reuse loaded images,
     {
       title: "Phases 5-6: Six app Deployments roll out behind ClusterIPs",
       badge: "Apps + DNS",
-      description: "Once databases are seeded, all 6 app Deployments (2 replicas each) start and register Ready endpoints under their ClusterIP Services.",
+      description: "Once databases are seeded, all 6 app Deployments (2 replicas each) start. Each Service, applied next to its Deployment, selects their Pods by label and lists the Ready ones in its EndpointSlice.",
       activeNodes: ["apps", "svc"],
       activeEdges: ["e4"]
     },
@@ -213,6 +261,18 @@ kubectl get rs -n apollo-airlines -l app=booking \
   - Each Pod carries an `ownerReference` pointing back up. Delete a Pod and its ReplicaSet notices the count is short and makes a new one, with a new name and a new UID.
 - **Compared with Ignition:** the bare Pod had no owner, so nothing noticed when it disappeared. Ownership is the difference.
 
+<LayerStack
+  title="Who owns booking's Pods, and who only selects them"
+  subtitle="ownerReferences point up the chain; the Service sits outside it and finds Pods by label."
+  direction="top-down"
+  layers={[
+    {id: "dep", name: "Deployment/booking", badge: "manages versions", sublabel: "spec.replicas: 2 · spec.template", tone: "control", detail: "You write this. Each change to spec.template creates a new ReplicaSet; old ones are kept (scaled to 0) so rollout undo can switch back.", items: ["Owns: ReplicaSet booking-<hash>", "Owned by: nothing"]},
+    {id: "rs", name: "ReplicaSet/booking-<hash>", badge: "manages count", sublabel: "pod-template-hash label", tone: "workload", detail: "The controller compares how many Pods match its selector with spec.replicas and creates or deletes Pods to close the gap.", items: ["Owns: 2 Pods", "ownerReferences → Deployment/booking"]},
+    {id: "pods", name: "Pod/booking-<hash>-<id> ×2", badge: "disposable", sublabel: "new name, UID and IP when replaced", tone: "data", detail: "Delete one and the ReplicaSet notices the count is short and creates a replacement. Nothing refers to a Pod by name.", items: ["ownerReferences → ReplicaSet", "labels: app=booking, pod-template-hash=<hash>"]},
+    {id: "svc", name: "Service/booking", badge: "selects, does not own", sublabel: "selector: app=booking", tone: "edge", detail: "Not in the ownership chain. Deleting the Deployment leaves the Service in place with an empty EndpointSlice; the label is its only link to the Pods.", items: ["No ownerReferences to Pods", "EndpointSlice lists matching Pods with a ready flag"]}
+  ]}
+/>
+
 ### Step 4: See how the Service finds Pods
 
 ```bash
@@ -224,7 +284,7 @@ kubectl get pods -n apollo-airlines -l app=booking -o wide
 - **What you see:** the Service has one ClusterIP that never changes. The EndpointSlice lists the two Pod IPs, which match the Pod list.
 - **What it means:** the EndpointSlice controller keeps watching for Pods that match the selector and records each one with a `ready` condition taken from its readiness probe. kube-proxy on every node turns the **ready** endpoints into forwarding rules. Callers only ever use the Service name.
 - **Why readiness is involved:** booking's `/readyz` checks its database and dependencies. A booking Pod that is running but can't reach its database stays in the list marked `ready: false`, so it gets no traffic. A failing Pod stops receiving requests without anyone touching the Service.
-- **Why `ClusterIP` everywhere:** Stage 1 keeps every Service strictly internal (`type: ClusterIP`) with zero host-bound ports, and uses `kubectl port-forward` for local inspection. Stage 2 introduces `NodePort` as Substage 2.
+- **Why `ClusterIP` everywhere:** Stage 1 keeps every Service strictly internal (`type: ClusterIP`) with zero host-bound ports, and uses `kubectl port-forward` for local inspection. Stage 2 adds real ways in from outside the cluster, starting with `NodePort`.
 - **Why `notification` needs no `port-forward`:** only `booking` calls `notification` (`8084`) inside the cluster. A service that no external client calls stays internal-only.
 
 ### Step 5: See configuration and identity arrive in the Pod
@@ -281,11 +341,41 @@ curl --fail -s http://127.0.0.1:8082/readyz
 kill "$PF_FE" "$PF_ID" "$PF_FL" "$PF_BK" "$PF_SR"
 ```
 
-Make a booking in the UI. The request travels frontend → booking → identity and flight → booking-db → notification. Every hop inside the cluster is a `ClusterIP` Service name resolved by CoreDNS.
+Make a booking in the UI. The browser runs the frontend's JavaScript, so its API calls go to the `127.0.0.1` tunnels; everything after `booking` stays inside the cluster and uses Service names resolved by CoreDNS:
+
+<FlowStepper
+  title="One booking, hop by hop (Stage 1)"
+  subtitle="Only the first hop crosses your laptop's port-forward. Every later hop is Pod → Service name → ready Pod."
+  viewBox="0 0 900 380"
+  nodes={[
+    {id: "browser", label: "Browser", sublabel: "UI on 127.0.0.1:3000", x: 20, y: 60, width: 170, height: 60, tone: "edge"},
+    {id: "pf", label: "port-forward", sublabel: "127.0.0.1:8082", x: 20, y: 240, width: 170, height: 60, tone: "edge"},
+    {id: "booking", label: "booking Pod", sublabel: "verifies the JWT", x: 330, y: 150, width: 170, height: 60, tone: "workload"},
+    {id: "identity", label: "identity", sublabel: "GET user", x: 660, y: 10, width: 170, height: 60, tone: "workload"},
+    {id: "flight", label: "flight", sublabel: "GET flight, PATCH seats", x: 660, y: 105, width: 170, height: 60, tone: "workload"},
+    {id: "db", label: "booking-db", sublabel: "INSERT (emptyDir)", x: 660, y: 200, width: 170, height: 60, tone: "data"},
+    {id: "notify", label: "notification", sublabel: "POST /api/notify", x: 660, y: 295, width: 170, height: 60, tone: "warn"}
+  ]}
+  edges={[
+    {id: "e1", from: "browser", to: "pf", label: "POST /api/bookings", tone: "edge"},
+    {id: "e2", from: "pf", to: "booking", label: "tunnel", tone: "edge"},
+    {id: "e3", from: "booking", to: "identity", label: ":8080", tone: "workload"},
+    {id: "e4", from: "booking", to: "flight", label: ":8081", tone: "workload"},
+    {id: "e5", from: "booking", to: "db", label: ":5432", tone: "data"},
+    {id: "e6", from: "booking", to: "notify", label: ":8084 async", dashed: true, tone: "warn"}
+  ]}
+  steps={[
+    {title: "1. The browser calls booking through your tunnel", badge: "Laptop → cluster", description: "build-images.sh baked http://localhost:8082 into the frontend bundle, so the browser posts the booking to the port-forward, which delivers it to one booking Pod.", activeNodes: ["browser", "pf", "booking"], activeEdges: ["e1", "e2"]},
+    {title: "2. booking checks the user with identity", badge: "Service DNS", description: "booking validates the JWT locally with JWT_SECRET from the Secret, then fetches the user from http://identity:8080. CoreDNS resolves identity to its ClusterIP.", activeNodes: ["booking", "identity"], activeEdges: ["e3"]},
+    {title: "3. booking reserves a seat with flight", badge: "Service DNS", description: "GET /api/flights/<id> for the flight, then PATCH .../seats to take a seat. If flight had no ready endpoints, this call would be refused.", activeNodes: ["booking", "flight"], activeEdges: ["e4"]},
+    {title: "4. booking writes the row to booking-db", badge: "Ephemeral!", description: "The INSERT lands in Postgres on an emptyDir. It survives container restarts but not the Pod's deletion (see Ephemeral state).", activeNodes: ["booking", "db"], activeEdges: ["e5"]},
+    {title: "5. booking tells notification, without waiting", badge: "Async", description: "A background POST to http://notification:8084/api/notify. notification has no port-forward: nothing outside the cluster needs it.", activeNodes: ["booking", "notify"], activeEdges: ["e6"]}
+  ]}
+/>
 
 ### Step 8: See self-healing, rolling updates, config non-reload, and Job failure limits
 
-These behaviours show why controllers exist in Stage 1. Run each check once and watch:
+These four checks show why controllers exist in Stage 1. Run each once and watch. Checks 1 and 2:
 
 ```bash
 # 1. Self-healing: delete a booking Pod and watch a new one appear
@@ -308,9 +398,9 @@ kubectl rollout status deploy/search -n apollo-airlines
 - **The rollout:** changing the image changes the Pod template, so the Deployment creates a second ReplicaSet and scales it up while scaling the old one down. With the default `maxUnavailable` setting, an old Pod is not removed until a new one is Ready. Because the new Pods never become Ready, the old ones keep serving. A bad release stalls instead of causing an outage.
 - **`rollout undo`:** points the Deployment back at the previous ReplicaSet's template. Nothing is rebuilt, the old ReplicaSet was kept for exactly this. `rollout undo` changes only the live Deployment: the file on disk and the `kubectl.kubernetes.io/last-applied-configuration` annotation still describe the broken version you last applied, so fix the source and re-run `kubectl apply` afterwards to bring file and cluster back into agreement. [Three-way merge, drift, and Server-Side Apply](./operate/kubectl-from-blank.md#task-5-three-way-merge-drift-and-server-side-apply) explains the annotation.
 
-Now verify two controller boundaries that surprise newcomers:
+Checks 3 and 4 show two controller boundaries that surprise newcomers.
 
-**Break 3 — ConfigMap and Secret `env` mutation does not reload running Pods:** Kubernetes injects `configMapKeyRef` and `secretKeyRef` environment variables only at container start. Mutating the ConfigMap or Secret afterward leaves running Pods with stale values until a rollout replaces them:
+**Check 3 — changing a ConfigMap or Secret does not reload running Pods:** Kubernetes injects `configMapKeyRef` and `secretKeyRef` environment variables only at container start. Mutating the ConfigMap or Secret afterward leaves running Pods with stale values until a rollout replaces them:
 
 ```bash
 kubectl patch configmap apollo-airlines-config -n apollo-airlines --type merge -p '{"data":{"STAGE1_ENV_PROBE":"v1"}}'
@@ -353,7 +443,7 @@ kubectl replace -f stages/stage1/k8s/config/configmap.yaml
 kubectl replace -f stages/stage1/k8s/config/secrets.yaml
 ```
 
-**Break 4 — Job `backoffLimit: 2` with `restartPolicy: Never`:** A failing Job retries up to `backoffLimit` times (`status.failed` reaches `3`: 1 initial attempt + 2 retries), transitions to `Failed` with reason `BackoffLimitExceeded`, and preserves the failed Pods so `kubectl logs` stays readable:
+**Check 4 — a failing Job stops at `backoffLimit`** (`2` here so it finishes quickly; the real init Jobs use `3`). A failing Job retries up to `backoffLimit` times (`status.failed` reaches `3`: 1 initial attempt + 2 retries), transitions to `Failed` with reason `BackoffLimitExceeded`, and preserves the failed Pods so `kubectl logs` stays readable:
 
 ```bash
 kubectl apply -n apollo-airlines -f - <<'EOF'
@@ -444,23 +534,32 @@ kubectl delete job stage1-backoff-lab -n apollo-airlines
       command: "kubectl logs job/init-flight-db -n apollo-airlines",
       lookFor: "pg_isready timeout or psql ON_ERROR_STOP=1 SQL error.",
       fix: "Ensure the target Postgres Pod is Ready, then recreate the Job with kubectl replace --force -f."
+    },
+    {
+      id: "cascade",
+      symptom: "booking/search 0/1, nobody changed them",
+      badge: "Dependency",
+      tone: "control",
+      owner: "A dependency their /readyz calls",
+      command: "kubectl port-forward -n apollo-airlines pod/<pod> 18082:8082 & sleep 2; curl -s localhost:18082/readyz",
+      lookFor: "The detail field names flight, identity, notification or the database as unreachable.",
+      fix: "Fix the named dependency (scale it back, fix its Service). booking and search return to 1/1 by themselves."
+    },
+    {
+      id: "client",
+      symptom: "kubectl itself errors",
+      badge: "Client side",
+      tone: "edge",
+      owner: "Your kubeconfig: cluster stopped, wrong context or namespace",
+      command: "kubectl config current-context; kubectl get nodes",
+      lookFor: "connection refused (cluster down) or 'No resources found in default namespace' (wrong namespace).",
+      fix: "Start or select the right cluster and pass -n apollo-airlines. See 'When kubectl itself fails' in kubectl: zero to hero."
     }
   ]}
 />
 
-| You see | Likely cause | First command |
-|---|---|---|
-| Pods Running, `curl` fails, no errors anywhere | Service selector or `targetPort` doesn't match the Pods | `kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=<svc>` |
-| Pod `0/1 Running` | Readiness failing, usually a dependency | `kubectl describe pod <pod>` → Events, then `/readyz` |
-| `ImagePullBackOff` / `ErrImagePull` | Image tag not loaded into kind | `kubectl describe pod`; rerun `apply.sh` |
-| `CrashLoopBackOff` | App exits on start (bad env, DB unreachable) | `kubectl logs <pod> --previous` |
-| `CreateContainerConfigError` | ConfigMap or Secret key missing | `kubectl describe pod` → Events |
-| Job `Failed`, no flights in the API | Seed SQL failed | `kubectl logs job/init-<name>-db` |
-| `booking` or `search` `0/1` although nobody changed them | A dependency their `/readyz` calls (`flight`, `identity`, `notification`, their database) is not reachable | `kubectl port-forward pod/<pod> 18082:8082` then `curl localhost:18082/readyz`: the `detail` names the dependency |
-| Pods `1/1` Ready, Service calls refused | Service `targetPort` differs from the container port | `kubectl get endpointslice -l kubernetes.io/service-name=<svc> -o wide` (check `PORTS`) |
-| `kubectl` itself errors (`connection refused`, `No resources found in default namespace`) | Client side: cluster stopped, wrong context or namespace | [When kubectl itself fails](./flight-deck/kubectl-zero-to-hero#when-kubectl-itself-fails) |
+The [troubleshooting page](./troubleshooting) lists these symptoms as a table, plus many more.
 
-The [troubleshooting page](./troubleshooting) has more.
 
 ## What this stage does not solve yet
 
@@ -470,7 +569,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | `ClusterIP`-only Services (manual `port-forward` per service, plain HTTP) | No external door, no hostnames, no TLS | [Stage 2](./stage-2): DNS, NodePort, Ingress, Gateway API |
 | Everything in one namespace | Apps, UI and databases share one boundary | Stage 2 splits into `apollo-airlines-apps` / `-ui` |
 | Probes are basic; Pods have no resource requests | The scheduler and kubelet are guessing | [Stage 4](./stage-4): probes, requests/limits, PDBs |
-| 30 resource manifests (35 YAML files) applied by a script | Repeating values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
+| 42 objects in 30 manifest files, applied in order by a script | Repeating values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
 | Secret is base64 in Git; no RBAC in use | Anyone with repo access has the password | Stage 8 (planned): Vault, RBAC |
 
 ## The journey so far
@@ -500,16 +599,16 @@ They mostly inspect, changing Apollo only in small, reversible ways (the k9s and
 
 | Runbook | What you do |
 |---|---|
-| [Debug broken workloads](./operate/debugging-workloads.md) | Diagnose six hidden faults injected by `learner-work/stage1/mystery-faults.sh` and solve [multi-tool `fault-drill.sh` rounds](./operate/debugging-workloads.md#task-4-multi-tool-rounds-with-fault-drillsh-kubectl-k9s-headlamp) (kubectl, k9s, Headlamp) |
-| [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) | Write a ConfigMap, Secret, Deployment, Service, Job and CronJob from empty files; use every mutating verb; run a [reversible ConfigMap rollout](./operate/kubectl-from-blank.md#task-6-reversible-configmap-rollout) |
-| [Operate kind clusters](./operate/kind-operations.md) | Write a kind config, map ports, load images, export node logs |
-| [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md) | Scale, edit, shell, port-forward and diagnose from the UIs |
+| 1. [Write and change workloads with kubectl](./operate/kubectl-from-blank.md) | Write a ConfigMap, Secret, Deployment, Service, Job and CronJob from empty files; use every mutating verb; run a [reversible ConfigMap rollout](./operate/kubectl-from-blank.md#task-6-reversible-configmap-rollout) |
+| 2. [Debug broken workloads](./operate/debugging-workloads.md) | Create a fault deck that injects nine hidden faults, diagnose them with the evidence ladder, then repeat in [multi-tool rounds](./operate/debugging-workloads.md#task-4-multi-tool-rounds-kubectl-k9s-headlamp) (kubectl, k9s, Headlamp) |
+| 3. [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md) | Scale, edit, shell, port-forward and diagnose from the UIs |
 
-Come back here when you are done.
+[Operate kind clusters](./operate/kind-operations.md) (write a kind config, map ports, load images, export node logs) belongs to Ignition; revisit it if you skipped it. The last runbook sends you back here: come back and run **Clean up** before Stage 2.
 
 ## Clean up
 
 ```bash
+[ -f learner-work/stage1/work/.fault ] && bash learner-work/stage1/work/fault-deck.sh reset   # only if a fault-deck fault is still active
 bash stages/stage1/scripts/verify.sh      # optional: runs all 197 checks (ClusterIP, seed, rollout, env non-reload, backoffLimit)
 bash stages/stage1/scripts/teardown.sh
 kubectl get ns apollo-airlines            # NotFound
@@ -527,4 +626,4 @@ The kind cluster stays for Stage 2.
 - Why config and secrets are separate objects, and what a Secret does *not* protect.
 - Why booking's data disappears when its database Pod is replaced.
 
-**Next:** if you skipped it, work through the [flight deck](./flight-deck/kubectl-zero-to-hero) and the Operate runbooks ([Write and change workloads with kubectl](./operate/kubectl-from-blank.md), [Debug broken workloads](./operate/debugging-workloads.md), [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md)). Then [Stage 2: Guidance briefing](./missions/guidance) introduces how these `ClusterIP` Services connect through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.
+**Next:** the sidebar order is the path. Work through the flight deck ([kubectl: zero to hero](./flight-deck/kubectl-zero-to-hero) → [Contexts](./flight-deck/contexts-and-clusters) → [k9s](./flight-deck/k9s) → [Headlamp](./flight-deck/headlamp)) and the Operate runbooks ([Write and change workloads with kubectl](./operate/kubectl-from-blank.md) → [Debug broken workloads](./operate/debugging-workloads.md) → [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md)), then come back to [Clean up](#clean-up). Then [Stage 2: Guidance briefing](./missions/guidance) introduces how these `ClusterIP` Services connect through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.

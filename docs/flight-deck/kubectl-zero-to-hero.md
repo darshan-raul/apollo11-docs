@@ -10,7 +10,7 @@ sidebar_label: "kubectl: zero to hero"
 - **Start state:** Stage 1 is running on `kind-apollo11` (namespace `apollo-airlines`). If it is not, run `bash stages/stage1/scripts/apply.sh` (the first run builds and loads the six images; add `--skip-build` only if those images are already loaded into this kind cluster).
 - **Builds on:** every command you ran in [Ignition](../ignition) and the [Stage 1 walkthrough](../stage-1). Sections 5 and 7 refer to the walkthrough's failed-rollout drill on `search`, so do the walkthrough first.
 - **Time:** about an hour if you run every block.
-- **Next in the flight deck and operate runbooks:** [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) · [Contexts and a second cluster](./contexts-and-clusters) · [k9s](./k9s) · [Headlamp](./headlamp) · [Debug broken workloads](../operate/debugging-workloads.md)
+- **Next in the flight deck, then the operate runbooks:** [Contexts and a second cluster](./contexts-and-clusters) · [k9s](./k9s) · [Headlamp](./headlamp) · then [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) · [Debug broken workloads](../operate/debugging-workloads.md)
 :::
 
 **You will be able to:** find any object in a cluster without memorising its fields, get exactly the column you need out of it, and check a change before it reaches the cluster.
@@ -588,4 +588,4 @@ No. `get all` covers a fixed list of types that doesn't include ConfigMaps, Secr
 `kubectl logs deploy/booking` picks one Pod. Select by label instead: `kubectl logs -l app=booking --prefix`. `--prefix` tags each line with the Pod it came from.
 </details>
 
-**Next:** [Write and change workloads with kubectl](../operate/kubectl-from-blank.md): the diff-first workflow for every command that modifies the cluster. Then [Contexts and a second cluster](./contexts-and-clusters): the one kubectl setting that decides *which* cluster all of it hits.
+**Next:** [Contexts and a second cluster](./contexts-and-clusters): the one kubectl setting that decides *which* cluster every command hits. After the flight deck (k9s, Headlamp), [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) teaches the diff-first workflow for every command that modifies the cluster.

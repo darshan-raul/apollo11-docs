@@ -270,6 +270,19 @@
   opacity: 1;
 }
 
+.nodeGroup:focus {
+  outline: none;
+}
+
+.nodeGroup:focus-visible {
+  opacity: 1;
+}
+
+.nodeGroup:focus-visible .nodeRect {
+  stroke-width: 3.2;
+  stroke: var(--apollo-accent);
+}
+
 .nodeRect {
   stroke-width: 1.75;
   transition: stroke-width 0.2s ease, filter 0.2s ease;

@@ -26,14 +26,74 @@ On purpose, Stage 1 runs `identity-db`, `flight-db`, and `booking-db` as Deploym
 | **`booking-db` / `flight-db` / `identity-db`** | `emptyDir: {}` at `/var/lib/postgresql/data` | Survives (same Pod sandbox) | **Lost** |
 | **Stage 3 `StatefulSet` + PVC** (next) | `PersistentVolumeClaim` | Survives | **Survives** (until node/disk loss) |
 
+<DefenseMatrix
+  title="Which storage survives which event?"
+  subtitle="Step through each event and storage choice. Survives = the data is still there afterwards; Lost = Postgres or Redis starts empty."
+  source={{
+    label: "Something replaces the running state",
+    detail: "A container crash, a Pod deletion (rollout, drain, kubectl delete), or the loss of the node itself"
+  }}
+  blockedLabel="SURVIVES"
+  exposedLabel="LOST"
+  blockedSummary="Data survives, kept by"
+  exposedSummary="Data lost: nothing outlives this event"
+  rows={[
+    {
+      id: "crash-redis",
+      attempt: "Container crash · redis",
+      attemptDetail: "kubelet restarts the container in the same Pod",
+      control: "nothing keeps it (no volume)",
+      mechanism: "Keys live only in the process memory",
+      status: "exposed",
+      explanation: "The new redis process starts with an empty keyspace. Stage 1 redis has no volume at all, so even an in-place restart loses every key."
+    },
+    {
+      id: "crash-emptydir",
+      attempt: "Container crash · booking-db",
+      attemptDetail: "kubelet restarts the container in the same Pod",
+      control: "emptyDir",
+      mechanism: "The directory belongs to the Pod, not the container",
+      status: "blocked",
+      explanation: "The Pod and its emptyDir still exist, so the restarted Postgres finds its data directory and every table."
+    },
+    {
+      id: "delete-emptydir",
+      attempt: "Pod deleted · booking-db",
+      attemptDetail: "kubectl delete pod, rollout restart, or node drain",
+      control: "nothing (emptyDir dies with the Pod)",
+      mechanism: "kubelet removes the emptyDir directory with the Pod",
+      status: "exposed",
+      explanation: "The ReplicaSet's replacement Pod gets a brand-new empty directory. Postgres initialises a blank database and pg_isready passes: 1/1 Running with zero tables. You prove this below."
+    },
+    {
+      id: "delete-pvc",
+      attempt: "Pod deleted · Stage 3 StatefulSet",
+      attemptDetail: "Same event, storage from a PersistentVolumeClaim",
+      control: "PersistentVolumeClaim",
+      mechanism: "The claim outlives the Pod and is re-attached to its replacement",
+      status: "blocked",
+      explanation: "The new Pod mounts the same volume, so the rows are still there. This is what Stage 3 adds."
+    },
+    {
+      id: "node-local",
+      attempt: "Node lost · Stage 3 local-path PVC",
+      attemptDetail: "The disk lived on that node",
+      control: "nothing (data was on the lost disk)",
+      mechanism: "kind's local-path volumes are a directory on one node",
+      status: "exposed",
+      explanation: "A PVC protects against Pod loss, not disk loss. Surviving a node or disk failure needs replicated storage or backups, covered in Stage 3's recovery chapter."
+    }
+  ]}
+/>
+
 ```yaml
 # How booking-db-dep.yaml wires ephemeral scratch storage (trimmed)
 containers:
   - name: postgres
     image: postgres:15-alpine
-    volumeMounts: [{name: pgdata, mountPath: /var/lib/postgresql/data}]
+    volumeMounts: [{name: pg-data, mountPath: /var/lib/postgresql/data}]
 volumes:
-  - {name: pgdata, emptyDir: {}}
+  - {name: pg-data, emptyDir: {}}
 ```
 
 ## Hands-on proof: "self-heal" `booking-db` and watch all tables vanish

@@ -45,7 +45,7 @@ kubectl get rs -n apollo-airlines -l app=booking
 ```
 
 Watch what happened:
-- `rollout restart` bumped `booking` to a new revision (`REVISION 2`), spun up replacement Pods one at a time, waited for `/readyz` (`200 OK`), and only then scaled the old ReplicaSet to `0`.
+- `rollout restart` bumped `booking` to a new revision (the next number in `rollout history`; `apply.sh` and `verify.sh` may already have created a few), spun up replacement Pods one at a time, waited for `/readyz` (`200 OK`), and only then scaled the old ReplicaSet to `0`.
 - Remember: **`Service/booking` stays pointed at Ready Pods throughout** because `EndpointSlice` swaps new Pod IPs in and old Pod IPs out as readiness flips.
 
 *(You will run the full broken-image rollout and `kubectl rollout undo` drill on `search` (`apollo11/search:missing-stage1-demo`) in Step 8 of the [Stage 1 walkthrough](../../stage-1).)*
@@ -99,7 +99,25 @@ kubectl rollout resume deploy/search -n apollo-airlines
 kubectl rollout status deploy/search -n apollo-airlines   # one new ReplicaSet for both edits
 ```
 
-Put `search` back to the file's state: `kubectl apply -f stages/stage1/k8s/apps/search/search-dep.yaml`, then `kubectl rollout status deploy/search -n apollo-airlines`. The `change-cause` annotation on the Deployment stays (no file mentions it, see [Write and change workloads with kubectl](../../operate/kubectl-from-blank.md#task-5-three-way-merge-drift-and-server-side-apply)); remove it with `kubectl annotate deploy/search -n apollo-airlines kubernetes.io/change-cause-`.
+Now put `search` back to the file's state. `kubectl apply` is **not** enough here:
+
+```bash
+kubectl apply -f stages/stage1/k8s/apps/search/search-dep.yaml
+kubectl get deploy search -n apollo-airlines \
+  -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\n"}'   # ... ROLLOUT_DEMO is still there
+kubectl diff -f stages/stage1/k8s/apps/search/search-dep.yaml           # prints nothing
+```
+
+`apply` only removes fields that its own previous apply wrote (it remembers them in the `kubectl.kubernetes.io/last-applied-configuration` annotation). `ROLLOUT_DEMO`, the CPU request and the `change-cause` annotation came from imperative commands, so `apply` leaves them alone, and `kubectl diff` (which previews what `apply` would change) reports no difference. [Three-way merge and drift](../../operate/kubectl-from-blank.md#task-5-three-way-merge-drift-and-server-side-apply) explains the mechanism. `replace` sends the whole file as the new object, which drops everything the file does not mention:
+
+```bash
+kubectl replace --save-config -f stages/stage1/k8s/apps/search/search-dep.yaml   # --save-config keeps apply working afterwards
+kubectl rollout status deploy/search -n apollo-airlines
+kubectl get deploy search -n apollo-airlines \
+  -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\n"}'   # FLIGHT_SERVICE_URL PORT
+```
+
+Recorded on `kind-apollo11` on 2026-12-11: after `apply`, `ROLLOUT_DEMO` and the `change-cause` annotation remained and `kubectl diff` exited `0`; after `replace --save-config`, both were gone.
 
 **k9s and Headlamp have no rollback button.** In both, rolling back means editing the image back or running `kubectl rollout undo`; k9s `z` on a Deployment lists its ReplicaSets with their revisions.
 
@@ -110,7 +128,7 @@ Without being told the commands: ship `apollo11/booking:does-not-exist` to `book
 <details>
 <summary>How to check</summary>
 
-`kubectl rollout history deploy/booking -n apollo-airlines` shows your change-cause; `--revision=<n>` shows which one has `apollo11/booking:latest`; `rollout undo --to-revision=<n>`; then `kubectl port-forward -n apollo-airlines svc/booking 18082:8082` and `curl -s localhost:18082/readyz` returns `{"status":"ok"}`. Finish with `kubectl apply -f stages/stage1/k8s/apps/booking/booking-dep.yaml` so the live object matches the file.
+`kubectl rollout history deploy/booking -n apollo-airlines` shows your change-cause; `--revision=<n>` shows which one has `apollo11/booking:latest`; `rollout undo --to-revision=<n>`; then `kubectl port-forward -n apollo-airlines svc/booking 18082:8082` and `curl -s localhost:18082/readyz` returns `{"status":"ok"}`. Finish with `kubectl replace --save-config -f stages/stage1/k8s/apps/booking/booking-dep.yaml` so the live object, including the `change-cause` annotation you added, matches the file again.
 </details>
 
 ## Quick troubleshooting & common traps
@@ -128,7 +146,7 @@ Without being told the commands: ship `apollo11/booking:does-not-exist` to `book
 
 1. **How `rollout restart` forces a new ReplicaSet:** `kubectl rollout restart` simply patches `spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]` with the current timestamp—changing `spec.template`, which creates a new `pod-template-hash` ReplicaSet.
 2. **Batching edits (`pause` / `resume`):** If you want to change both an image and an env var before triggering a single rollout, run `kubectl rollout pause`, make your edits, then `kubectl rollout resume`.
-3. **Syncing source files after `rollout undo`:** `kubectl rollout undo` updates the live cluster only—always revert or fix your YAML/Git source afterwards so the next `apply` doesn't reintroduce the broken tag.
+3. **Syncing source files after `rollout undo`:** `kubectl rollout undo` updates the live cluster only—always revert or fix your YAML/Git source afterwards so the next `apply` doesn't reintroduce the broken tag. And remember the other direction: `apply` never removes fields added imperatively (`set env`, `set resources`, `annotate`); use `replace --save-config` or remove them explicitly.
 
 </details>
 

@@ -8,7 +8,7 @@ sidebar_label: "Mission briefing"
 :::info[Module overview]
 - **Status:** Runnable local lab (`Apollo11/stages/stage1`, 197/197 verify checks)
 - **Prerequisites:** [Ignition](./ignition) — builds directly on [ReplicaSets](../learn/cluster/replicasets) and [Deployments](../learn/cluster/deployments)
-- **Estimated study time:** 4–5 hours for the 7 chapters and the Stage 1 walkthrough, plus 3–5 hours for the flight deck tools and break-fix challenges
+- **Estimated study time:** about 2.5 hours for the 7 chapters (table below) and 1–1.5 hours for the Stage 1 walkthrough and its lab, plus 3–5 hours for the flight deck tools and Operate runbooks
 - **Architectural shift:** One bare BusyBox Pod → all 10 Apollo Airlines workloads running in the `apollo-airlines` namespace as Deployments, ClusterIP Services, ConfigMaps, Secrets, ServiceAccounts, and bounded init Jobs
 :::
 
@@ -125,7 +125,7 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 | 1 | [Services and readiness](../learn/workloads/services-and-readiness) | Deploy Stage 1, inspect `ClusterIP` Services & `EndpointSlice`s, and prove broken selectors | 20 min |
 | 2 | [ConfigMaps and Secrets](../learn/workloads/configmaps-and-secrets) | Separate runtime URLs from credentials, `$(VAR)` order, and why Pods need a restart | 20 min |
 | 3 | [Namespaces and workload identity](../learn/workloads/workload-identity-and-namespaces) | Namespace boundaries and why Apollo disables default API tokens on all 13 ServiceAccounts | 15 min |
-| 4 | [Jobs and initialization](../learn/workloads/jobs-and-initialization) | Run finite DB seeding once (`ON_ERROR_STOP=1`) and trigger a bounded Job failure | 20 min |
+| 4 | [Jobs and initialization](../learn/workloads/jobs-and-initialization) | Run finite DB seeding once (`ON_ERROR_STOP=1`), trigger a bounded Job failure, then write your own Job | 30 min |
 | 5 | [DaemonSets, CronJobs, and native sidecars](../learn/workloads/daemonsets-cronjobs-and-sidecars) | Node-per-Pod agents, scheduled Jobs (`concurrencyPolicy`), and `initContainers` with `restartPolicy: Always` | 25 min |
 | 6 | [Rollouts and rollback](../learn/workloads/rollouts-and-rollback) | What triggers a rollout vs. what does not, history, and `kubectl rollout undo` | 20 min |
 | 7 | [Ephemeral state](../learn/workloads/ephemeral-state) | Delete `booking-db` and watch `emptyDir` wipe all tables even as it shows `1/1 Running` | 20 min |
@@ -147,8 +147,8 @@ Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 />
 
 In this module you will:
-- **Author and deploy:** write `booking-lab`'s ConfigMap, Deployment and `ClusterIP` Service from starter templates in `Apollo11/learner-work/stage1/` (named `booking` at the pinned commit `18c887e`, and renamed to `booking-lab` on `main` alongside `mystery-faults.sh` — see [The `learner-work` labs](../labs/setup#the-learner-work-author-before-bootstrap-labs)), validate them with `bash learner-work/stage1/check.sh`, then apply them and prove `/readyz` returns `200`.
-- **Build & deploy** all 30 resource manifests (35 YAML files including `kustomization.yaml`; 42 resources) with `stages/stage1/scripts/apply.sh`.
+- **Author and deploy:** write `booking`'s ConfigMap, Deployment and `ClusterIP` Service from starter templates in `Apollo11/learner-work/stage1/`, validate them offline with `bash learner-work/stage1/check.sh`, then run them as a separate `booking-lab` copy next to the real airline and prove `/readyz` returns `{"status":"ok"}` ([how](../stage-1#run-your-manifests-next-to-the-real-booking-after-step-2)).
+- **Build & deploy** all 42 objects (1 Namespace plus 41 inside it, from 30 manifest files) with `stages/stage1/scripts/apply.sh`.
 - **Inspect, break & recover** live endpoints, ConfigMap reloads, tokenless ServiceAccounts, bounded Jobs, rollouts, and `emptyDir` data loss, then confirm with `scripts/verify.sh` (197 checks).
 
 ### Flight deck: your daily cluster tools
@@ -162,11 +162,12 @@ Once Stage 1 is running—and **before tearing it down**—try the daily cluster
 
 ### Operate on your own
 
-The flight deck only inspects. These runbooks make you change and fix things:
+The flight deck only inspects. These runbooks make you change and fix things; work through them in this order (each page's **Next** link follows it):
 
-- [Debug broken workloads](../operate/debugging-workloads.md) — six hidden faults from `learner-work/stage1/mystery-faults.sh`.
-- [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) — every object and mutating verb from an empty file.
-- [Operate kind clusters](../operate/kind-operations.md) — kind configs, port mappings, `kind load`, node logs.
-- [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md) — scale, edit, shell, port-forward and diagnose from the UIs.
+1. [Write and change workloads with kubectl](../operate/kubectl-from-blank.md) — every object and mutating verb from an empty file.
+2. [Debug broken workloads](../operate/debugging-workloads.md) — create a fault deck and diagnose nine hidden faults with the evidence ladder.
+3. [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md) — scale, edit, shell, port-forward and diagnose from the UIs. It ends by sending you back to [Stage 1: Clean up](../stage-1#clean-up).
+
+[Operate kind clusters](../operate/kind-operations.md) belongs to Ignition; revisit it if you skipped it.
 
 **Start reading:** [Services and readiness](../learn/workloads/services-and-readiness) to deploy Stage 1 first (the flight deck pages assume it is running), or skim [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero).

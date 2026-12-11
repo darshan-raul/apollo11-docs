@@ -139,8 +139,8 @@ Each should print a version and `docker ps` must succeed. Before Stage 2, read [
 
 | Directory | What you author before running `apply.sh` |
 |---|---|
-| `learner-work/launchpad/` | *(Newer than the `18c887e` pin)* Containerise `search` (`Dockerfile`, `.dockerignore`, `compose.yaml`) for [Operate Docker & Compose Task 1](../operate/docker-and-compose.md#task-1-containerise-search-from-scratch) |
-| `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml` (on Apollo11 `main` the objects are named `booking-lab` / `booking-lab-config`, and `mystery-faults.sh` adds hidden-fault practice; both are newer than the docs pin) |
+| `learner-work/launchpad/` | *(Not yet in `Apollo11`: absent at the pin and on `main` as of 2026-12-11)* Containerise `search` (`Dockerfile`, `.dockerignore`, `compose.yaml`) for [Operate Docker & Compose Task 1](../operate/docker-and-compose.md#task-1-containerise-search-from-scratch) |
+| `learner-work/stage1/` | `booking-cm.yaml`, `booking-dep.yaml`, and `ClusterIP` `booking-svc.yaml`. The objects reuse the live names (`booking`, `booking-config`), so run them next to the real airline with the Kustomize overlay in [Stage 1: Practice before bootstrapping](../stage-1#run-your-manifests-next-to-the-real-booking-after-step-2) |
 | `learner-work/stage3/` | Convert `booking-db` from `Deployment` + `emptyDir` to `StatefulSet` + `volumeClaimTemplates` + headless `Service` |
 | `learner-work/stage4/` | Upgrade `booking-dep.yaml` (`/healthz/{startup,live,ready}`, Guaranteed QoS, `preStop`, `terminationGracePeriodSeconds: 30`) + author `booking-pdb.yaml` |
 | `learner-work/stage5/` | Helm `values.yaml`, `_helpers.tpl`, `booking.yaml`, `values.schema.json` + Kustomize `overlays/prod/` patch |

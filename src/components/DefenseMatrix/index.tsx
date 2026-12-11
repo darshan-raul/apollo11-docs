@@ -19,6 +19,12 @@ export interface DefenseMatrixProps {
     detail: string;
   };
   rows: DefenseRow[];
+  /** Connector text for blocked / exposed rows. Defaults suit security controls. */
+  blockedLabel?: string;
+  exposedLabel?: string;
+  /** Narration prefixes; the row's control is appended to blockedSummary. */
+  blockedSummary?: string;
+  exposedSummary?: string;
 }
 
 export default function DefenseMatrix({
@@ -26,6 +32,10 @@ export default function DefenseMatrix({
   subtitle,
   source,
   rows,
+  blockedLabel = 'BLOCKED',
+  exposedLabel = 'EXPOSED',
+  blockedSummary = 'Blocked by',
+  exposedSummary = 'Not stopped by container flags',
 }: DefenseMatrixProps): React.JSX.Element {
   // -1 means "overview / show all"; 0..rows.length-1 steps through individual paths
   const [activeIndex, setActiveIndex] = useState<number>(0);
@@ -161,7 +171,7 @@ export default function DefenseMatrix({
                   aria-hidden="true">
                   <span className={styles.line} />
                   <span className={styles.statusPill}>
-                    {isBlocked ? '✕ BLOCKED' : '→ EXPOSED'}
+                    {isBlocked ? `✕ ${blockedLabel}` : `→ ${exposedLabel}`}
                   </span>
                   <span className={styles.line} />
                 </div>
@@ -189,8 +199,8 @@ export default function DefenseMatrix({
                   : styles.badgeExposed
               }>
               {activeRow.status === 'blocked'
-                ? `Path ${activeIndex + 1} · Blocked by ${activeRow.control}`
-                : `Path ${activeIndex + 1} · Not stopped by container flags`}
+                ? `Path ${activeIndex + 1} · ${blockedSummary} ${activeRow.control}`
+                : `Path ${activeIndex + 1} · ${exposedSummary}`}
             </span>
             <p className={styles.narrationText}>{activeRow.explanation}</p>
           </>

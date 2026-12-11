@@ -156,7 +156,7 @@ export default function LayerStack({
       </div>
 
       {current && (
-        <div className={styles.inspector}>
+        <div className={styles.inspector} aria-live="polite">
           <div className={styles.inspectorHead}>
             <span className={`${styles.pill} ${styles[`pill_${current.tone}`]}`}>
               Layer {activeIdx + 1}

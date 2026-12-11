@@ -12,7 +12,7 @@ The [k9s](../flight-deck/k9s.md) and [Headlamp](../flight-deck/headlamp.md) tuto
 **You will be able to:**
 
 - Scale, restart, edit, shell into, port-forward to and delete workloads from k9s and from Headlamp, and confirm each change with `kubectl`.
-- Diagnose a hidden fault from `mystery-faults.sh` using only k9s, then only Headlamp.
+- Diagnose a hidden fault from the Stage 1 fault deck using only k9s, then only Headlamp.
 
 :::caution[Unverified]
 k9s key bindings follow the v0.50/v0.51 series and Headlamp labels follow recent desktop releases. Neither was captured from a live screen. If a key or menu differs, press `?` in k9s or use Headlamp's search box. The `kubectl` confirmation commands are the source of truth.
@@ -81,12 +81,12 @@ Open `kind-apollo11-sandbox` in the desktop app's cluster selector and set the n
 
 ## Task 3: Diagnose a hidden fault with only the UI
 
-*(Pin note: `learner-work/stage1/mystery-faults.sh` is newer than the pinned commit `18c887e` and lives on `Apollo11` `main` — see [setup](../labs/setup#the-learner-work-author-before-bootstrap-labs). If your checkout lacks `mystery-faults.sh`, use the manual injection fallback under [Debug broken workloads, Task 4](./debugging-workloads.md#fault-drill-hints-and-multi-tool-solutions).)*
+This uses the fault deck you create in [Debug broken workloads, Task 1](./debugging-workloads.md#task-1-create-the-fault-deck-and-run-one-hidden-fault).
 
 On `kind-apollo11` with Stage 1 running:
 
 ```bash
-bash learner-work/stage1/mystery-faults.sh inject
+bash learner-work/stage1/work/fault-deck.sh inject
 ```
 
 **Round 1, k9s only** (`k9s --context kind-apollo11 -n apollo-airlines --readonly`):
@@ -96,16 +96,16 @@ bash learner-work/stage1/mystery-faults.sh inject
 3. `d` on that Pod: read `State`, `Last State`, and the `Events:` at the bottom.
 4. `l`, then `p` for the previous container's logs if it restarted.
 5. If every Pod is `1/1`: `:svc`, `d` on the Service, compare `TargetPort` with the Pod's container port; `:endpointslices`, `y`, check `ports` and `conditions.ready`.
-6. Fix it with `kubectl` (k9s is read-only here), then `mystery-faults.sh verify`.
+6. Fix it with `kubectl` (k9s is read-only here), then `fault-deck.sh verify`.
 
-**Round 2, Headlamp only**: `mystery-faults.sh reset`, `inject` again, and use:
+**Round 2, Headlamp only**: `fault-deck.sh reset`, `inject` again, and use:
 
 1. Workloads → Deployments: the one not fully ready.
 2. **Map** view for `apollo-airlines`: a Service drawn with no Pods, or a Deployment with a red Pod.
 3. The Pod page: Status, Conditions and the Events section; Logs with "show previous".
 4. Network → Services → the Service's ports, compared with the Pod's container port.
 
-Answers are collapsed on [Debug broken workloads](./debugging-workloads.md#task-2-hints-and-answers). Run `mystery-faults.sh reset` when done.
+Answers are collapsed on [Debug broken workloads](./debugging-workloads.md#task-2-hints-and-answers). Run `fault-deck.sh reset` when done.
 
 ## Clean up
 

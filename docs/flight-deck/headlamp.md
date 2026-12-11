@@ -284,7 +284,7 @@ Whichever `current-context` is set in `~/.kube/config` (`kind-apollo11`), becaus
 1. In Headlamp only, find which Pods in `apollo-airlines` would lose their configuration if `apollo-airlines-config` were deleted, and what each of them would show as status after a restart.
 2. Find the node each `booking-db`, `flight-db` and `identity-db` Pod runs on, and explain from the Pod spec why deleting one of them wipes its data.
 3. Sign in to the in-cluster Headlamp with a token that can read everything in `apollo-airlines` **except** Secrets and cannot change anything. Prove both limits in the UI.
-4. Solve at least one fault of the `fault-drill.sh` rounds in [Debug broken workloads](../operate/debugging-workloads.md#task-4-multi-tool-rounds-with-fault-drillsh-kubectl-k9s-headlamp) in the Headlamp-only round.
+4. Solve at least one fault-deck fault from [Debug broken workloads](../operate/debugging-workloads.md#task-4-multi-tool-rounds-kubectl-k9s-headlamp) in the Headlamp-only round.
 
 <details>
 <summary>How to check / solutions</summary>
@@ -292,8 +292,8 @@ Whichever `current-context` is set in `~/.kube/config` (`kind-apollo11`), becaus
 1. Every app Pod reads keys from it (open a Pod: Environment lists `ConfigMap apollo-airlines-config`). After a restart without it they would be `CreateContainerConfigError`. Check in a terminal: `kubectl get pods -n apollo-airlines -o json | jq -r '.items[] | select(any(.spec.containers[].env[]?; .valueFrom.configMapKeyRef.name=="apollo-airlines-config")) | .metadata.name'`.
 2. Pod details show **Node**; the Volumes section shows `emptyDir` mounted at `/var/lib/postgresql/data`. [Ephemeral state](../learn/workloads/ephemeral-state) explains why.
 3. The `headlamp-ro` ServiceAccount bound to `view` (above). `view` excludes Secrets by design. Check: `kubectl auth can-i list secrets -n apollo-airlines --as=system:serviceaccount:kube-system:headlamp-ro` prints `no`; `… can-i patch deployments …` prints `no`; `… can-i list pods …` prints `yes`.
-4. `bash stages/stage1/scripts/fault-drill.sh --verify` is the check.
+4. `bash learner-work/stage1/work/fault-deck.sh verify` is the check.
 
 </details>
 
-**Next:** practice authoring and mutating objects in [Write and change workloads with kubectl](../operate/kubectl-from-blank.md), test yourself on hidden faults in [Debug broken workloads](../operate/debugging-workloads.md) and [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md), then return to [Stage 1: Clean up](../stage-1#clean-up) before continuing to [Stage 2: Guidance briefing](../missions/guidance).
+**Next:** the flight deck is done. Start the Operate runbooks with [Write and change workloads with kubectl](../operate/kubectl-from-blank.md); they continue to [Debug broken workloads](../operate/debugging-workloads.md) and [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md), which returns you to [Stage 1: Clean up](../stage-1#clean-up).

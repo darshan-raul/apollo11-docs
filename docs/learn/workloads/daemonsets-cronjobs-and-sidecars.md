@@ -95,7 +95,7 @@ kubectl create job --from=cronjob/apollo-db-backup manual-backup-1 -n apollo-air
 When a Pod needs helper logic alongside your application container, Kubernetes distinguishes two very different patterns:
 
 1. **Classic `initContainers` (run to completion before the app starts):** Every init container runs **sequentially** and must exit `0` before `kubelet` starts `spec.containers`. Classic use case: waiting for `booking-db` TCP readiness or fetching configuration into an `emptyDir` shared volume before `booking` boots.
-2. **Native Sidecars (`initContainers` with `restartPolicy: Always`, GA in K8s 1.33 / stable since 1.29):** Adding `restartPolicy: Always` to an `initContainer` turns it into a **sidecar**:
+2. **Native Sidecars (`initContainers` with `restartPolicy: Always`; beta and on by default since Kubernetes 1.29, GA in 1.33; the course cluster runs 1.37):** Adding `restartPolicy: Always` to an `initContainer` turns it into a **sidecar**:
    - `kubelet` starts it **before** the main app containers (and waits for its `startupProbe`/`readinessProbe` if set), ensuring a service-mesh proxy, Vault agent, or OTel collector is listening before the app makes its first network call.
    - It **stays running** for the full life of the Pod and restarts independently if it crashes.
    - **Crucially for `Job`s:** once all regular `spec.containers` exit `0`, `kubelet` automatically sends `SIGTERM` to native sidecars so the `Job` marks `Complete`. (Previously, putting a proxy in `spec.containers` kept the Pod `NotReady`/`Running` forever after the main Job script finished.)
@@ -108,13 +108,15 @@ When a Pod needs helper logic alongside your application container, Kubernetes d
     {id: "init", label: "1. Classic InitContainer", sublabel: "Runs once, exits 0", x: 30, y: 96, width: 190, height: 64, tone: "warn"},
     {id: "sidecar", label: "2. Native Sidecar", sublabel: "initContainer + restartPolicy: Always", x: 280, y: 96, width: 240, height: 64, tone: "edge"},
     {id: "app", label: "3. Main App Container", sublabel: "spec.containers[]", x: 585, y: 96, width: 195, height: 64, tone: "workload"},
-    {id: "done", label: "4. Job Complete", sublabel: "kubelet stops sidecar", x: 585, y: 230, width: 195, height: 54, tone: "data"}
+    {id: "stop", label: "4. kubelet stops sidecar", sublabel: "SIGTERM after main exits", x: 280, y: 230, width: 240, height: 54, tone: "control"},
+    {id: "done", label: "5. Pod Succeeded → Job Complete", sublabel: "all containers finished", x: 585, y: 230, width: 240, height: 54, tone: "data"}
   ]}
   edges={[
     {id: "e1", from: "init", to: "sidecar", label: "Exit 0", tone: "warn"},
     {id: "e2", from: "sidecar", to: "app", label: "Started / Ready", tone: "edge"},
-    {id: "e3", from: "app", to: "done", label: "Main exits 0", tone: "data"},
-    {id: "e4", from: "done", to: "sidecar", label: "SIGTERM sidecar", dashed: true, tone: "control"}
+    {id: "e3", from: "app", to: "stop", label: "Main exits 0", tone: "data"},
+    {id: "e4", from: "stop", to: "sidecar", label: "SIGTERM", dashed: true, tone: "control"},
+    {id: "e5", from: "stop", to: "done", label: "Sidecar exits", tone: "data"}
   ]}
   steps={[
     {
@@ -139,20 +141,25 @@ When a Pod needs helper logic alongside your application container, Kubernetes d
       activeEdges: []
     },
     {
-      title: "4. Clean Job teardown when main container finishes",
+      title: "4. Main container exits 0: kubelet stops the sidecar",
       badge: "No hanging Jobs",
-      description: "When a Job's main container exits 0, kubelet automatically terminates the native sidecar so the Job transitions to Complete.",
-      activeNodes: ["app", "done", "sidecar"],
+      description: "Once every regular container has finished, kubelet sends SIGTERM to native sidecars (in reverse start order). The sidecar is not waited on forever.",
+      activeNodes: ["app", "stop", "sidecar"],
       activeEdges: ["e3", "e4"]
+    },
+    {
+      title: "5. All containers done: Pod Succeeded, Job Complete",
+      badge: "Complete",
+      description: "With the sidecar gone, the Pod phase becomes Succeeded and the Job controller counts the completion. Cause runs left to right: main exits → sidecar stopped → Job Complete.",
+      activeNodes: ["stop", "done"],
+      activeEdges: ["e5"]
     }
   ]}
 />
 
 ### Try it: Native sidecar in a finite Job (throwaway check)
 
-:::caution[Unverified]
-Standalone mechanism check on a local `kind` cluster. Uses `busybox:1.36.1` already cached by Ignition; delete the Job afterward.
-:::
+Standalone mechanism check on `kind-apollo11`. It uses `busybox:1.36.1`, already cached by Ignition; delete the Job afterwards.
 
 ```bash
 kubectl apply -f - <<'YAML'
@@ -169,7 +176,8 @@ spec:
         - name: log-tailer
           image: busybox:1.36.1
           restartPolicy: Always     # makes this a native sidecar
-          command: ["sh", "-c", "while true; do echo sidecar-alive; sleep 2; done"]
+          # trap: exit cleanly on SIGTERM (a shell running as PID 1 ignores it otherwise)
+          command: ["sh", "-c", "trap 'echo sidecar-stopping; exit 0' TERM; while true; do echo sidecar-alive; sleep 1; done"]
       containers:
         - name: worker
           image: busybox:1.36.1
@@ -181,7 +189,9 @@ kubectl logs job/sidecar-demo -n apollo-airlines -c log-tailer
 kubectl delete job sidecar-demo -n apollo-airlines
 ```
 
-Even though `log-tailer` runs an infinite `while true` loop, `job/sidecar-demo` still completes in ~5 seconds because `restartPolicy: Always` inside `initContainers` tells `kubelet` to stop it as soon as `worker` exits `0`.
+Even though `log-tailer` runs an infinite loop, `job/sidecar-demo` completes a few seconds after `worker` exits, because `restartPolicy: Always` inside `initContainers` tells the kubelet to stop the sidecar once every regular container has finished. The last log line is `sidecar-stopping`.
+
+Recorded on `kind-apollo11` (Kubernetes v1.37.0) on 2026-12-11: the Job reached `Complete` in about 7.5 seconds. Without the `trap`, the same Job took more than 30 seconds: `sh` running as PID 1 ignores `SIGTERM`, so the kubelet waits out the default `terminationGracePeriodSeconds: 30` and then kills the sidecar. A real sidecar must handle `SIGTERM`, or every Job that uses it gets 30 seconds slower.
 
 <KnowledgeCheck
   title="Check your understanding"

@@ -15,7 +15,7 @@ description: "Deploy Stage 1, inspect stable ClusterIP Services and EndpointSlic
 - Make `booking` unready by removing a dependency, and read the evidence on every rung.
 :::
 
-In Ignition, a `Deployment` replaced deleted Pods automatically—but every replacement Pod got a **brand-new IP address**. If `booking` hardcoded `flight`'s Pod IP, every restart or rollout would break reservations. A **Kubernetes `Service`** puts one stable virtual IP and DNS name (`flight`, `booking-db`) in front of matching Pods and keeps an `EndpointSlice` list updated with only **Ready** Pod IPs.
+In Ignition's [Deployments](../cluster/deployments) chapter, a `Deployment` replaced deleted Pods automatically—but every replacement Pod got a **brand-new IP address**. If `booking` hardcoded `flight`'s Pod IP, every restart or rollout would break reservations. A **Kubernetes `Service`** puts one stable virtual IP and DNS name (`flight`, `booking-db`) in front of matching Pods and keeps an `EndpointSlice` list updated with only **Ready** Pod IPs.
 
 ## Step 1: Deploy Stage 1 onto `kind-apollo11`
 
@@ -31,44 +31,53 @@ bash stages/stage1/scripts/apply.sh
 kubectl get svc,pods -n apollo-airlines
 ```
 
-All 10 Deployments and 10 `ClusterIP` Services are now live in `namespace/apollo-airlines`.
+All 10 Deployments and 10 `ClusterIP` Services are now live in `namespace/apollo-airlines`. You are deploying before reading how every piece works on purpose: the next chapters inspect this running stack one object type at a time, and the [Stage 1 walkthrough](../../stage-1) explains the full apply order. Re-running `apply.sh` later is safe; it only changes what differs.
 
 <FlowStepper
-  title="How ClusterIP Services, EndpointSlices, and Readiness Probes Route Traffic"
-  subtitle="Callers dial one fixed Service name; EndpointSlice tracks matching Pods and kube-proxy forwards only to ready=true endpoints."
-  viewBox="0 0 940 250"
+  title="How a ClusterIP Service, its EndpointSlice and readiness route traffic"
+  subtitle="booking dials one fixed name. The EndpointSlice tracks which flight Pods match and which are ready; kube-proxy sends traffic only to ready=true endpoints."
+  viewBox="0 0 860 260"
   nodes={[
-    {id: "caller", label: "Caller (booking)", sublabel: "http://flight:8081", x: 20, y: 90, width: 160, height: 64, tone: "workload"},
-    {id: "svc", label: "ClusterIP Service", sublabel: "selector: app=flight", x: 265, y: 90, width: 165, height: 64, tone: "edge"},
-    {id: "eps", label: "EndpointSlice", sublabel: "ready=true / false", x: 515, y: 90, width: 160, height: 64, tone: "control"},
-    {id: "pods", label: "flight Pods", sublabel: "/readyz 200 vs 503", x: 755, y: 90, width: 165, height: 64, tone: "data"}
+    {id: "caller", label: "booking", sublabel: "dials flight:8081", x: 20, y: 30, width: 150, height: 60, tone: "workload"},
+    {id: "svc", label: "Service/flight", sublabel: "app=flight", x: 240, y: 30, width: 150, height: 60, tone: "edge"},
+    {id: "eps", label: "EndpointSlice", sublabel: "IPs + ready flag", x: 460, y: 30, width: 150, height: 60, tone: "control"},
+    {id: "pods", label: "flight Pods", sublabel: "app=flight", x: 680, y: 30, width: 150, height: 60, tone: "data"},
+    {id: "own", label: "booking endpoints", sublabel: "ready=false", x: 20, y: 180, width: 150, height: 60, tone: "danger"}
   ]}
   edges={[
-    {id: "e1", from: "caller", to: "svc", label: "DNS VIP", tone: "workload"},
-    {id: "e2", from: "svc", to: "eps", label: "Selector", tone: "edge"},
-    {id: "e3", from: "eps", to: "pods", label: "ready=true", tone: "data"}
+    {id: "e1", from: "caller", to: "svc", label: "DNS", tone: "workload"},
+    {id: "e2", from: "svc", to: "eps", label: "selector", tone: "edge"},
+    {id: "e3", from: "eps", to: "pods", label: "ready", tone: "data"},
+    {id: "e4", from: "caller", to: "own", label: "/readyz 503", tone: "danger"}
   ]}
   steps={[
     {
-      title: "1. Healthy routing: Service VIP → Ready Pod endpoints",
+      title: "1. Healthy: Service name → ready flight endpoints",
       badge: "Normal traffic",
-      description: "booking resolves flight to a fixed 10.96.x.x ClusterIP. EndpointSlice lists both flight Pod IPs with ready=true, so kube-proxy forwards requests evenly.",
+      description: "booking resolves flight to a fixed 10.96.x.x ClusterIP. The EndpointSlice lists both flight Pod IPs with ready=true, so kube-proxy spreads requests across them.",
       activeNodes: ["caller", "svc", "eps", "pods"],
       activeEdges: ["e1", "e2", "e3"]
     },
     {
-      title: "2. Selector typo: kubectl apply succeeds, EndpointSlice is <unset>",
+      title: "2. Selector typo: apply succeeds, the EndpointSlice stays empty",
       badge: "Silent failure",
-      description: "If spec.selector says app: booking-typo, the Service creates cleanly with zero endpoints. Callers get Connection refused even though Pods are 1/1 Running.",
+      description: "If Service/flight selected app: flight-typo, no Pod would match. The Service is created without any warning and has zero endpoints, so callers get Connection refused while every flight Pod is 1/1 Running. Step 3 below proves this with a scratch Service.",
       activeNodes: ["svc", "eps"],
       activeEdges: ["e2"]
     },
     {
-      title: "3. Readiness cascade: flight scaled to 0 → booking drops to 0/1",
-      badge: "RESTARTS stays 0",
-      description: "When flight disappears, booking's /readyz probe returns 503. EndpointSlice flips booking's endpoints to ready=false—traffic stops immediately without restarting the container.",
-      activeNodes: ["eps", "pods"],
-      activeEdges: ["e3"]
+      title: "3. flight scaled to 0: the flight EndpointSlice empties",
+      badge: "Cause",
+      description: "With no flight Pods, the EndpointSlice has nothing to list. Calls from booking to http://flight:8081 are refused.",
+      activeNodes: ["svc", "eps", "pods"],
+      activeEdges: ["e2", "e3"]
+    },
+    {
+      title: "4. booking's own readiness fails, so booking leaves its own Service",
+      badge: "Symptom one hop away",
+      description: "booking's /readyz calls flight, gets an error and returns 503. The kubelet marks booking 0/1 and its EndpointSlice flips to ready=false. RESTARTS stays 0: readiness removes traffic, it never restarts the container. Step 4 below reproduces this.",
+      activeNodes: ["caller", "own"],
+      activeEdges: ["e4"]
     }
   ]}
 />
@@ -216,6 +225,7 @@ The output above is reconstructed from the Stage 1 manifests and service code; e
 :::
 
 To diagnose failures like this without being told the cause, use the hidden-fault drill in [Debug broken workloads](../../operate/debugging-workloads.md).
+
 ## Quick troubleshooting & common traps
 
 | Symptom | Likely cause | First command to run |

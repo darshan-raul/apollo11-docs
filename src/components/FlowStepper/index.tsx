@@ -389,6 +389,18 @@ export default function FlowStepper({
     }
   };
 
+  const activateNode = (nodeId: string) => {
+    const matchingIndices = steps
+      .map((s, idx) => (s.activeNodes.includes(nodeId) ? idx : -1))
+      .filter((idx) => idx !== -1);
+    if (matchingIndices.length === 0) {
+      return;
+    }
+    const nextAfterCurrent = matchingIndices.find((idx) => idx > stepIndex);
+    setPlaying(false);
+    setStepIndex(nextAfterCurrent !== undefined ? nextAfterCurrent : matchingIndices[0]);
+  };
+
   const activeNodeSet = new Set(currentStep?.activeNodes ?? []);
   const activeEdgeSet = new Set(currentStep?.activeEdges ?? []);
 
@@ -461,8 +473,8 @@ export default function FlowStepper({
         <svg
           className={styles.svg}
           viewBox={layout.fittedViewBox}
-          role="img"
-          aria-label={currentStep?.title ?? title}>
+          role="group"
+          aria-label={`${title}: ${currentStep?.title ?? ''}`}>
           <defs>
             <marker
               id={`arrow-active-${safeId}`}
@@ -545,22 +557,17 @@ export default function FlowStepper({
             return (
               <g
                 key={node.id}
-                onClick={() => {
-                  const matchingIndices = steps
-                    .map((s, idx) => (s.activeNodes.includes(node.id) ? idx : -1))
-                    .filter((idx) => idx !== -1);
-                  if (matchingIndices.length > 0) {
-                    const nextAfterCurrent = matchingIndices.find(
-                      (idx) => idx > stepIndex,
-                    );
-                    const targetStep =
-                      nextAfterCurrent !== undefined
-                        ? nextAfterCurrent
-                        : matchingIndices[0];
-                    setPlaying(false);
-                    setStepIndex(targetStep);
+                onClick={() => activateNode(node.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    activateNode(node.id);
                   }
                 }}
+                role={steps.some((s) => s.activeNodes.includes(node.id)) ? 'button' : undefined}
+                tabIndex={steps.some((s) => s.activeNodes.includes(node.id)) ? 0 : undefined}
+                aria-label={`${node.label}${node.sublabel ? ` (${node.sublabel})` : ''}: jump to its step`}
                 className={[
                   styles.nodeGroup,
                   toneClass,
@@ -639,13 +646,12 @@ export default function FlowStepper({
             <div key={stepIndex} className={styles.playProgressFill} />
           </div>
         )}
-        <div className={styles.dots} role="tablist" aria-label="Diagram steps">
+        <div className={styles.dots} role="group" aria-label="Diagram steps">
           {steps.map((s, idx) => (
             <button
               key={s.title}
               type="button"
-              role="tab"
-              aria-selected={idx === stepIndex}
+              aria-current={idx === stepIndex ? 'step' : undefined}
               aria-label={`Step ${idx + 1}: ${s.title}`}
               onClick={() => {
                 setPlaying(false);
@@ -658,7 +664,7 @@ export default function FlowStepper({
           ))}
         </div>
 
-        <div className={styles.narration}>
+        <div className={styles.narration} aria-live="polite">
           {currentStep?.badge && (
             <span className={styles.stepBadge}>{currentStep.badge}</span>
           )}

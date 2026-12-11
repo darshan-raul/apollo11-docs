@@ -51,7 +51,39 @@ const SCENARIOS: WalkthroughScenario<RolloutPhase>[] = [
       },
       {
         id: 'r-3',
-        label: 'Step 3 · Complete',
+        label: 'Step 3 · Retire one v1',
+        title: 'Three Pods are Ready, so one v1 Pod may go (maxUnavailable: 0)',
+        description:
+          'With a third Ready Pod in place, scaling v1 from 2 to 1 still leaves 2 Ready. The terminating v1 Pod is marked ready=false in the EndpointSlice first, so new requests stop reaching it while it shuts down.',
+        v1Pods: ['terminating', 'ready'],
+        v2Pods: ['ready', 'none'],
+        routeTarget: 'both',
+        stats: [
+          {label: 'RS v1', value: '1 Ready + 1 Terminating', tone: 'warn'},
+          {label: 'RS v2', value: '1 Ready', tone: 'cyan'},
+          {label: 'AVAILABLE TRAFFIC', value: '2 Ready Pods (v1 + v2)', tone: 'ok'},
+          {label: 'ROLLOUT STATUS', value: 'Progressing (rev 2)', tone: 'cyan'},
+        ],
+      },
+      {
+        id: 'r-4',
+        label: 'Step 4 · Surge again',
+        title: 'v2 scales to 2; the last v1 Pod waits until the new one is Ready',
+        description:
+          'The controller repeats the same move: surge one v2 Pod, wait for /readyz 200, then retire one v1 Pod. Ready Pods never drop below 2.',
+        v1Pods: ['gone', 'ready'],
+        v2Pods: ['ready', 'ready'],
+        routeTarget: 'both',
+        stats: [
+          {label: 'RS v1', value: '1 Ready', tone: 'ok'},
+          {label: 'RS v2', value: '2 Ready', tone: 'cyan'},
+          {label: 'AVAILABLE TRAFFIC', value: '3 Ready Pods (v1 + v2)', tone: 'ok'},
+          {label: 'ROLLOUT STATUS', value: 'Progressing (rev 2)', tone: 'cyan'},
+        ],
+      },
+      {
+        id: 'r-5',
+        label: 'Step 5 · Complete',
         title: 'All traffic shifts to v2 -> old v1 ReplicaSet scales cleanly to 0',
         description:
           'v2 reaches 2/2 Ready, v1 drains and scales down to 0, and revision 1 stays stored so kubectl rollout undo can reverse it anytime.',
@@ -193,7 +225,7 @@ export default function RolloutViz(): React.JSX.Element {
               height="94"
               rx="12"
               className={`${ws.cardBox} ${
-                p.v1Pods[0] === 'gone' ? ws.cardBoxDim : ws.cardBoxOk
+                p.v1Pods.every((st) => st === 'gone') ? ws.cardBoxDim : ws.cardBoxOk
               }`}
             />
             <text x="348" y="50" className={ws.cardTitle}>
@@ -211,9 +243,13 @@ export default function RolloutViz(): React.JSX.Element {
                   x="97"
                   y="23"
                   textAnchor="middle"
-                  fill={st === 'ready' ? '#10b981' : '#94a3b8'}
+                  fill={st === 'ready' ? '#10b981' : st === 'terminating' ? '#f59e0b' : '#94a3b8'}
                   className={ws.monoSmall}>
-                  {st === 'ready' ? `booking-v1-${idx + 1} · 1/1 Ready` : 'Scaled to 0'}
+                  {st === 'ready'
+                    ? `booking-v1-${idx + 1} · 1/1 Ready`
+                    : st === 'terminating'
+                      ? `booking-v1-${idx + 1} · Terminating`
+                      : 'Removed'}
                 </text>
               </g>
             ))}

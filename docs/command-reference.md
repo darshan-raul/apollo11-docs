@@ -267,8 +267,8 @@ kubectl debug <pod> -it --copy-to=<pod>-debug --container=<c> -- sh
 kubectl debug node/<node> -it --image=busybox:1.36.1      # node root fs at /host
 kubectl events --for pod/<pod> ; kubectl events --types=Warning
 
-# Stage 1 hidden-fault practice
-bash learner-work/stage1/mystery-faults.sh inject|hint|answer|verify|reset
+# Stage 1 hidden-fault practice (create the script first: Debug broken workloads, Task 1)
+bash learner-work/stage1/work/fault-deck.sh inject|hint|answer|verify|reset
 ```
 Full tasks: [Debug broken workloads](./operate/debugging-workloads.md), [k9s and Headlamp](./operate/k9s-and-headlamp.md).
 

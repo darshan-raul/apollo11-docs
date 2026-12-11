@@ -144,7 +144,7 @@ export default function TimelineViz({
       </div>
 
       {current && (
-        <div className={styles.detail}>
+        <div className={styles.detail} aria-live="polite">
           <div className={styles.detailHead}>
             <span className={`${styles.badge} ${styles[`pill_${current.tone}`]}`}>
               {current.badge ?? current.time}

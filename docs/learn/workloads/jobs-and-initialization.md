@@ -10,7 +10,7 @@ description: "Contrast finite Jobs with always-on Deployments, inspect Stage 1's
 :::info[What you will build and learn]
 - Know why database schema creation and seeding belong in a **`Job`** rather than a `Deployment`.
 - Read Stage 1's `init-booking-db` Job (`pg_isready` loop, `psql -v ON_ERROR_STOP=1`, idempotent SQL).
-- Inspect the 3 completed init Jobs in `apollo-airlines`, then run a 30-second failing Job to watch `backoffLimit` stop retries cleanly.
+- Inspect the 3 completed init Jobs in `apollo-airlines`, run a failing Job to watch `backoffLimit` stop retries cleanly, then write your own Job from an empty file.
 :::
 
 ## Deployment (run forever) vs. Job (run once and finish)
@@ -19,12 +19,36 @@ If you put `CREATE TABLE` and seed `INSERT`s inside `booking`'s startup code, tw
 
 A **`batch/v1` `Job`** flips that rule: when its container exits `0`, the Job marks itself **`Complete`** and stops.
 
-| Property | `Deployment` | `Job` |
-|---|---|---|
-| Goal | Keep `replicas` running forever | Reach `completions` (`1`) successful exits (`0`) |
-| Container exits `0` | Restarted indefinitely | **Success (`Complete`)** |
-| Container exits non-zero | Restarted forever (`CrashLoopBackOff`) | Retried up to `backoffLimit` times, then stops (`Failed`) |
-| Template edits | Triggers a rolling update | **Immutable**—delete and recreate to re-run |
+<ComparisonView
+  title="Deployment vs. Job: what each controller does with an exit code"
+  subtitle="Both create Pods from a template. They disagree about what a finished process means."
+  left={{
+    title: "Deployment",
+    badge: "Run forever",
+    tone: "workload",
+    summary: "Keeps spec.replicas Pods running. A container that stops is a failure to repair.",
+    points: [
+      {label: "Goal", value: "spec.replicas Pods always Ready"},
+      {label: "Container exits 0", value: "Restarted (restartPolicy: Always is the only allowed value)"},
+      {label: "Container exits non-zero", value: "Restarted with growing back-off → CrashLoopBackOff"},
+      {label: "Template edit", value: "New ReplicaSet, rolling update"}
+    ],
+    verdict: "For servers: booking, flight, booking-db."
+  }}
+  right={{
+    title: "Job",
+    badge: "Run to completion",
+    tone: "control",
+    summary: "Counts successful exits until spec.completions (default 1) is reached, then stops.",
+    points: [
+      {label: "Goal", value: "spec.completions successful exits"},
+      {label: "Container exits 0", value: "Counted as success → condition Complete"},
+      {label: "Container exits non-zero", value: "Retried up to backoffLimit, then condition Failed"},
+      {label: "Template edit", value: "Rejected: spec.template is immutable. Delete and recreate"}
+    ],
+    verdict: "For one-shot work: schema creation, seeding, migrations."
+  }}
+/>
 
 ## How Apollo seeds databases (`init-booking-db.yaml`)
 
@@ -36,10 +60,11 @@ kubectl logs job/init-booking-db -n apollo-airlines
 ```
 
 Look at the key settings in `stages/stage1/k8s/jobs/init-booking-db.yaml`:
-1. **Wait for Postgres first:** Kubernetes has no cross-object `depends_on`, so the init script loops on `pg_isready` (up to 30 tries) before running SQL.
+1. **Wait for Postgres first:** Kubernetes has no cross-object `depends_on`, so the init script loops on `pg_isready` (up to 30 tries, 2 seconds apart) and exits `1` if the database never answers.
 2. **Fail loudly (`-v ON_ERROR_STOP=1`):** Without `ON_ERROR_STOP=1`, `psql` logs SQL errors and still exits `0`—tricking the Job into reporting `Complete` on an empty database!
 3. **Idempotent SQL:** Stage 1's SQL uses `CREATE TABLE IF NOT EXISTS` and `ON CONFLICT DO NOTHING` so retrying or re-running a Job never breaks or duplicates Apollo's 186 seeded flight rows.
 4. **Preserve failed logs (`restartPolicy: Never`, `backoffLimit: 3`):** Each failed attempt leaves its Pod behind so you can run `kubectl logs` on it.
+5. **Credentials from the Secret:** `psql` reads the password from the `PGPASSWORD` environment variable, filled from `apollo-airlines-secrets`.
 
 ```yaml
 # stages/stage1/k8s/jobs/init-booking-db.yaml (trimmed)
@@ -50,14 +75,32 @@ spec:
   backoffLimit: 3
   template:
     spec:
+      serviceAccountName: init-booking-db
       restartPolicy: Never
       containers:
-        - name: init-db
+        - name: init
           image: postgres:15-alpine
-          command: ["sh", "-c", "until pg_isready -h booking-db; do sleep 2; done && psql -v ON_ERROR_STOP=1 -f /sql/init.sql"]
-          volumeMounts: [{name: sql, mountPath: /sql}]
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              attempt=0
+              until pg_isready -h booking-db -U postgres; do
+                attempt=$((attempt + 1))
+                if [ "${attempt}" -ge 30 ]; then
+                  echo "booking-db did not become ready" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+              psql -v ON_ERROR_STOP=1 -h booking-db -U postgres -d booking -f /init/init.sql
+          env:
+            - name: PGPASSWORD            # psql reads its password from this variable
+              valueFrom: {secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}}
+          volumeMounts: [{name: init-script, mountPath: /init}]
       volumes:
-        - {name: sql, configMap: {name: booking-db-init-sql}}
+        - {name: init-script, configMap: {name: booking-init-script}}
 ```
 
 :::warning[A Job never blocks a Deployment]
@@ -76,20 +119,20 @@ Applying `init-booking-db.yaml` and `booking-dep.yaml` at the same time does **n
       tone: "control",
       description: "Because Kubernetes starts objects asynchronously, the Job polls booking-db over ClusterIP DNS until PostgreSQL accepts connections.",
       metrics: [
-        {label: "Job Status", value: "Running (0/1)", percent: 25, tone: "control"},
-        {label: "DB Connection", value: "Polling :5432", percent: 40, tone: "warn"}
+        {label: "Job status", value: "Running · 0/1 completions", tone: "control"},
+        {label: "pg_isready", value: "Retry every 2 s, give up after 30", tone: "warn"}
       ]
     },
     {
       id: "sql",
       time: "Phase 2 · Strict SQL Run",
-      title: "Run psql -v ON_ERROR_STOP=1 -f /sql/init.sql",
+      title: "Run psql -v ON_ERROR_STOP=1 -f /init/init.sql",
       badge: "Fail loudly",
       tone: "warn",
-      description: "SQL scripts mounted from ConfigMap/booking-db-init-sql use IF NOT EXISTS and ON CONFLICT DO NOTHING so retries are safe, while ON_ERROR_STOP=1 forces non-zero exit on SQL errors.",
+      description: "SQL mounted from ConfigMap/booking-init-script uses IF NOT EXISTS and ON CONFLICT DO NOTHING so retries are safe, while ON_ERROR_STOP=1 forces non-zero exit on SQL errors.",
       metrics: [
-        {label: "Idempotency", value: "100% Safe Retry", percent: 100, tone: "data"},
-        {label: "Error Guard", value: "ON_ERROR_STOP=1", percent: 100, tone: "warn"}
+        {label: "Re-run safety", value: "IF NOT EXISTS · ON CONFLICT DO NOTHING", tone: "data"},
+        {label: "Any SQL error", value: "psql exits 3 → attempt fails", tone: "warn"}
       ]
     },
     {
@@ -98,10 +141,10 @@ Applying `init-booking-db.yaml` and `booking-dep.yaml` at the same time does **n
       title: "Job marks Complete (1/1) and stops — never loops",
       badge: "Complete",
       tone: "data",
-      description: "Unlike a Deployment that restarts exited containers forever, a Job counts exit code 0 as success, frees CPU, and satisfies apply.sh's kubectl wait gate.",
+      description: "Unlike a Deployment that restarts exited containers forever, a Job counts exit code 0 as success, stops creating Pods, and satisfies apply.sh's kubectl wait gate.",
       metrics: [
         {label: "Completions", value: "1 / 1", percent: 100, tone: "data"},
-        {label: "Restarts", value: "0 (Stopped)", percent: 0, tone: "data"}
+        {label: "Pod phase", value: "Succeeded (kept until the Job is deleted)", tone: "data"}
       ]
     },
     {
@@ -110,10 +153,10 @@ Applying `init-booking-db.yaml` and `booking-dep.yaml` at the same time does **n
       title: "Retries up to backoffLimit, then stops as Failed",
       badge: "BackoffLimitExceeded",
       tone: "danger",
-      description: "With backoffLimit: 2 and restartPolicy: Never, Kubernetes runs 1 initial attempt + 2 retries (3 failed Pods preserved for kubectl logs) before halting.",
+      description: "Shown with the backoffLimit: 2 demo below (the real init Jobs use 3): 1 initial attempt + 2 retries, with growing delays between them, then the Job stops as Failed.",
       metrics: [
-        {label: "Failed Pods", value: "3 / 3 Kept for Logs", percent: 100, tone: "danger"},
-        {label: "CPU Burn", value: "Halted (Failed)", percent: 0, tone: "danger"}
+        {label: "Failed Pods", value: "3 kept for kubectl logs", percent: 100, tone: "danger"},
+        {label: "Condition", value: "Failed · BackoffLimitExceeded", tone: "danger"}
       ]
     }
   ]}
@@ -146,13 +189,62 @@ kubectl get pods -n apollo-airlines -l job-name=fail-demo
 kubectl describe job fail-demo -n apollo-airlines | tail -n 10
 ```
 
-You will see **3 failed Pods** (1 initial run + 2 retries = `backoffLimit: 2`) and `BackoffLimitExceeded` in Events, after which the Job stops burning CPU.
+You will see **3 failed Pods** (1 initial run + 2 retries = `backoffLimit: 2`) and `BackoffLimitExceeded` in Events, after which the Job stops creating Pods.
 
 Clean up the test Job:
 
 ```bash
 kubectl delete job fail-demo -n apollo-airlines
 ```
+
+## Try it yourself: author a Job that reads the seeded data
+
+So far you have only read Jobs. Write one from an empty file: a Job named `count-flights` that connects to `flight-db` and prints how many rows the `flights` table holds. Requirements:
+
+- `postgres:15-alpine` with `imagePullPolicy: IfNotPresent` (already on the nodes), `restartPolicy: Never`, `backoffLimit: 1`.
+- Run as the existing `init-flight-db` ServiceAccount.
+- Password from `apollo-airlines-secrets` key `POSTGRES_PASSWORD`, in the variable `psql` reads.
+- `ttlSecondsAfterFinished: 600`, so Kubernetes deletes the finished Job for you.
+
+Apply it, wait for `Complete`, read the logs. You should see `186`.
+
+<details>
+<summary>One solution</summary>
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: count-flights
+  namespace: apollo-airlines
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      serviceAccountName: init-flight-db
+      restartPolicy: Never
+      containers:
+        - name: count
+          image: postgres:15-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: apollo-airlines-secrets, key: POSTGRES_PASSWORD}
+          command: ["psql", "-v", "ON_ERROR_STOP=1", "-h", "flight-db", "-U", "postgres", "-d", "flight",
+                    "-tAc", "SELECT count(*) FROM flights"]
+```
+
+```bash
+kubectl apply -f count-flights.yaml
+kubectl wait --for=condition=Complete job/count-flights -n apollo-airlines --timeout=90s
+kubectl logs job/count-flights -n apollo-airlines      # 186
+kubectl delete job count-flights -n apollo-airlines     # or let the TTL remove it
+```
+
+Recorded on `kind-apollo11` (Kubernetes v1.37.0) on 2026-12-11: the Job completed and printed `186`. `-tAc` makes `psql` print only the value (tuples only, unaligned, run one command). To see the controller retry, change the table name to `flight` and re-apply under a new name.
+</details>
 
 ## Quick troubleshooting & common traps
 
