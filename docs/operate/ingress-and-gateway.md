@@ -34,6 +34,144 @@ These tasks were checked against the Stage 2 manifests, `apply.sh`, and the upst
 
 When something fails, find the first hop that is wrong; everything downstream is noise:
 
+<LayerStack
+  title="Stage 2 Seven-Hop Edge Request Path (Client → Backend Pod)"
+  subtitle="Trace each hop in order—click any layer to inspect the Kubernetes object, healthy condition, and first command."
+  direction="top-down"
+  layers={[
+    {
+      id: "h1",
+      name: "1. Name (CoreDNS)",
+      badge: "kube-system",
+      sublabel: "nslookup <svc>.<ns> -> 10.96.x.x",
+      tone: "control",
+      items: ["Corefile", "Pod /etc/resolv.conf"],
+      detail: "Resolves cross-namespace ClusterIPs inside the cluster. Check first with: kubectl exec -n apollo-airlines-ui curl-client -- nslookup booking.apollo-airlines-apps"
+    },
+    {
+      id: "h2",
+      name: "2. Edge Address (MetalLB)",
+      badge: "172.18.0.50",
+      sublabel: "IPAddressPool + L2Advertisement",
+      tone: "edge",
+      items: ["EXTERNAL-IP set", "IPAllocated + nodeAssigned"],
+      detail: "Controller allocates the LoadBalancer IP; speaker answers L2 ARP. Check with: kubectl get svc -n envoy-gateway-system"
+    },
+    {
+      id: "h3",
+      name: "3. Edge Listener (Gateway)",
+      badge: ":80 / :443 TLS",
+      sublabel: "Gateway/apollo-gateway listeners",
+      tone: "control",
+      items: ["Accepted=True", "Programmed=True", "ResolvedRefs=True"],
+      detail: "Platform team listener ports, allowedRoutes, and TLS Secret (apollo-tls-secret). Check: kubectl get gateway apollo-gateway -n apollo-airlines-apps -o yaml"
+    },
+    {
+      id: "h4",
+      name: "4. Route (HTTPRoute + ReferenceGrant)",
+      badge: "xDS control",
+      sublabel: "Hostnames, paths, filters, backendRefs",
+      tone: "workload",
+      items: ["Accepted=True", "ResolvedRefs=True", "ReferenceGrant"],
+      detail: "Maps *.apollo.local hostnames to backend Services and needs ReferenceGrant for cross-namespace targets. Check: kubectl get httproute -A"
+    },
+    {
+      id: "h5",
+      name: "5. Data Plane (Envoy Proxy)",
+      badge: "envoy-gateway-system",
+      sublabel: "Access log response_code & response_flags",
+      tone: "warn",
+      items: ["NR (404)", "UH / UF (503)", "- (500 / 200)"],
+      detail: "Terminates TLS via xDS and dispatches HTTP. Check: kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -c envoy"
+    },
+    {
+      id: "h6",
+      name: "6. Service & EndpointSlice",
+      badge: "ClusterIP NAT",
+      sublabel: "Selector + ready=true endpoints",
+      tone: "data",
+      items: ["ready=true", "targetPort == containerPort"],
+      detail: "Only Ready Pod IPs receive traffic from Envoy's EDS cluster. Check: kubectl get endpointslice -n <ns> -l kubernetes.io/service-name=<svc>"
+    },
+    {
+      id: "h7",
+      name: "7. Backend Pod",
+      badge: "1/1 Ready",
+      sublabel: "/readyz HTTP 200",
+      tone: "data",
+      items: ["Running", "App logs", "DB reachable"],
+      detail: "Serves the actual HTTP response. Check: kubectl get pods -n <ns> -o wide"
+    }
+  ]}
+/>
+
+<DiagnosticTree
+  title="Edge Status & TLS Error Triage"
+  subtitle="Select the HTTP status or TLS error you observe to jump to the Envoy flag / condition and fix."
+  branches={[
+    {
+      id: "e404",
+      symptom: "Envoy 404 (flag NR)",
+      badge: "No Route",
+      tone: "warn",
+      owner: "HTTPRoute hostnames/paths or attachment",
+      command: "kubectl get httproute -A && kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -c envoy --tail=20",
+      lookFor: "response_flags: \"NR\" (No Route). Either Host/path didn't match, or the HTTPRoute failed to attach.",
+      fix: "Verify HTTPRoute hostnames, path matches, and status.parents conditions."
+    },
+    {
+      id: "e500",
+      symptom: "Envoy 500 (ResolvedRefs=False)",
+      badge: "Bad backendRef",
+      tone: "danger",
+      owner: "HTTPRoute backendRefs or ReferenceGrant",
+      command: "kubectl describe httproute <name> -n <ns>",
+      lookFor: "ResolvedRefs=False (BackendNotFound for wrong Service/port, or RefNotPermitted for missing ReferenceGrant).",
+      fix: "Fix backendRefs name/port or create a ReferenceGrant in the target Service's namespace."
+    },
+    {
+      id: "e503",
+      symptom: "Envoy 503 (flag UH / UF)",
+      badge: "No healthy upstream",
+      tone: "danger",
+      owner: "Backend Service selector, targetPort, or Pods",
+      command: "kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=<svc> -o wide",
+      lookFor: "UH (no ready endpoints) or UF (upstream connection refused on wrong targetPort).",
+      fix: "Restore backend Pods to 1/1 Ready or fix Service selector / targetPort."
+    },
+    {
+      id: "r-attach",
+      symptom: "HTTPRoute empty status / Accepted=False",
+      badge: "parentRefs / listener",
+      tone: "control",
+      owner: "parentRefs or Gateway listener",
+      command: "kubectl get httproute <name> -n <ns> -o jsonpath='{.status}{\"\\n\"}'",
+      lookFor: "Empty status = misspelled parentRefs or missing namespace; Accepted=False = NotAllowedByListeners or NoMatchingListenerHostname.",
+      fix: "Correct parentRefs or update Gateway listener allowedRoutes / hostname."
+    },
+    {
+      id: "t404",
+      symptom: "Traefik 404 (Substage 3)",
+      badge: "allowEmptyServices=false",
+      tone: "control",
+      owner: "Ingress rule, class, or empty EndpointSlice",
+      command: "kubectl get ingress -A && kubectl logs -n kube-system -l app=traefik --tail=15",
+      lookFor: "Ingress class != traefik, wrong Host, or empty backend (Traefik returns 404 instead of 503 unless allowEmptyServices=true).",
+      fix: "Set ingressClassName: traefik and verify backend EndpointSlice has Ready Pods."
+    },
+    {
+      id: "curl60",
+      symptom: "curl exit 60 (TLS / SAN error)",
+      badge: "Certificate mismatch",
+      tone: "warn",
+      owner: "Listener certificateRefs or stale /tmp/apollo-ca.crt",
+      command: "openssl s_client -connect $GW:443 -servername identity.apollo.local </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName",
+      lookFor: "Wildcard *.apollo.local covers only 1 DNS label (v2.api fails), or /tmp/apollo-ca.crt is stale after --rotate.",
+      fix: "Re-extract tls.crt into /tmp/apollo-ca.crt or add a listener/Secret covering the exact domain."
+    }
+  ]}
+/>
+
 | Hop | Object(s) | Healthy looks like | First command |
 |---|---|---|---|
 | Name | CoreDNS (`kube-system`), Pod `/etc/resolv.conf` | `nslookup <svc>.<ns>` returns a `10.96.x.x` address | `kubectl exec -n apollo-airlines-ui curl-client -- nslookup booking.apollo-airlines-apps` |
@@ -492,7 +630,7 @@ Do these on a healthy Substage 5 cluster (except C6, which uses Substage 3). If 
 3. **C3:** `search` `/readyz` calls `flight` `/readyz`, so `search` Pods go `READY 0/1` and leave `search`'s EndpointSlice (`ready=false`); Envoy logs `503` with `UH` for both `search` and `flight`. Both `HTTPRoute` statuses stay `Accepted=True ResolvedRefs=True` because conditions check references, not endpoints. Restore: `kubectl scale deploy flight -n apollo-airlines-apps --replicas=2`.
 4. **C4:** The HTTPS listener stays `ResolvedRefs=True Programmed=True` (the Secret exists and is a valid TLS pair). `openssl s_client -connect $GW:443 -servername identity.apollo.local </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName` shows `*.example.local`; `curl --cacert` fails with exit `60`. Restore: `kubectl delete secret apollo-tls-secret -n apollo-airlines-apps`, re-run `stages/stage2/k8s/substages/03-traefik-ingress-tls/generate-certs.sh --context kind-apollo11`, and re-extract `/tmp/apollo-ca.crt`.
 5. **C5:** The access log shows `500` with no `upstream_host`; `HTTPRoute/booking` reports `ResolvedRefs=False` (typically `BackendNotFound` or a version-dependent reason naming port `8082`). `kubectl get svc booking` shows `18082`: the Service changed, not the route. Restore: `kubectl apply -f stages/stage2/k8s/apps/booking/booking-svc.yaml`.
-6. **C6:** An Ingress in `apollo-airlines-apps` with `ingressClassName: traefik`, `tls: [{hosts: [apollo.local], secretName: apollo-tls-secret}]`, host `apollo.local`, `path: /identity`, `pathType: Prefix`, backend `identity:8080`. Plain Ingress has no portable prefix rewrite, so `identity` receives `/identity/healthz` and answers `404` itself (Gateway API uses `URLRewrite`). Check `kubectl logs -n kube-system -l app=traefik --tail=5` to see the router name match. Restore: delete the Ingress and run `bash stages/stage2/scripts/apply.sh --substage 5`.
+6. **C6:** An Ingress in `apollo-airlines-apps` with `ingressClassName: traefik`, `tls: [{hosts: [apollo.local], secretName: apollo-tls-secret}]`, host `apollo.local`, `path: /identity`, `pathType: Prefix`, backend `identity:8080`. Plain Ingress has no portable prefix rewrite, so `identity` receives `/identity/healthz` and answers `404` itself (Gateway API uses `URLRewrite`). Check `kubectl logs -n kube-system -l app=traefik --tail=5` to see the router name match. Restore: delete the Ingress and run `bash stages/stage2/scripts/apply.sh --substage 5` (add `--skip-build` only if your HTTPS `frontend` image was already built before switching to Substage 3).
 7. **C7:** Run `bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11` (or `--restore` if stuck).
 
 </details>

@@ -26,7 +26,7 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
   flow={["Client (*.apollo.local)", "MetalLB (172.18.0.50)", "Envoy Gateway (:443 TLS)", "HTTPRoute + ReferenceGrant", "ClusterIP -> Ready Pod"]}
   zones={[
     {
-      id: "edge",
+      id: "edge-zone",
       title: "Edge & Gateway Control",
       subtitle: "envoy-gateway-system",
       tone: "edge",
@@ -52,7 +52,7 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
       ]
     },
     {
-      id: "ui",
+      id: "ui-zone",
       title: "UI Namespace",
       subtitle: "apollo-airlines-ui",
       tone: "worker",
@@ -69,7 +69,7 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
       ]
     },
     {
-      id: "apps",
+      id: "apps-zone",
       title: "Apps Namespace",
       subtitle: "apollo-airlines-apps",
       tone: "data",
@@ -78,7 +78,7 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
           id: "apps",
           name: "ClusterIPs & EndpointSlices",
           badge: "kube-proxy",
-          sublabel: "5 App Pods + 4 Infra Pods",
+          sublabel: "5 Apps (10 Pods) + 4 Infra",
           tone: "data",
           detail: "CoreDNS resolves cross-namespace FQDNs (<svc>.apollo-airlines-apps), while EndpointSlices and kube-proxy NAT rules forward packets to Ready Pods only."
         }
@@ -112,13 +112,13 @@ Pod IPs are ephemeral, yet `booking` must reliably resolve `flight` by name, `fr
 
 ## Hands-on walkthrough & lab track
 
-Follow the [Stage 2 walkthrough](../stage-2) from `Apollo11/stages/stage2`.
+Follow the [Stage 2 walkthrough](../stage-2) from the `Apollo11` repo root.
 
 <LabCard
   title="Stage 2: Walk the Networking Ladder to Envoy Gateway"
   badge="5 SUBSTAGES + DRILL"
-  directory="Apollo11/stages/stage2"
-  command="export KUBE_CONTEXT=kind-apollo11 && bash scripts/apply.sh --substage 5 && bash scripts/verify.sh"
+  directory="Apollo11"
+  command="export KUBE_CONTEXT=kind-apollo11 && bash stages/stage2/scripts/apply.sh --substage 5 && bash stages/stage2/scripts/verify.sh"
   environment="kind-apollo11 (apps + ui + envoy-gateway-system)"
   duration="35–45 min"
   verify="MetalLB assigns IP, Gateway is Programmed, and HTTPS *.apollo.local routes pass."

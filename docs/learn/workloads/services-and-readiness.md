@@ -19,9 +19,11 @@ In Ignition, a `Deployment` replaced deleted Pods automatically—but every repl
 
 ## Step 1: Deploy Stage 1 onto `kind-apollo11`
 
-If you haven't deployed Stage 1 yet, run `apply.sh` from the `Apollo11` repo root (and clean up Ignition's bare `apollo-shell` Pod if it's still sitting around):
+:::note[From 1 bare Pod to 10 services]
+`stages/stage1/scripts/apply.sh` builds all 6 Apollo images locally, loads them into `kind`, and applies all 42 resources across 6 dependency phases (`ConfigMap`/`Secret`/`ServiceAccount`s → databases → `init-*-db` Jobs → app `Deployment`s & `ClusterIP` `Service`s). If you prefer to read a service manifest end-to-end or author your own `booking` manifests in `learner-work/stage1/` first, start with [Step 1 of the Stage 1 walkthrough](../../stage-1#step-1-read-one-service-end-to-end-before-applying-anything) and [Practice before bootstrapping](../../stage-1#practice-before-bootstrapping-learner-workstage1).
+:::
 
-*(Want to practice authoring manifests first? Complete the offline Author-Before-Bootstrap exercise in `learner-work/stage1/`—see [Practice before bootstrapping (`learner-work/stage1/`)](../../stage-1#practice-before-bootstrapping-learner-workstage1)—before running `apply.sh`.)*
+If you haven't deployed Stage 1 yet, run `apply.sh` from the `Apollo11` repo root (and clean up Ignition's bare `apollo-shell` Pod if it's still sitting around):
 
 ```bash
 kubectl delete pod apollo-shell --ignore-not-found
@@ -30,6 +32,46 @@ kubectl get svc,pods -n apollo-airlines
 ```
 
 All 10 Deployments and 10 `ClusterIP` Services are now live in `namespace/apollo-airlines`.
+
+<FlowStepper
+  title="How ClusterIP Services, EndpointSlices, and Readiness Probes Route Traffic"
+  subtitle="Callers dial one fixed Service name; EndpointSlice tracks matching Pods and kube-proxy forwards only to ready=true endpoints."
+  viewBox="0 0 940 250"
+  nodes={[
+    {id: "caller", label: "Caller (booking)", sublabel: "http://flight:8081", x: 20, y: 90, width: 160, height: 64, tone: "workload"},
+    {id: "svc", label: "ClusterIP Service", sublabel: "selector: app=flight", x: 265, y: 90, width: 165, height: 64, tone: "edge"},
+    {id: "eps", label: "EndpointSlice", sublabel: "ready=true / false", x: 515, y: 90, width: 160, height: 64, tone: "control"},
+    {id: "pods", label: "flight Pods", sublabel: "/readyz 200 vs 503", x: 755, y: 90, width: 165, height: 64, tone: "data"}
+  ]}
+  edges={[
+    {id: "e1", from: "caller", to: "svc", label: "DNS VIP", tone: "workload"},
+    {id: "e2", from: "svc", to: "eps", label: "Selector", tone: "edge"},
+    {id: "e3", from: "eps", to: "pods", label: "ready=true", tone: "data"}
+  ]}
+  steps={[
+    {
+      title: "1. Healthy routing: Service VIP → Ready Pod endpoints",
+      badge: "Normal traffic",
+      description: "booking resolves flight to a fixed 10.96.x.x ClusterIP. EndpointSlice lists both flight Pod IPs with ready=true, so kube-proxy forwards requests evenly.",
+      activeNodes: ["caller", "svc", "eps", "pods"],
+      activeEdges: ["e1", "e2", "e3"]
+    },
+    {
+      title: "2. Selector typo: kubectl apply succeeds, EndpointSlice is <unset>",
+      badge: "Silent failure",
+      description: "If spec.selector says app: booking-typo, the Service creates cleanly with zero endpoints. Callers get Connection refused even though Pods are 1/1 Running.",
+      activeNodes: ["svc", "eps"],
+      activeEdges: ["e2"]
+    },
+    {
+      title: "3. Readiness cascade: flight scaled to 0 → booking drops to 0/1",
+      badge: "RESTARTS stays 0",
+      description: "When flight disappears, booking's /readyz probe returns 503. EndpointSlice flips booking's endpoints to ready=false—traffic stops immediately without restarting the container.",
+      activeNodes: ["eps", "pods"],
+      activeEdges: ["e3"]
+    }
+  ]}
+/>
 
 ## Step 2: Inspect `Service/booking` and its `EndpointSlice`
 
@@ -118,6 +160,8 @@ kubectl delete svc booking-broken-demo -n apollo-airlines
 ## Step 4: Make `booking` unready without touching `booking`
 
 Readiness is not only "is my process up". `booking`'s `/readyz` handler ([`main.go`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/stages/stage1/code/booking/main.go)) pings `booking-db` and then calls `/readyz` on `identity`, `flight` and `notification`. `search` calls `flight` the same way. So removing `flight` should take `booking` and `search` out of their own Services while their processes keep running. Prove it:
+
+*(CLI flags used below: `-l 'app in (booking,search)'` is a set-based label selector matching either app; `kubectl events --types=Warning` filters to Warning events only; `kubectl run ... --rm -i --restart=Never` runs a throwaway one-shot Pod attached to your terminal and deletes it on exit; and appending `& PF=$!` runs `port-forward` in the background while saving its process ID so `kill "$PF"` closes the tunnel cleanly afterward.)*
 
 ```bash
 kubectl scale deploy/flight -n apollo-airlines --replicas=0

@@ -83,9 +83,10 @@ spec:
               command: ["sh", "-c", "pg_dump ..."]
 ```
 
-You can trigger any `CronJob` immediately during testing without waiting for the clock:
+You can trigger a `CronJob` immediately during testing without waiting for the clock (this illustrative command previews Stage 3's `apollo-db-backup`, which is not deployed in Stage 1; practice on a live `CronJob` in [Write and change workloads with kubectl, Task 3](../../operate/kubectl-from-blank.md#task-3-a-job-and-a-cronjob-from-scratch)):
 
 ```bash
+# Illustrative (Stage 3) — apollo-db-backup is not deployed in Stage 1
 kubectl create job --from=cronjob/apollo-db-backup manual-backup-1 -n apollo-airlines
 ```
 
@@ -102,12 +103,12 @@ When a Pod needs helper logic alongside your application container, Kubernetes d
 <FlowStepper
   title="Pod Startup & Shutdown: Init vs. Native Sidecar vs. Main App"
   subtitle="Init containers finish before anything else starts; native sidecars start early, stay up alongside the app, and shut down cleanly after the main container exits."
-  viewBox="0 0 880 260"
+  viewBox="0 0 920 305"
   nodes={[
     {id: "init", label: "1. Classic InitContainer", sublabel: "Runs once, exits 0", x: 30, y: 96, width: 190, height: 64, tone: "warn"},
     {id: "sidecar", label: "2. Native Sidecar", sublabel: "initContainer + restartPolicy: Always", x: 280, y: 96, width: 240, height: 64, tone: "edge"},
     {id: "app", label: "3. Main App Container", sublabel: "spec.containers[]", x: 585, y: 96, width: 195, height: 64, tone: "workload"},
-    {id: "done", label: "4. Job Complete", sublabel: "kubelet stops sidecar", x: 585, y: 190, width: 195, height: 54, tone: "data"}
+    {id: "done", label: "4. Job Complete", sublabel: "kubelet stops sidecar", x: 585, y: 230, width: 195, height: 54, tone: "data"}
   ]}
   edges={[
     {id: "e1", from: "init", to: "sidecar", label: "Exit 0", tone: "warn"},
@@ -159,6 +160,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: sidecar-demo
+  namespace: apollo-airlines
 spec:
   template:
     spec:
@@ -174,9 +176,9 @@ spec:
           command: ["sh", "-c", "echo worker-running; sleep 4; echo worker-done"]
 YAML
 
-kubectl wait --for=condition=Complete job/sidecar-demo --timeout=30s
-kubectl logs job/sidecar-demo -c log-tailer
-kubectl delete job sidecar-demo
+kubectl wait --for=condition=Complete job/sidecar-demo -n apollo-airlines --timeout=30s
+kubectl logs job/sidecar-demo -n apollo-airlines -c log-tailer
+kubectl delete job sidecar-demo -n apollo-airlines
 ```
 
 Even though `log-tailer` runs an infinite `while true` loop, `job/sidecar-demo` still completes in ~5 seconds because `restartPolicy: Always` inside `initContainers` tells `kubelet` to stop it as soon as `worker` exits `0`.

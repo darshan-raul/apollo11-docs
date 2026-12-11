@@ -45,8 +45,8 @@ description: "Deploy Stage 2 Substage 5 (Envoy Gateway), split platform Gateways
   edges={[
     {id: "e1", from: "gw", to: "ctl", label: "Gateway specs"},
     {id: "e2", from: "routes", to: "ctl", label: "Routes + Grants"},
-    {id: "e3", from: "ctl", to: "proxy", label: "xDS (LDS/RDS/CDS/EDS)"},
-    {id: "e4", from: "ctl", to: "status", label: "Accepted / Programmed", dashed: true},
+    {id: "e3", from: "ctl", to: "proxy", label: "xDS (L/R/C/EDS)"},
+    {id: "e4", from: "ctl", to: "status", label: "Conditions", dashed: true},
     {id: "e5", from: "client", to: "proxy", label: "MetalLB :443"},
     {id: "e6", from: "proxy", to: "pod", label: "Pod IP direct"}
   ]}
@@ -148,7 +148,7 @@ spec:
         type: LoadBalancer
 ```
 
-Verify the `Gateway` is `Accepted=True` and `Programmed=True`, and test core routes, the cross-namespace route (`cross-ns.apollo.local`), and the `301` redirect (`redirect.apollo.local`) on Linux (or via `docker exec apollo11-control-plane curl ...` on Docker Desktop):
+Verify the `Gateway` is `Accepted=True` and `Programmed=True`, and test core routes, the cross-namespace route (`cross-ns.apollo.local`), and the `301` redirect (`redirect.apollo.local`) on Linux (or via `docker exec apollo11-control-plane curl ...` on Docker Desktop; `-D -` dumps response headers to stdout so `grep` can inspect the `301` `Location:` header):
 
 ```bash
 kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
@@ -160,6 +160,37 @@ curl -s -D - -o /dev/null -H "Host: redirect.apollo.local" http://$GW/ | grep -i
 ```
 
 ## Two separate cross-namespace permissions (`allowedRoutes` vs. `ReferenceGrant`)
+
+<ComparisonView
+  title="Cross-Namespace Gateway Permissions: allowedRoutes vs. ReferenceGrant"
+  subtitle="Gateway API separates 'who can attach to this Gateway' from 'which cross-namespace Service an attached route can target'."
+  left={{
+    title: "Gateway allowedRoutes",
+    badge: "Accepted=False",
+    tone: "control",
+    summary: "Lives on the Gateway listener and decides which namespaces may attach HTTPRoutes.",
+    points: [
+      {label: "Who owns it", value: "Platform team (on Gateway/apollo-gateway)"},
+      {label: "Stage 2 setting", value: "namespaces.from: All (Same would block -ui)"},
+      {label: "Failure condition", value: "Accepted=False (NotAllowedByListeners)"},
+      {label: "Client symptom", value: "HTTP 404 (NR) — route never installed in Envoy"}
+    ],
+    verdict: "Fix the Gateway listener's allowedRoutes when a route is refused attachment."
+  }}
+  right={{
+    title: "ReferenceGrant",
+    badge: "ResolvedRefs=False",
+    tone: "warn",
+    summary: "Lives in the target Service's namespace and opts in to cross-namespace backendRefs.",
+    points: [
+      {label: "Who owns it", value: "Target namespace owner (apollo-airlines-ui)"},
+      {label: "Stage 2 example", value: "01a-referencegrant.yaml permits -apps -> frontend:3000"},
+      {label: "Failure condition", value: "ResolvedRefs=False (RefNotPermitted)"},
+      {label: "Client symptom", value: "HTTP 500 — route attached, backend refused"}
+    ],
+    verdict: "Add/fix ReferenceGrant in the Service's namespace when ResolvedRefs=False."
+  }}
+/>
 
 Look at `stages/stage2/k8s/substages/05-envoy-gateway/` (`01-gateway.yaml`, `01a-referencegrant.yaml`, `08-httproute-cross-ns-refgrant.yaml`):
 

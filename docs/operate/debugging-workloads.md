@@ -16,7 +16,7 @@ The Ignition and Stage 1 walkthroughs break things on purpose and name the cause
 - Diagnose and fix a crash loop, a readiness cascade, a missing config key, a Service port mismatch, a stale credential and a missing image, without being told which one it is.
 
 :::caution[Unverified]
-The six faults are implemented in `Apollo11/learner-work/stage1/mystery-faults.sh` against the Stage 1 manifests and service code at the pinned commit. The script and the expected output below have not yet been run on a live cluster. Event wording varies between Kubernetes versions.
+`Apollo11/learner-work/stage1/mystery-faults.sh` is **newer than the pinned commit (`18c887e`)** and lives on `Apollo11` `main` (see [setup](../labs/setup#the-learner-work-author-before-bootstrap-labs)). Neither the script nor the expected output below has yet been run on a live cluster; event wording varies between Kubernetes versions. If your checkout is on `18c887e` and lacks `mystery-faults.sh`, use the manual injection fallback under [Fault-drill hints and multi-tool solutions](#fault-drill-hints-and-multi-tool-solutions) or work from `main`.
 :::
 
 ## Before you start
@@ -45,6 +45,83 @@ kubectl config set-context --current --namespace=apollo-airlines
 - **Never skip rung 5 after a fix.** `Running` only means the process exists.
 
 ### Read the snapshot line first
+
+<DiagnosticTree
+  title="Stage 1 Snapshot Triage: From kubectl get pod to First Command"
+  subtitle="Select the Pod/Service symptom you see in Rung 1 to identify who acted last and which rung to inspect next."
+  branches={[
+    {
+      id: "pending",
+      symptom: "Pending (NODE <none>)",
+      badge: "Scheduler",
+      tone: "warn",
+      owner: "kube-scheduler (no node fits)",
+      command: "kubectl events --for pod/<pod> -n apollo-airlines",
+      lookFor: "FailedScheduling events (nodeSelector, taint, or insufficient CPU/RAM). There are no logs yet.",
+      fix: "Fix node labels/tolerations or free node capacity so the scheduler can bind spec.nodeName."
+    },
+    {
+      id: "imgpull",
+      symptom: "ErrImagePull / ImagePullBackOff",
+      badge: "kubelet / CRI",
+      tone: "danger",
+      owner: "kubelet + containerd",
+      command: "kubectl events --for pod/<pod> -n apollo-airlines",
+      lookFor: "Failed to pull image — wrong tag or local :latest tag never loaded via kind load.",
+      fix: "Roll back the broken tag or build & load the image into kind nodes."
+    },
+    {
+      id: "cfgerr",
+      symptom: "CreateContainerConfigError",
+      badge: "Missing key",
+      tone: "warn",
+      owner: "kubelet (ConfigMap / Secret lookup)",
+      command: "kubectl events --for pod/<pod> -n apollo-airlines",
+      lookFor: "Couldn't find key <KEY> in ConfigMap or Secret. Container never started, so logs are empty.",
+      fix: "Restore the missing key in apollo-airlines-config / apollo-airlines-secrets (or undo the Deployment)."
+    },
+    {
+      id: "crash",
+      symptom: "CrashLoopBackOff",
+      badge: "RESTARTS rising",
+      tone: "danger",
+      owner: "App process or livenessProbe",
+      command: "kubectl logs <pod> -n apollo-airlines --previous",
+      lookFor: "Startup exception (e.g. bad DB password) or Liveness probe failed events killing a wrong-port container.",
+      fix: "Fix the env/Secret mismatch (then rollout restart) or align PORT with probe port."
+    },
+    {
+      id: "oom",
+      symptom: "OOMKilled (Last State)",
+      badge: "Exit 137",
+      tone: "danger",
+      owner: "Linux kernel cgroup OOM killer",
+      command: "kubectl describe pod <pod> -n apollo-airlines | grep -A4 'Last State'",
+      lookFor: "Last State: Terminated, Reason: OOMKilled, Exit Code: 137.",
+      fix: "Raise memory limits or investigate memory leak (covered deeply in Stage 4)."
+    },
+    {
+      id: "notready",
+      symptom: "Running 0/1 (RESTARTS 0)",
+      badge: "Readiness 503",
+      tone: "control",
+      owner: "readinessProbe (/readyz)",
+      command: "kubectl port-forward -n apollo-airlines pod/<pod> 18082:8082 & sleep 2; curl -s localhost:18082/readyz",
+      lookFor: "Readiness probe failed (503); /readyz JSON detail names the broken upstream dependency (e.g. flight).",
+      fix: "Fix the upstream dependency Deployment/Service; affected Pods turn 1/1 automatically."
+    },
+    {
+      id: "svc-bad",
+      symptom: "Running 1/1, callers still fail",
+      badge: "Selector / targetPort",
+      tone: "edge",
+      owner: "Service spec.selector or targetPort",
+      command: "kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=<svc> -o wide",
+      lookFor: "Empty EndpointSlice (<unset>) or EndpointSlice PORTS differing from containerPort.",
+      fix: "Match Service selector to Pod labels and targetPort to the container's listening port."
+    }
+  ]}
+/>
 
 | `STATUS` / `READY` | `NODE` | Who acted last | Go to |
 |---|---|---|---|
@@ -377,3 +454,5 @@ The Service (`spec.selector`, `spec.ports[].targetPort`) and the Pod template (`
 
 At the events. A liveness probe that fails makes the kubelet kill a healthy-looking process. The events say `Liveness probe failed` and name the path and port.
 </details>
+
+**Next:** diagnose hidden faults using only the UIs in [Operate with k9s and Headlamp](./k9s-and-headlamp.md).

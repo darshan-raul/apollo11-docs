@@ -21,6 +21,37 @@ Every Pod lives in two separate worlds:
 
 By default, if you omit `serviceAccountName`, Kubernetes assigns `default` and **mounts a live API bearer token inside `/var/run/secrets/kubernetes.io/serviceaccount/token`**. Since Apollo's `booking`, `flight`, and `frontend` services never talk to `kube-apiserver`, leaving that token on disk just hands an attacker a free cluster credential if an app is ever exploited.
 
+<ComparisonView
+  title="Two Separate Trust Planes Inside Every Pod"
+  subtitle="Disabling Kubernetes API tokens with automountServiceAccountToken: false never blocks app passwords or service-to-service HTTP calls."
+  left={{
+    title: "Application Trust Plane",
+    badge: "JWT + DB Passwords",
+    tone: "workload",
+    summary: "Credentials your app code sends to databases, Redis, and upstream services.",
+    points: [
+      {label: "Where it comes from", value: "Secret/apollo-airlines-secrets via env: (POSTGRES_PASSWORD, JWT_SECRET)"},
+      {label: "Who verifies it", value: "PostgreSQL and Apollo's own HTTP handlers"},
+      {label: "Affected by automount?", value: "No — env vars are injected independently of ServiceAccount tokens"},
+      {label: "Network boundary", value: "Namespace does NOT block cross-namespace app traffic (needs NetworkPolicy)"}
+    ],
+    verdict: "Controls passenger logins and database access."
+  }}
+  right={{
+    title: "Cluster API Trust Plane",
+    badge: "ServiceAccount + RBAC",
+    tone: "control",
+    summary: "The identity a Pod presents when calling kube-apiserver over HTTPS.",
+    points: [
+      {label: "Where it comes from", value: "spec.serviceAccountName (13 dedicated SAs in Stage 1)"},
+      {label: "Token mount in Stage 1", value: "automountServiceAccountToken: false — no token on disk"},
+      {label: "Who verifies it", value: "kube-apiserver authentication + RBAC (Stage 8 adds Roles)"},
+      {label: "Namespace role", value: "Scopes resource names, DNS, and RBAC RoleBindings"}
+    ],
+    verdict: "Zero permissions + zero mounted token limits blast radius if compromised."
+  }}
+/>
+
 ## Namespaces: naming scope, not a firewall
 
 Stage 1 places all 10 Apollo workloads and 3 init Jobs inside `namespace/apollo-airlines` (`stages/stage1/k8s/config/namespace.yaml`).
@@ -41,6 +72,8 @@ metadata:
   namespace: apollo-airlines
 automountServiceAccountToken: false
 ```
+
+*(In step 4 below, `--as=system:serviceaccount:apollo-airlines:booking` uses Kubernetes' `system:serviceaccount:<namespace>:<name>` user format to test RBAC permissions by impersonating the `booking` ServiceAccount.)*
 
 Verify all three identity facts against your running cluster right now:
 

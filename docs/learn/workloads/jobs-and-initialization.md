@@ -64,6 +64,61 @@ spec:
 Applying `init-booking-db.yaml` and `booking-dep.yaml` at the same time does **not** make Kubernetes wait for the Job before starting `booking`. `stages/stage1/scripts/apply.sh` explicitly runs `kubectl wait --for=condition=Complete job/init-*-db` before applying the app Deployments.
 :::
 
+<TimelineViz
+  title="Stage 1 Init Job Lifecycle: Success vs. Bounded Failure"
+  subtitle="Follow how init-booking-db waits for Postgres, enforces strict SQL exit codes, and caps retries with backoffLimit."
+  stages={[
+    {
+      id: "wait",
+      time: "Phase 1 · Readiness Wait",
+      title: "Loop on pg_isready -h booking-db (up to 30 tries)",
+      badge: "No native depends_on",
+      tone: "control",
+      description: "Because Kubernetes starts objects asynchronously, the Job polls booking-db over ClusterIP DNS until PostgreSQL accepts connections.",
+      metrics: [
+        {label: "Job Status", value: "Running (0/1)", percent: 25, tone: "control"},
+        {label: "DB Connection", value: "Polling :5432", percent: 40, tone: "warn"}
+      ]
+    },
+    {
+      id: "sql",
+      time: "Phase 2 · Strict SQL Run",
+      title: "Run psql -v ON_ERROR_STOP=1 -f /sql/init.sql",
+      badge: "Fail loudly",
+      tone: "warn",
+      description: "SQL scripts mounted from ConfigMap/booking-db-init-sql use IF NOT EXISTS and ON CONFLICT DO NOTHING so retries are safe, while ON_ERROR_STOP=1 forces non-zero exit on SQL errors.",
+      metrics: [
+        {label: "Idempotency", value: "100% Safe Retry", percent: 100, tone: "data"},
+        {label: "Error Guard", value: "ON_ERROR_STOP=1", percent: 100, tone: "warn"}
+      ]
+    },
+    {
+      id: "complete",
+      time: "Phase 3a · Exit 0",
+      title: "Job marks Complete (1/1) and stops — never loops",
+      badge: "Complete",
+      tone: "data",
+      description: "Unlike a Deployment that restarts exited containers forever, a Job counts exit code 0 as success, frees CPU, and satisfies apply.sh's kubectl wait gate.",
+      metrics: [
+        {label: "Completions", value: "1 / 1", percent: 100, tone: "data"},
+        {label: "Restarts", value: "0 (Stopped)", percent: 0, tone: "data"}
+      ]
+    },
+    {
+      id: "failed",
+      time: "Phase 3b · Non-Zero Exit",
+      title: "Retries up to backoffLimit, then stops as Failed",
+      badge: "BackoffLimitExceeded",
+      tone: "danger",
+      description: "With backoffLimit: 2 and restartPolicy: Never, Kubernetes runs 1 initial attempt + 2 retries (3 failed Pods preserved for kubectl logs) before halting.",
+      metrics: [
+        {label: "Failed Pods", value: "3 / 3 Kept for Logs", percent: 100, tone: "danger"},
+        {label: "CPU Burn", value: "Halted (Failed)", percent: 0, tone: "danger"}
+      ]
+    }
+  ]}
+/>
+
 ## Hands-on experiment: watch `backoffLimit` stop a failing Job
 
 Run a small broken Job with `backoffLimit: 2` and `restartPolicy: Never` so you can watch Kubernetes retry and then stop cleanly:

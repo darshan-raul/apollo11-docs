@@ -30,15 +30,15 @@ When an external packet hits a node on `:30082`, `kube-proxy`'s `KUBE-NODEPORTS`
 <FlowStepper
   title="NodePort Two-Hop Path on kind: Laptop -> Control Plane -> Worker Pod"
   subtitle="kind forwards localhost:30082 only into apollo11-control-plane, where kube-proxy routes it across to a ready worker Pod."
-  viewBox="0 0 760 210"
+  viewBox="0 0 880 210"
   nodes={[
-    {id: "laptop", label: "Laptop curl / browser", sublabel: "localhost:30082", x: 105, y: 105, width: 165, height: 64, tone: "edge"},
-    {id: "cp", label: "apollo11-control-plane", sublabel: ":30082 NodePort", x: 380, y: 105, width: 190, height: 68, tone: "control"},
-    {id: "worker", label: "apollo11-worker / worker2", sublabel: "booking Pod (10.244.1.9:8082)", x: 650, y: 105, width: 175, height: 64, tone: "workload"},
+    {id: "laptop", label: "Laptop curl / browser", sublabel: "localhost:30082", x: 30, y: 95, width: 165, height: 64, tone: "edge"},
+    {id: "cp", label: "apollo11-control-plane", sublabel: ":30082 NodePort", x: 325, y: 95, width: 185, height: 64, tone: "control"},
+    {id: "worker", label: "apollo11-worker / worker2", sublabel: "booking (10.244.1.9:8082)", x: 635, y: 95, width: 195, height: 64, tone: "workload"},
   ]}
   edges={[
-    {id: "e-hop1", from: "laptop", to: "cp", label: "Hop 1: extraPortMappings", tone: "edge"},
-    {id: "e-hop2", from: "cp", to: "worker", label: "Hop 2: kube-proxy forward", tone: "control"},
+    {id: "e-hop1", from: "laptop", to: "cp", label: "Hop 1: host port", tone: "edge"},
+    {id: "e-hop2", from: "cp", to: "worker", label: "Hop 2: kube-proxy", tone: "control"},
   ]}
   steps={[
     {

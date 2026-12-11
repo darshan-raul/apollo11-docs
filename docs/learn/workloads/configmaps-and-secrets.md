@@ -76,6 +76,37 @@ stringData:
 
 When a container starts, Kubernetes copies `ConfigMap` and `Secret` values specified under `env:` / `envFrom:` into the process's startup environment **once**.
 
+<ComparisonView
+  title="ConfigMap & Secret Delivery Paths: Env Vars vs. Volume Mounts"
+  subtitle="How Kubernetes delivers updates determines whether running Pods see edits automatically or require a rollout restart."
+  left={{
+    title: "env / envFrom Injection",
+    badge: "Apollo app pattern",
+    tone: "control",
+    summary: "Values are copied into the process environment once when the container starts (execve).",
+    points: [
+      {label: "Updates after edit", value: "Never — running Pods keep old values in RAM"},
+      {label: "How to pick up edits", value: "kubectl rollout restart deployment/<name>"},
+      {label: "$(VAR) expansion", value: "Only expands keys declared earlier in the same env: list"},
+      {label: "Missing key behavior", value: "New Pods stall in CreateContainerConfigError (unless optional: true)"}
+    ],
+    verdict: "Use when apps read process env at startup (all 6 Stage 1 Apollo services)."
+  }}
+  right={{
+    title: "Volume Mount (volumes[].configMap)",
+    badge: "init.sql & reloadable files",
+    tone: "data",
+    summary: "Keys are projected as files inside the container filesystem via kubelet's sync loop.",
+    points: [
+      {label: "Updates after edit", value: "Refreshed atomically via ..data symlink swap (~1 min)"},
+      {label: "subPath exception", value: "Mounting a single file with subPath uses a bind-mount and NEVER updates"},
+      {label: "App requirement", value: "The process must re-read the file (or watch SIGHUP) to notice changes"},
+      {label: "Stage 1 example", value: "init-*-db Jobs mount init.sql from a ConfigMap volume"}
+    ],
+    verdict: "Use for SQL scripts, config files, or apps that watch files on disk."
+  }}
+/>
+
 - **Editing a `ConfigMap` or `Secret` does NOT update `env` in running Pods.** Running `booking` containers keep their old `JWT_SECRET` or URLs in RAM until the Pods are replaced (`kubectl rollout restart deployment/booking -n apollo-airlines`).
 - **Missing keys block startup:** If `booking-dep.yaml` references a missing `ConfigMap`, `Secret`, or key (without `optional: true`), new Pods hang in `CreateContainerConfigError` (`kubectl describe pod` reveals the missing key).
 
@@ -90,6 +121,8 @@ kubectl exec -n apollo-airlines deploy/booking -- printenv | grep -E 'PORT=|FLIG
 ## Try it: a mounted ConfigMap does update
 
 Environment variables never change in a running process, but files from a ConfigMap **volume** do. Prove the difference with a scratch ConfigMap and Pod (both deleted at the end):
+
+*(In the `patch` command below, `--type merge` sends an RFC 7386 JSON merge patch that updates only `data.GREETING` on the existing ConfigMap without replacing other keys.)*
 
 ```bash
 kubectl create configmap mount-demo -n apollo-airlines --from-literal=GREETING=hello

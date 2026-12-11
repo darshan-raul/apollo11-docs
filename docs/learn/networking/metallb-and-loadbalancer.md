@@ -101,6 +101,37 @@ MetalLB splits IP allocation from network advertisement across two components in
   ]}
 />
 
+<ComparisonView
+  title="MetalLB Speaker Modes: L2 (ARP/NDP) vs. BGP (ECMP)"
+  subtitle="MetalLB's controller allocates VIPs the same way in both modes, but speaker advertises them very differently."
+  left={{
+    title: "L2 Mode (L2Advertisement)",
+    badge: "Used on kind",
+    tone: "edge",
+    summary: "Speaker Pods use memberlist gossip to elect one leader node that answers ARP/NDP with its own MAC.",
+    points: [
+      {label: "Network requirement", value: "Works on any L2 LAN / Docker bridge with zero router setup"},
+      {label: "Traffic entry", value: "Single-node bottleneck — all external flows enter one leader NIC"},
+      {label: "Failover", value: "Wait for gossip election + gratuitous ARP refresh"},
+      {label: "Stage 2 pool", value: "172.18.0.50-172.18.0.100 (apollo-pool)"}
+    ],
+    verdict: "Simplest setup for local labs and small clusters without BGP routers."
+  }}
+  right={{
+    title: "BGP Mode (BGPAdvertisement)",
+    badge: "Production bare-metal",
+    tone: "control",
+    summary: "Each speaker peers with upstream routers via BGP and advertises the VIP (/32) simultaneously.",
+    points: [
+      {label: "Network requirement", value: "Requires BGP-capable top-of-rack or edge routers"},
+      {label: "Traffic entry", value: "True ECMP multi-node load balancing across all nodes"},
+      {label: "Failover", value: "Fast BGP hold-timer or BFD withdrawal of dead paths"},
+      {label: "Bandwidth scaling", value: "Scales horizontally with cluster node count"}
+    ],
+    verdict: "Preferred for production bare-metal clusters needing multi-node ingress."
+  }}
+/>
+
 | Mode | How `speaker` advertises the VIP | Traffic distribution | Failover behavior |
 |---|---|---|---|
 | **L2 mode** (`L2Advertisement`, used on `kind`) | `speaker` Pods form a **`memberlist` gossip ring** and elect **one single leader `speaker`** per Service IP to answer ARP (IPv4) / **NDP** (Neighbor Discovery Protocol, IPv6) with its own node MAC address. | **Single-node ingress bottleneck:** all external traffic for that VIP enters through that one leader node's NIC before `kube-proxy` spreads it across backend Pods. | **Failover delay:** if the leader node dies, traffic stalls until `memberlist` gossip detects the loss, elects a new leader, sends gratuitous ARP, and client/switch ARP caches expire or refresh. |

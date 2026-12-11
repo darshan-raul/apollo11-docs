@@ -86,6 +86,37 @@ If that command is missing from `PATH` or its own credentials have expired, ever
 
 ### What `kubeconfig` and contexts do NOT do
 
+<ComparisonView
+  title="Global Context Switching vs. Per-Command / Per-Shell Isolation"
+  subtitle="Choosing between use-context, --context, and KUBECONFIG prevents commands in one terminal from mutating another cluster."
+  left={{
+    title: "kubectl config use-context",
+    badge: "Global mutation",
+    tone: "warn",
+    summary: "Rewrites current-context inside ~/.kube/config on disk.",
+    points: [
+      {label: "Scope", value: "Every open terminal, script, and helm invocation"},
+      {label: "Implicit mutators", value: "kind create, minikube start, aws eks update-kubeconfig"},
+      {label: "Risk", value: "Another shell's delete/apply can hit the newly active cluster"},
+      {label: "Apollo guard", value: "Stage scripts refuse contexts other than kind-apollo11 / -dev"}
+    ],
+    verdict: "Convenient for interactive work, dangerous alongside concurrent shells."
+  }}
+  right={{
+    title: "--context or KUBECONFIG",
+    badge: "Isolated targeting",
+    tone: "data",
+    summary: "Targets one cluster for a single command or a single shell session without touching ~/.kube/config.",
+    points: [
+      {label: "--context flag", value: "Overrides current-context for one kubectl/helm/k9s invocation"},
+      {label: "export KUBECONFIG", value: "Isolates a terminal or script to its own file (Stage 10 pattern)"},
+      {label: "Side effect", value: "Zero — other terminals keep their active cluster unchanged"},
+      {label: "Best practice", value: "Always pass --context on destructive commands"}
+    ],
+    verdict: "Safest default for scripts, multi-cluster terminals, and destructive actions."
+  }}
+/>
+
 | Mechanism | What it does | What it does NOT do |
 |---|---|---|
 | `context.namespace` | Sets a client-side default `-n` flag for `kubectl` | Does **not** enforce namespace isolation—any user with cluster-wide RBAC can still pass `-n kube-system` |

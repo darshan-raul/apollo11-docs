@@ -7,6 +7,10 @@
   outline: none;
 }
 
+.wrapper:focus-visible {
+  border-color: var(--apollo-accent);
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;

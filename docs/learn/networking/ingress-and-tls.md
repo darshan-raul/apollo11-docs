@@ -21,17 +21,17 @@ With `NodePort`, every service needed its own port (`30080`–`30084`) and spoke
 <FlowStepper
   title="Ingress Control + Data Path via Traefik v3.1"
   subtitle="Traefik watches Ingress objects in Kubernetes, reads SNI during TLS ClientHello at :30443, and forwards plain HTTP directly to ready Pod IPs."
-  viewBox="0 0 760 220"
+  viewBox="0 0 880 250"
   nodes={[
-    {id: "client", label: "Client Browser", sublabel: "SNI + Host: flight.apollo.local", x: 100, y: 115, width: 160, height: 64, tone: "edge"},
-    {id: "traefik", label: "Traefik v3.1 Pod", sublabel: "control-plane DaemonSet :30443", x: 380, y: 115, width: 175, height: 68, tone: "control"},
-    {id: "ing", label: "Ingress: flight", sublabel: "ingressClassName: traefik", x: 380, y: 35, width: 175, height: 50, tone: "data"},
-    {id: "pod", label: "flight Pod", sublabel: "EndpointSlice IP :8081", x: 650, y: 115, width: 155, height: 64, tone: "workload"},
+    {id: "client", label: "Client Browser", sublabel: "SNI: flight.apollo.local", x: 30, y: 150, width: 175, height: 64, tone: "edge"},
+    {id: "traefik", label: "Traefik v3.1 Pod", sublabel: "control-plane DaemonSet :30443", x: 350, y: 150, width: 185, height: 66, tone: "control"},
+    {id: "ing", label: "Ingress: flight", sublabel: "ingressClassName: traefik", x: 350, y: 20, width: 185, height: 54, tone: "data"},
+    {id: "pod", label: "flight Pod", sublabel: "EndpointSlice :8081", x: 665, y: 150, width: 175, height: 64, tone: "workload"},
   ]}
   edges={[
-    {id: "e-https", from: "client", to: "traefik", label: "HTTPS :30443 (TLS terminates)", tone: "edge"},
-    {id: "e-watch", from: "traefik", to: "ing", label: "Watches API rules", dashed: true, tone: "data"},
-    {id: "e-http", from: "traefik", to: "pod", label: "Plain HTTP via EndpointSlice", tone: "workload"},
+    {id: "e-https", from: "client", to: "traefik", label: "HTTPS :30443 (TLS)", tone: "edge"},
+    {id: "e-watch", from: "traefik", to: "ing", label: "Watches rules", dashed: true, tone: "data"},
+    {id: "e-http", from: "traefik", to: "pod", label: "HTTP via Endpoint", tone: "workload"},
   ]}
   steps={[
     {
@@ -60,6 +60,37 @@ With `NodePort`, every service needed its own port (`30080`–`30084`) and spoke
 
 **Why SNI exists:** The TLS handshake completes **before** any HTTP request—including the `Host:` header—is ever sent, because HTTP headers are encrypted inside the TLS tunnel. To let one shared `IP:443` listener present the right certificate (`identity.apollo.local` vs. `flight.apollo.local`), the client sends the target hostname in plaintext inside the TLS **`ClientHello` SNI (Server Name Indication)** extension before decryption begins.
 
+<ComparisonView
+  title="Edge TLS Patterns: TLS Termination vs. TLS Passthrough"
+  subtitle="Both inspect plaintext SNI in TLS ClientHello, but they differ on where the private key lives and whether the proxy can read HTTP headers."
+  left={{
+    title: "TLS Termination",
+    badge: "Apollo Stages 2–7",
+    tone: "control",
+    summary: "Edge proxy decrypts HTTPS using apollo-tls-secret and forwards plain HTTP to backend Pods.",
+    points: [
+      {label: "Private key location", value: "On the edge proxy (Ingress or Gateway)"},
+      {label: "HTTP inspection", value: "Yes — can route by path, rewrite headers, or redirect"},
+      {label: "Backend traffic", value: "Plain HTTP over the internal Pod network"},
+      {label: "Cert management", value: "Centralized in one edge Secret (Gateway API)"}
+    ],
+    verdict: "Default pattern for HTTP routing, path rewrites, and centralized certs."
+  }}
+  right={{
+    title: "TLS Passthrough",
+    badge: "End-to-end encrypted",
+    tone: "data",
+    summary: "Edge proxy reads only SNI and forwards encrypted TCP bytes untouched to the backend Pod.",
+    points: [
+      {label: "Private key location", value: "Inside the backend application Pod"},
+      {label: "HTTP inspection", value: "No — HTTP headers remain encrypted across the proxy"},
+      {label: "Backend traffic", value: "Encrypted TLS straight to the Pod"},
+      {label: "Gateway API object", value: "tls.mode: Passthrough paired with TLSRoute"}
+    ],
+    verdict: "Use when compliance forbids edge decryption or requires end-to-end mTLS."
+  }}
+/>
+
 | TLS pattern | How the edge proxy handles `ClientHello` & traffic | Used in |
 |---|---|---|
 | **TLS Termination** (`Gateway` `tls.mode: Terminate` / `Ingress.spec.tls`) | Reads SNI to pick the edge certificate (`apollo-tls-secret`), decrypts TLS at the proxy, inspects HTTP `Host`/paths, and forwards plain HTTP to backend Pods. | Apollo Stages 2–7 (Traefik Ingress & Envoy Gateway) |
@@ -78,7 +109,7 @@ kubectl describe ingress flight -n apollo-airlines-apps
 kubectl logs -n kube-system -l app=traefik --tail=30
 ```
 
-Now hit the **same port (`30080`)** with different `Host` headers, extract the self-signed certificate from `apollo-tls-secret` to inspect its SANs and expiry, and verify HTTPS with `--cacert` on `30443` *(HTTPS tests switch from `-H "Host:"` to `--resolve` because `-H "Host:"` only sets the HTTP header and does not send the TLS SNI hostname or verify the certificate SAN)*:
+Now hit the **same port (`30080`)** with different `Host` headers, extract the self-signed certificate from `apollo-tls-secret` to inspect its SANs and expiry, and verify HTTPS with `--cacert` on `30443` *(CLI flags: `-s -o /dev/null -w '%{http_code}\n'` silences output, discards the body, and prints only the HTTP status code; `--resolve <host>:<port>:<ip>` maps the hostname to `127.0.0.1` without editing `/etc/hosts` so `curl` sends the TLS SNI hostname and verifies the certificate SAN)*:
 
 ```bash
 for h in identity flight booking search nonexistent; do
@@ -106,7 +137,7 @@ Traefik returns `503` for an empty backend only when started with `--providers.k
 
 ### See SNI pick the certificate
 
-`curl` hides the handshake. `openssl s_client` shows which certificate the proxy presents for a given SNI name:
+`curl` hides the handshake. `openssl s_client` shows which certificate the proxy presents for a given SNI name *(`-connect` opens the TCP socket, `-servername` injects the TLS SNI extension, and `</dev/null` closes stdin immediately so `s_client` exits after printing the handshake)*:
 
 ```bash
 openssl s_client -connect 127.0.0.1:30443 -servername identity.apollo.local </dev/null 2>/dev/null \

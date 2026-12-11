@@ -193,6 +193,8 @@ kubectl get cronjob tick                                     # SUSPEND True; no 
 
 Predict "new ReplicaSet: yes or no" before each step, then check with `kubectl get rs -l app=web`.
 
+*(Note: Task 2 used the floating minor tag `nginx:1.27-alpine`, while Task 4 pins the exact patch tag `nginx:1.27.3-alpine` to trigger an observable image change and rollout revision.)*
+
 ```bash
 kubectl annotate deploy/web kubernetes.io/change-cause="v1 baseline" --overwrite
 kubectl scale deploy/web --replicas=3                                   # rollout? no
@@ -290,6 +292,37 @@ kubectl replace --force -f job.yaml               # deletes and recreates the Jo
 | A `node-debugger-…` Pod is left behind | `debug node/` creates it in the current namespace and it is not removed on exit | `kubectl delete pod <node-debugger-…>`, or let the namespace delete remove it |
 
 ## Task 5: Three-way merge, drift, and Server-Side Apply
+
+<ComparisonView
+  title="Client-Side Three-Way Merge vs. Server-Side Apply"
+  subtitle="How kubectl apply decides what to overwrite, delete, or reject when live objects drift from YAML."
+  left={{
+    title: "Client-Side Apply (Default)",
+    badge: "last-applied-configuration",
+    tone: "workload",
+    summary: "Compares local file, stored annotation, and live cluster state inside kubectl.",
+    points: [
+      {label: "Tracking mechanism", value: "kubectl.kubernetes.io/last-applied-configuration annotation"},
+      {label: "Removed from file", value: "Deleted from live object if present in last-applied"},
+      {label: "Unmentioned live edits", value: "Hotfix labels/annotations are silently left alone forever"},
+      {label: "Conflict detection", value: "None — overwrites fields your file owns without warning"}
+    ],
+    verdict: "Works everywhere, but silent drift accumulates outside your Git files."
+  }}
+  right={{
+    title: "Server-Side Apply (--server-side)",
+    badge: "metadata.managedFields",
+    tone: "control",
+    summary: "API server tracks field ownership per manager (used by Argo CD in Stage 5).",
+    points: [
+      {label: "Tracking mechanism", value: "metadata.managedFields per field manager"},
+      {label: "Concurrent edits", value: "Rejects with conflict error if another manager owns the field"},
+      {label: "Conflict resolution", value: "Drop field from file or take ownership via --force-conflicts"},
+      {label: "Annotation bloat", value: "No giant last-applied JSON annotation needed"}
+    ],
+    verdict: "Prevents GitOps and manual hotfixes from silently clobbering each other."
+  }}
+/>
 
 Client-side `kubectl apply` performs a **three-way merge** between:
 
@@ -440,3 +473,5 @@ In the API, yes. In running processes reading it as an `env` variable, no: envir
 </details>
 
 Related: [kubectl: zero to hero](../flight-deck/kubectl-zero-to-hero.md) · [Contexts and a second cluster](../flight-deck/contexts-and-clusters.md) · [Rollouts and rollback](../learn/workloads/rollouts-and-rollback.md) · [Ephemeral state](../learn/workloads/ephemeral-state.md)
+
+**Next:** put the 5-rung evidence ladder to work on hidden faults in [Debug broken workloads](./debugging-workloads.md).

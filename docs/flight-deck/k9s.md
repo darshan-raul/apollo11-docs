@@ -57,7 +57,7 @@ k9s --context kind-apollo11 -n apollo-airlines --readonly
  Context: kind-apollo11                                  <0> all       <d> Describe  ...
  Cluster: kind-apollo11                                  <1> apollo-airlines
  User:    kind-apollo11                                  <2> default
- K9s Rev: v0.50.x
+ K9s Rev: v0.51.x
  K8s Rev: v1.3x.x
 ┌──────────────────────── Pods(apollo-airlines)[14] ─────────────────────────┐
 │ NAME↑                     READY  STATUS     RESTARTS  IP           NODE    │

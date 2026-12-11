@@ -38,6 +38,61 @@ volumes:
 
 ## Hands-on proof: "self-heal" `booking-db` and watch all tables vanish
 
+<TimelineViz
+  title="The Stage 1 Ephemeral State Trap: Why 1/1 Running ≠ Data Survived"
+  subtitle="Step through what happens when a Deployment replaces a deleted booking-db Pod backed by emptyDir."
+  stages={[
+    {
+      id: "t1",
+      time: "1. Baseline",
+      title: "booking-db is 1/1 Running with seeded bookings table",
+      badge: "Healthy",
+      tone: "data",
+      description: "init-booking-db populated /var/lib/postgresql/data inside the current Pod's emptyDir directory. App queries work normally.",
+      metrics: [
+        {label: "Pod Status", value: "1/1 Running", percent: 100, tone: "data"},
+        {label: "Bookings Table", value: "Present", percent: 100, tone: "data"}
+      ]
+    },
+    {
+      id: "t2",
+      time: "2. Pod Deleted",
+      title: "kubectl delete pod deletes the Pod sandbox and its emptyDir",
+      badge: "Pod wiped",
+      tone: "danger",
+      description: "emptyDir is tied to the Pod's lifetime. As soon as the Pod terminates, Kubernetes deletes the temporary directory on the node.",
+      metrics: [
+        {label: "Pod Status", value: "Terminating", percent: 0, tone: "danger"},
+        {label: "emptyDir Data", value: "Deleted", percent: 0, tone: "danger"}
+      ]
+    },
+    {
+      id: "t3",
+      time: "3. Self-Healed",
+      title: "ReplicaSet creates a new Pod — Postgres boots an empty directory",
+      badge: "False green!",
+      tone: "warn",
+      description: "Deployment replaces the Pod cleanly, Postgres initializes a blank database, and pg_isready passes (1/1 Running)—yet every table and row is gone!",
+      metrics: [
+        {label: "Pod Status", value: "1/1 Running (pg_isready OK)", percent: 100, tone: "warn"},
+        {label: "Bookings Table", value: "0 relations!", percent: 0, tone: "danger"}
+      ]
+    },
+    {
+      id: "t4",
+      time: "4. Re-seed",
+      title: "Re-running init-booking-db recreates the schema (not lost rows)",
+      badge: "replace --force",
+      tone: "control",
+      description: "Because Jobs are immutable, kubectl replace --force deletes and recreates init-booking-db to restore tables—only Stage 3's StatefulSet + PVC preserves user rows.",
+      metrics: [
+        {label: "Schema Restored", value: "bookings table ready", percent: 100, tone: "data"},
+        {label: "Stage 3 Fix", value: "PVC survives Pod delete", percent: 100, tone: "control"}
+      ]
+    }
+  ]}
+/>
+
 1. **Check that `booking-db` currently has its `bookings` table:**
 
 ```bash
@@ -72,7 +127,7 @@ Did not find any relations.
 
 4. **Recover the schema so `booking` works again:**
 
-Re-run the `init-booking-db` Job (remember Jobs are immutable, so `--force` replaces it):
+Re-run the `init-booking-db` Job (remember Jobs are immutable; `kubectl replace --force` deletes and recreates the object—safe for a one-shot Job, never run `--force` on a serving Deployment):
 
 ```bash
 kubectl replace --force -f stages/stage1/k8s/jobs/init-booking-db.yaml
@@ -134,4 +189,4 @@ Deleting a Deployment (`kubectl delete deploy booking-db`) cascades via `metadat
 
 ## Where this leads
 
-Now walk through Stage 1 end-to-end—including authoring `booking`'s manifests yourself in `learner-work/stage1/` and verifying a live booking over `kubectl port-forward`—in the [Stage 1 walkthrough](../../stage-1). Then move on to [Stage 2 · Guidance](../../missions/guidance) to replace `port-forward` with real Kubernetes networking and fix `emptyDir` storage in Stage 3.
+Now walk through Stage 1 end-to-end—including authoring `booking`'s manifests yourself in `learner-work/stage1/` and verifying a live booking over `kubectl port-forward`—in the [Stage 1 walkthrough](../../stage-1). From there, practice the cluster tools in the [Flight deck](../../flight-deck/kubectl-zero-to-hero) and [Operate runbooks](../../operate/kubectl-from-blank.md) before moving on to [Stage 2 · Guidance](../../missions/guidance) (which replaces `port-forward` with real Kubernetes networking) and fixing `emptyDir` storage in Stage 3.

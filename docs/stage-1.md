@@ -50,7 +50,7 @@ Stage 1 closes both gaps, and moves the rest of what Compose did (config, secret
 | `k8s/kustomization.yaml` | Lists every file above | A single list for rendering; Kustomize proper comes in Stage 5 |
 | `scripts/apply.sh` | Builds, loads and applies in dependency order | Replaces `docker compose up` |
 | `scripts/verify.sh`, `teardown.sh` | Full 197-check verification, and clean removal | — |
-| `../../learner-work/stage1/` | `booking-lab` authoring lab (ConfigMap, Deployment, `ClusterIP` Service) and `mystery-faults.sh` hidden-fault drill | Authoring and debugging practice; `booking-lab` never replaces the live `booking` |
+| `../../learner-work/stage1/` | Authoring lab (`booking-cm.yaml`, `booking-dep.yaml`, `ClusterIP` `booking-svc.yaml`) and `check.sh`; on `main` (newer than `18c887e`), objects are named `booking-lab` / `booking-lab-config` and `mystery-faults.sh` is included | Authoring and debugging practice (see [setup](./labs/setup#the-learner-work-author-before-bootstrap-labs)) |
 
 ## Walkthrough
 
@@ -102,7 +102,7 @@ spec:
 
 ### Practice before bootstrapping (`learner-work/stage1/`)
 
-[`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) holds an authoring lab: write a ConfigMap, Deployment and `ClusterIP` Service for `booking-lab`, a second copy of booking with its own names and labels. Check the files offline now, and apply them once Step 2 has deployed the fleet. The lab README has the apply and `curl` steps.
+[`learner-work/stage1/`](https://github.com/darshan-raul/Apollo11/blob/18c887e6c2dde6f86cccc521686c636d0e3c3f34/learner-work/stage1/README.md) holds an authoring lab: write a ConfigMap, Deployment and `ClusterIP` Service from starter templates. *(Pin note: on the pinned commit `18c887e` these lab objects are named `booking`; on `Apollo11` `main` they are named `booking-lab` so applying them creates a separate copy alongside live `booking` — see [setup](./labs/setup#the-learner-work-author-before-bootstrap-labs).)* Check the files offline now, and apply them after Step 2 (`learner-work/stage1/README.md` has the apply and `curl` steps).
 
 ```bash
 kubectl explain deployment.spec.strategy
@@ -116,7 +116,7 @@ bash learner-work/stage1/check.sh
 bash learner-work/stage1/check.sh --solution   # compare against the reference solution
 ```
 
-- **Why a separate name:** applying `booking-lab` creates new objects next to the real `booking` instead of replacing it, so a mistake in your file cannot take booking down.
+- **Why `booking-lab` on `main` (vs `booking` on `18c887e`):** using a distinct name (`booking-lab`) creates new objects next to the real `booking` instead of replacing it, so a mistake in your file cannot take `booking` down. (On `18c887e`, run this exercise before Step 2 or in a scratch namespace if you don't want to overwrite live `booking`.)
 - **Why it still needs the Secret:** booking builds `DATABASE_URL` from `POSTGRES_PASSWORD`. A ConfigMap alone leaves the Pod `Running` but `0/1`, which is the readiness failure from Step 4.
 
 ### Step 2: Apply in dependency order
@@ -134,6 +134,64 @@ bash stages/stage1/scripts/apply.sh   # add --skip-build to reuse loaded images,
 4. Run the three `init-*-db` Jobs and wait for `Complete`.
 5. The six application Deployments and Services.
 6. Wait for every rollout.
+
+<FlowStepper
+  title="Stage 1 Dependency Order & Service Wiring (apply.sh → Port-Forward)"
+  subtitle="Kubernetes has no built-in cross-object depends_on; apply.sh waits at each boundary before starting the next tier."
+  viewBox="0 0 960 280"
+  nodes={[
+    {id: "cfg", label: "1. Config, Secret & SAs", sublabel: "Phase 1 · apollo-airlines", x: 30, y: 30, width: 195, height: 62, tone: "control"},
+    {id: "db", label: "2. Postgres & Redis", sublabel: "Phase 2-3 · Wait Ready", x: 315, y: 30, width: 195, height: 62, tone: "data"},
+    {id: "jobs", label: "3. 3 Init Jobs", sublabel: "Phase 4 · Wait Complete", x: 600, y: 30, width: 195, height: 62, tone: "warn"},
+    {id: "pf", label: "6. kubectl port-forward", sublabel: "127.0.0.1:3000, 8080-83", x: 30, y: 168, width: 195, height: 62, tone: "edge"},
+    {id: "svc", label: "5. ClusterIP Services", sublabel: "10 internal DNS names", x: 315, y: 168, width: 195, height: 62, tone: "edge"},
+    {id: "apps", label: "4. 6 App Deployments", sublabel: "Phase 5-6 · 2 replicas", x: 600, y: 168, width: 195, height: 62, tone: "workload"}
+  ]}
+  edges={[
+    {id: "e1", from: "cfg", to: "db", label: "Env & identity", tone: "control"},
+    {id: "e2", from: "db", to: "jobs", label: "pg_isready", tone: "data"},
+    {id: "e3", from: "jobs", to: "apps", label: "186 flights seeded", tone: "warn"},
+    {id: "e4", from: "apps", to: "svc", label: "app: <name>", tone: "workload"},
+    {id: "e5", from: "pf", to: "svc", label: "Local tunnel", dashed: true, tone: "edge"}
+  ]}
+  steps={[
+    {
+      title: "Phase 1: Namespace, ConfigMap, Secret, and 13 ServiceAccounts",
+      badge: "Foundation",
+      description: "Creates apollo-airlines and shared runtime configuration/credentials before any Pod mounts or reads them.",
+      activeNodes: ["cfg"],
+      activeEdges: ["e1"]
+    },
+    {
+      title: "Phases 2-3: Three Postgres DBs + Redis wait until Ready",
+      badge: "Data tier",
+      description: "Starts identity-db, flight-db, booking-db (emptyDir), and redis (pure RAM), waiting for rollout status before seeding.",
+      activeNodes: ["db"],
+      activeEdges: ["e2"]
+    },
+    {
+      title: "Phase 4: Three bounded init Jobs seed PostgreSQL",
+      badge: "psql ON_ERROR_STOP=1",
+      description: "Each init-*-db Job waits for pg_isready and loads schema + 186 flights across 31 days once to Complete.",
+      activeNodes: ["jobs"],
+      activeEdges: ["e3"]
+    },
+    {
+      title: "Phases 5-6: Six app Deployments roll out behind ClusterIPs",
+      badge: "Apps + DNS",
+      description: "Once databases are seeded, all 6 app Deployments (2 replicas each) start and register Ready endpoints under their ClusterIP Services.",
+      activeNodes: ["apps", "svc"],
+      activeEdges: ["e4"]
+    },
+    {
+      title: "Local access: kubectl port-forward reaches internal Services",
+      badge: "No host ports",
+      description: "Every Stage 1 Service is ClusterIP-only. Developers open temporary kubectl port-forward tunnels to 127.0.0.1:3000 and 8080-8083.",
+      activeNodes: ["pf", "svc"],
+      activeEdges: ["e5"]
+    }
+  ]}
+/>
 
 - **What happens:** the script builds six images, loads them straight into the kind nodes (no registry yet), then applies files in that order.
 - **Why the order matters:** Kubernetes itself does not do ordering. If you apply everything at once, booking starts before its database exists, fails readiness, and keeps retrying. It would get there eventually, but the Jobs could fail first. The script waits at each boundary so every step starts on solid ground.
@@ -323,6 +381,73 @@ kubectl delete job stage1-backoff-lab -n apollo-airlines
 
 ## When something looks wrong
 
+<DiagnosticTree
+  title="Stage 1 Workload Failure Triage"
+  subtitle="Pick the symptom you see to jump straight to the responsible component, first command, and fix."
+  branches={[
+    {
+      id: "svc-fail",
+      symptom: "Pods 1/1 Ready, Service fails",
+      badge: "Selector / targetPort",
+      tone: "warn",
+      owner: "Service selector or port mismatch",
+      command: "kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=<svc> -o wide",
+      lookFor: "ENDPOINTS <unset> (selector typo) or PORTS differing from the container's listening port.",
+      fix: "Align Service spec.selector with Pod labels and match spec.ports[].targetPort to containerPort."
+    },
+    {
+      id: "unready",
+      symptom: "Pod 0/1 Running",
+      badge: "Readiness probe",
+      tone: "control",
+      owner: "App /readyz dependency or startup",
+      command: "kubectl describe pod <pod> -n apollo-airlines | sed -n '/^Events:/,$p'",
+      lookFor: "Readiness probe failed (503). For booking/search, port-forward pod/<pod> 18082:8082 and curl /readyz.",
+      fix: "Read the /readyz JSON detail field to find which upstream Service (e.g. flight) or DB is down."
+    },
+    {
+      id: "img-pull",
+      symptom: "ImagePullBackOff / ErrImagePull",
+      badge: "kubelet / kind",
+      tone: "danger",
+      owner: "Missing image tag or not loaded in kind",
+      command: "kubectl describe pod <pod> -n apollo-airlines | sed -n '/^Events:/,$p'",
+      lookFor: "Failed to pull image for a tag never loaded into kind nodes (imagePullPolicy: IfNotPresent).",
+      fix: "Re-run bash stages/stage1/scripts/apply.sh (without --skip-build) or roll back the bad tag."
+    },
+    {
+      id: "crash",
+      symptom: "CrashLoopBackOff",
+      badge: "App exit / liveness",
+      tone: "danger",
+      owner: "Container process or livenessProbe",
+      command: "kubectl logs <pod> -n apollo-airlines --previous",
+      lookFor: "Startup crash, bad DB credentials, or Liveness probe failed events killing a listening process.",
+      fix: "Fix the failing env/Secret/DB connection or restore the container PORT to match the probes."
+    },
+    {
+      id: "cfg-err",
+      symptom: "CreateContainerConfigError",
+      badge: "Missing key",
+      tone: "warn",
+      owner: "ConfigMap or Secret reference",
+      command: "kubectl events -n apollo-airlines --for pod/<pod>",
+      lookFor: "Couldn't find key <KEY> in ConfigMap or Secret before container creation.",
+      fix: "Add the missing key to apollo-airlines-config / apollo-airlines-secrets (or mark optional: true)."
+    },
+    {
+      id: "job-fail",
+      symptom: "Job Failed (no flights in API)",
+      badge: "BackoffLimitExceeded",
+      tone: "danger",
+      owner: "init-*-db Job / SQL",
+      command: "kubectl logs job/init-flight-db -n apollo-airlines",
+      lookFor: "pg_isready timeout or psql ON_ERROR_STOP=1 SQL error.",
+      fix: "Ensure the target Postgres Pod is Ready, then recreate the Job with kubectl replace --force -f."
+    }
+  ]}
+/>
+
 | You see | Likely cause | First command |
 |---|---|---|
 | Pods Running, `curl` fails, no errors anywhere | Service selector or `targetPort` doesn't match the Pods | `kubectl get endpointslice -n apollo-airlines -l kubernetes.io/service-name=<svc>` |
@@ -345,7 +470,7 @@ The [troubleshooting page](./troubleshooting) has more.
 | `ClusterIP`-only Services (manual `port-forward` per service, plain HTTP) | No external door, no hostnames, no TLS | [Stage 2](./stage-2): DNS, NodePort, Ingress, Gateway API |
 | Everything in one namespace | Apps, UI and databases share one boundary | Stage 2 splits into `apollo-airlines-apps` / `-ui` |
 | Probes are basic; Pods have no resource requests | The scheduler and kubelet are guessing | [Stage 4](./stage-4): probes, requests/limits, PDBs |
-| Thirty YAML files applied by a script | Repeating values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
+| 30 resource manifests (35 YAML files) applied by a script | Repeating values; no environments; no release history | [Stage 5](./stage-5): Helm, Kustomize, Argo CD |
 | Secret is base64 in Git; no RBAC in use | Anyone with repo access has the password | Stage 8 (planned): Vault, RBAC |
 
 ## The journey so far
@@ -402,4 +527,4 @@ The kind cluster stays for Stage 2.
 - Why config and secrets are separate objects, and what a Secret does *not* protect.
 - Why booking's data disappears when its database Pod is replaced.
 
-**Next:** if you skipped it, take the [flight deck](./flight-deck/kubectl-zero-to-hero) first. Then [Stage 2: Guidance briefing](./missions/guidance) introduces how these `ClusterIP` Services connect through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.
+**Next:** if you skipped it, work through the [flight deck](./flight-deck/kubectl-zero-to-hero) and the Operate runbooks ([Write and change workloads with kubectl](./operate/kubectl-from-blank.md), [Debug broken workloads](./operate/debugging-workloads.md), [Operate with k9s and Headlamp](./operate/k9s-and-headlamp.md)). Then [Stage 2: Guidance briefing](./missions/guidance) introduces how these `ClusterIP` Services connect through cross-namespace DNS, `NodePort`, Traefik Ingress, MetalLB, and Envoy Gateway API.

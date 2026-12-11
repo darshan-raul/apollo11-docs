@@ -19,28 +19,28 @@ The biggest debugging trap in Kubernetes networking is looking for a "Service pr
 <FlowStepper
   title="Kubernetes Service: Control Path vs. Data Path"
   subtitle="Follow how EndpointSlice metadata becomes iptables DNAT rules—and why packets never hop through Service objects."
-  viewBox="0 0 900 350"
+  viewBox="0 0 880 350"
   zones={[
-    {id: "cp", label: "Control Path — Asynchronous Setup (No App Packets)", x: 16, y: 16, width: 868, height: 152, tone: "control"},
-    {id: "dp", label: "Data Path — Synchronous Kernel Forwarding", x: 16, y: 184, width: 868, height: 148, tone: "data"}
+    {id: "cp", label: "Control Path — Asynchronous Setup (No App Packets)", x: 14, y: 16, width: 840, height: 152, tone: "control"},
+    {id: "dp", label: "Data Path — Synchronous Kernel Forwarding", x: 14, y: 184, width: 840, height: 148, tone: "data"}
   ]}
   nodes={[
-    {id: "svc", label: "Service: flight", sublabel: "ClusterIP 10.96.42.17", x: 36, y: 42, width: 168, height: 52, tone: "edge"},
-    {id: "pods", label: "flight Pods (2)", sublabel: "app=flight + /readyz", x: 36, y: 104, width: 168, height: 50, tone: "workload"},
-    {id: "esc", label: "EndpointSlice Ctrl", sublabel: "Selector + Ready check", x: 262, y: 72, width: 172, height: 56, tone: "control"},
-    {id: "es", label: "EndpointSlice", sublabel: "Ready Pod IPs in etcd", x: 488, y: 72, width: 164, height: 56, tone: "data"},
-    {id: "kp", label: "kube-proxy", sublabel: "DaemonSet per node", x: 706, y: 72, width: 158, height: 56, tone: "warn"},
-    {id: "booking", label: "booking Pod", sublabel: "dst 10.96.42.17:8081", x: 44, y: 232, width: 184, height: 56, tone: "workload"},
-    {id: "ipt", label: "iptables + conntrack", sublabel: "KUBE-SERVICES -> DNAT", x: 334, y: 232, width: 204, height: 56, tone: "warn"},
-    {id: "p1", label: "flight Pod A", sublabel: "10.244.2.14:8081 (50%)", x: 660, y: 204, width: 196, height: 50, tone: "data"},
-    {id: "p2", label: "flight Pod B", sublabel: "10.244.1.12:8081 (50%)", x: 660, y: 268, width: 196, height: 50, tone: "data"}
+    {id: "svc", label: "Service: flight", sublabel: "ClusterIP 10.96.42.17", x: 30, y: 42, width: 160, height: 52, tone: "edge"},
+    {id: "pods", label: "flight Pods (2)", sublabel: "app=flight + /readyz", x: 30, y: 104, width: 160, height: 50, tone: "workload"},
+    {id: "esc", label: "EndpointSlice Ctrl", sublabel: "Selector + Ready", x: 255, y: 72, width: 165, height: 56, tone: "control"},
+    {id: "es", label: "EndpointSlice", sublabel: "Ready Pod IPs", x: 485, y: 72, width: 155, height: 56, tone: "data"},
+    {id: "kp", label: "kube-proxy", sublabel: "Node DaemonSet", x: 705, y: 72, width: 155, height: 56, tone: "warn"},
+    {id: "booking", label: "booking Pod", sublabel: "dst 10.96.42.17:8081", x: 30, y: 232, width: 175, height: 56, tone: "workload"},
+    {id: "ipt", label: "iptables + conntrack", sublabel: "KUBE-SERVICES -> DNAT", x: 330, y: 232, width: 195, height: 56, tone: "warn"},
+    {id: "p1", label: "flight Pod A", sublabel: "10.244.2.14:8081", x: 645, y: 204, width: 190, height: 50, tone: "data"},
+    {id: "p2", label: "flight Pod B", sublabel: "10.244.1.12:8081", x: 645, y: 268, width: 190, height: 50, tone: "data"}
   ]}
   edges={[
     {id: "c1", from: "svc", to: "esc", label: "selector"},
-    {id: "c2", from: "pods", to: "esc", label: "Ready=True"},
-    {id: "c3", from: "esc", to: "es", label: "writes IPs"},
+    {id: "c2", from: "pods", to: "esc", label: "Ready"},
+    {id: "c3", from: "esc", to: "es", label: "IPs"},
     {id: "c4", from: "es", to: "kp", label: "Watch"},
-    {id: "c5", from: "kp", to: "ipt", label: "programs NAT"},
+    {id: "c5", from: "kp", to: "ipt", label: "NAT rules"},
     {id: "d1", from: "booking", to: "ipt", label: "TCP SYN"},
     {id: "d2", from: "ipt", to: "p1", label: "DNAT 50%"},
     {id: "d3", from: "ipt", to: "p2", label: "DNAT 50%", dashed: true}
@@ -98,7 +98,7 @@ The biggest debugging trap in Kubernetes networking is looking for a "Service pr
 
 ## Inspect live `EndpointSlice`s and `iptables` NAT rules
 
-See the control path and data path side by side on `kind-apollo11`:
+See the control path and data path side by side on `kind-apollo11` *(in `iptables`, `-t nat` selects the NAT table, `-L KUBE-SERVICES` lists that chain, `-n` skips slow DNS reverse lookups, and `-v` shows packet/byte counters)*:
 
 ```bash
 kubectl get svc flight -n apollo-airlines-apps
@@ -169,4 +169,4 @@ Apollo's `kind` cluster runs `kube-proxy` in `iptables` mode (`O(n)` chain scan 
   ]}
 />
 
-Now run the full [Stage 2 walkthrough](../../stage-2)—including `verify-tls.sh` and the 4-scenario blind troubleshooting capstone (`fault-drill.sh`)—before moving to persistent storage in [Stage 3 · Mission Data](../../missions/mission-data).
+Now run the full [Stage 2 walkthrough](../../stage-2)—including `verify-tls.sh` and the 4-scenario blind troubleshooting capstone (`fault-drill.sh`)—then practice writing routes and breaking the edge in [Operate the edge](../../operate/ingress-and-gateway.md) and [Operate MetalLB, CoreDNS and Services](../../operate/load-balancer-dns-and-services.md) before moving to persistent storage in [Stage 3 · Mission Data](../../missions/mission-data).

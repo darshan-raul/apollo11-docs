@@ -20,6 +20,37 @@ Install commands follow Headlamp documentation, and menu labels follow recent He
 
 ## Desktop vs. in-cluster control path — and what Headlamp does NOT do
 
+<ComparisonView
+  title="Headlamp Deployment Modes: Desktop App vs. In-Cluster Helm"
+  subtitle="Both talk to kube-apiserver over HTTPS, but they differ sharply in cluster footprint, credentials, and port-forwarding."
+  left={{
+    title: "Desktop App (Recommended)",
+    badge: "Zero cluster footprint",
+    tone: "data",
+    summary: "Runs locally on your workstation and reads ~/.kube/config directly.",
+    points: [
+      {label: "API endpoint", value: "https://127.0.0.1:6443 via local kubeconfig"},
+      {label: "Context switching", value: "In-memory UI state — never edits current-context"},
+      {label: "Cluster install", value: "None; uninstalling changes nothing in any cluster"},
+      {label: "Port-forwarding", value: "Built-in port-forward button to localhost"}
+    ],
+    verdict: "Best choice for local kind labs without adding cluster-admin objects."
+  }}
+  right={{
+    title: "In-Cluster Helm Chart (v0.46.0)",
+    badge: "kube-system Pod",
+    tone: "warn",
+    summary: "Runs inside kube-system and authenticates via a TokenRequest ServiceAccount JWT.",
+    points: [
+      {label: "API endpoint", value: "https://kubernetes.default.svc inside the cluster"},
+      {label: "Default RBAC", value: "Binds headlamp SA to cluster-admin (override with view for RO)"},
+      {label: "Access method", value: "kubectl port-forward svc/headlamp 18080:80 + paste token"},
+      {label: "Cleanup required", value: "helm uninstall headlamp -n kube-system when finished"}
+    ],
+    verdict: "Great for demonstrating RBAC (headlamp vs headlamp-ro) in the UI."
+  }}
+/>
+
 | | Desktop app (recommended) | In-cluster Helm deployment |
 |---|---|---|
 | API endpoint | `https://127.0.0.1:6443` from `~/.kube/config` | `https://kubernetes.default.svc` inside `kube-system` |
@@ -265,4 +296,4 @@ Whichever `current-context` is set in `~/.kube/config` (`kind-apollo11`), becaus
 
 </details>
 
-**Next:** test yourself on hidden faults in [Debug broken workloads](../operate/debugging-workloads.md), then return to [Stage 1: Clean up](../stage-1#clean-up) and continue to [Stage 2: Guidance briefing](../missions/guidance).
+**Next:** practice authoring and mutating objects in [Write and change workloads with kubectl](../operate/kubectl-from-blank.md), test yourself on hidden faults in [Debug broken workloads](../operate/debugging-workloads.md) and [Operate with k9s and Headlamp](../operate/k9s-and-headlamp.md), then return to [Stage 1: Clean up](../stage-1#clean-up) before continuing to [Stage 2: Guidance briefing](../missions/guidance).

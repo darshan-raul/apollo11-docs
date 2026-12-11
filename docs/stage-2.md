@@ -11,7 +11,7 @@ sidebar_label: "Stage 2: Guidance (Networking)"
 - Builds on: the `kind-apollo11` cluster from [Ignition](./ignition) and the workloads from [Stage 1](./stage-1). Stage 1 must be torn down first.
 - **Namespaces change here:** `apollo-airlines-apps` (APIs, databases, Redis) and `apollo-airlines-ui` (frontend). Stage 1's `apollo-airlines` is not reused.
 - Operating the tools on your own: [Operate the edge](./operate/ingress-and-gateway.md) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md).
-- Concepts behind this stage: [Pod networks and CNI](./learn/networking/pod-network-and-cni) · [Service control and data paths](./learn/networking/service-control-and-data-paths) · [DNS and namespaces](./learn/networking/dns-and-namespaces) · [NodePort](./learn/networking/nodeport) · [Ingress and TLS](./learn/networking/ingress-and-tls) · [MetalLB LoadBalancer](./learn/networking/metallb-and-loadbalancer) · [Gateway API](./learn/networking/gateway-api)
+- Concepts behind this stage: [DNS and namespaces](./learn/networking/dns-and-namespaces) · [NodePort](./learn/networking/nodeport) · [Ingress and TLS](./learn/networking/ingress-and-tls) · [MetalLB LoadBalancer](./learn/networking/metallb-and-loadbalancer) · [Gateway API](./learn/networking/gateway-api) · [Pod networks and CNI](./learn/networking/pod-network-and-cni) · [Service control and data paths](./learn/networking/service-control-and-data-paths)
 :::
 
 ## Where we left off
@@ -61,6 +61,73 @@ There is no top-level `kustomization.yaml` in this stage. `apply.sh` is the list
 ## Walkthrough
 
 The five substages are a ladder. Each one is applied with the same script, and each replaces the edge of the one before:
+
+<TimelineViz
+  title="Stage 2 Progressive Access Ladder (Substages 1 to 5)"
+  subtitle="Each step solves the exact wall hit by the previous layer—culminating in Envoy Gateway + MetalLB carried into Stages 3–7."
+  stages={[
+    {
+      id: "s1",
+      time: "Substage 1",
+      title: "Internal DNS across apollo-airlines-apps & -ui",
+      badge: "ClusterIP + CoreDNS",
+      tone: "control",
+      description: "Splits UI from backends and proves <svc>.<namespace> CoreDNS resolution—still trapped inside the cluster without port-forward.",
+      metrics: [
+        {label: "External Access", value: "None (port-forward only)", percent: 20, tone: "warn"},
+        {label: "TLS & Hostnames", value: "None", percent: 0, tone: "warn"}
+      ]
+    },
+    {
+      id: "s2",
+      time: "Substage 2",
+      title: "NodePort exposes 30080–30084 on every node",
+      badge: "Layer 4 only",
+      tone: "warn",
+      description: "Opens one port per Service via kind extraPortMappings—hits a wall because adding a 6th port recreates the cluster and L4 lacks TLS/hostnames.",
+      metrics: [
+        {label: "External Access", value: "localhost:30080–30084", percent: 45, tone: "warn"},
+        {label: "L7 Routing / TLS", value: "None", percent: 0, tone: "danger"}
+      ]
+    },
+    {
+      id: "s3",
+      time: "Substage 3",
+      title: "Traefik v3 Ingress + TLS routes by Host header",
+      badge: "First shared L7 door",
+      tone: "edge",
+      description: "Replaces 5 NodePorts with one proxy on 30080/30443 terminating *.apollo.local TLS—still awkward high ports and single-object Ingress limits.",
+      metrics: [
+        {label: "Host Routing + TLS", value: "*.apollo.local:30443", percent: 70, tone: "edge"},
+        {label: "Status & Ownership", value: "Ingress (mixed/minimal)", percent: 40, tone: "warn"}
+      ]
+    },
+    {
+      id: "s4",
+      time: "Substage 4",
+      title: "MetalLB L2 assigns real 172.18.0.50 VIP on :80/:443",
+      badge: "type: LoadBalancer",
+      tone: "workload",
+      description: "Fulfills type: LoadBalancer on kind via L2 ARP speaker election so clients hit standard ports :80/:443—Ingress API still lacks split roles.",
+      metrics: [
+        {label: "External IP", value: "172.18.0.50 (:80 / :443)", percent: 90, tone: "workload"},
+        {label: "Route Split & Status", value: "Ingress limits remain", percent: 50, tone: "warn"}
+      ]
+    },
+    {
+      id: "s5",
+      time: "Substage 5",
+      title: "Envoy Gateway v1.5.0: Gateway + 8 HTTPRoutes + ReferenceGrant",
+      badge: "Canonical (Stages 3–7)",
+      tone: "data",
+      description: "Splits platform Gateway from app HTTPRoutes, uses one apollo-tls-secret, grants cross-ns routing via ReferenceGrant, and reports per-hop status.",
+      metrics: [
+        {label: "Verify Suite", value: "68 / 68 checks", percent: 100, tone: "data"},
+        {label: "Role Split & Status", value: "Programmed + ResolvedRefs", percent: 100, tone: "data"}
+      ]
+    }
+  ]}
+/>
 
 | Substage | Adds | The wall it hits |
 |---|---|---|
@@ -447,11 +514,90 @@ bash stages/stage2/scripts/fault-drill.sh --verify --context kind-apollo11
 bash stages/stage2/scripts/fault-drill.sh --restore --context kind-apollo11
 ```
 
-`--list` prints the four drill IDs. Run `--inject` before reading them: the drill is only useful if you do not know which fault you got. The script prints the observed symptom; work out the broken object from status, events and the Envoy access log. Unguided practice beyond these four faults (listener restrictions, CoreDNS outage, MetalLB subnet mismatch, wrong certificate content, canary routing) is in [Operate the edge](./operate/ingress-and-gateway.md#break-and-fix) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md#break-and-fix).
+`--list` prints the four drill IDs. Run `--inject` before reading them: the drill is only useful if you do not know which fault you got. The script prints the observed symptom; work out the broken object from status, events and the Envoy access log.
+
+*(Authoring note: Stage 2 has no `learner-work/stage2/` folder—hands-on YAML authoring for `Ingress`, `HTTPRoute`, TLS listeners, and `Service` objects lives in [Operate the edge](./operate/ingress-and-gateway.md) Tasks 1, 4, 6, 9 and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md) Task 8, alongside unguided Break-and-Fix challenges.)*
 
 ## When something looks wrong
 
 Work along the request path: name → Service → endpoints → edge address → proxy → route → backend.
+
+<DiagnosticTree
+  title="Stage 2 Networking & Edge Failure Triage"
+  subtitle="Select the symptom you observe to pinpoint the responsible component, first command, and fix."
+  branches={[
+    {
+      id: "nxdomain",
+      symptom: "Cross-namespace NXDOMAIN",
+      badge: "CoreDNS search",
+      tone: "warn",
+      owner: "Missing .<namespace> suffix",
+      command: "kubectl exec -n apollo-airlines-ui curl-client -- nslookup identity.apollo-airlines-apps",
+      lookFor: "Bare 'identity' expands in caller's own namespace (identity.apollo-airlines-ui.svc.cluster.local).",
+      fix: "Use <service>.<namespace> (or full FQDN) when calling across namespaces."
+    },
+    {
+      id: "lb-pending",
+      symptom: "EXTERNAL-IP <pending>",
+      badge: "MetalLB IPAM",
+      tone: "warn",
+      owner: "MetalLB controller / IPAddressPool",
+      command: "kubectl describe svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway",
+      lookFor: "AllocationFailed event (missing/exhausted apollo-pool or controller Pod not Ready).",
+      fix: "Apply stages/stage2/k8s/substages/04-metallb/01-ip-pool.yaml or widen the IP range."
+    },
+    {
+      id: "ip-timeout",
+      symptom: "Assigned IP times out",
+      badge: "L2 ARP / Desktop",
+      tone: "danger",
+      owner: "L2Advertisement or Docker Desktop routing",
+      command: "kubectl get l2advertisement -n metallb-system && docker exec apollo11-control-plane curl -s -H 'Host: identity.apollo.local' http://172.18.0.50/healthz",
+      lookFor: "Missing L2Advertisement, pool outside Docker kind subnet, or macOS/Windows host unable to route to kind bridge.",
+      fix: "Restore 01-ip-pool.yaml; on Docker Desktop use port-forward 18443:443 or curl from apollo11-control-plane."
+    },
+    {
+      id: "traefik-404",
+      symptom: "404 from Traefik (Substage 3)",
+      badge: "No rule or empty svc",
+      tone: "control",
+      owner: "Ingress rule, class, or EndpointSlice",
+      command: "kubectl get ingress -A && kubectl get endpointslices -n apollo-airlines-apps",
+      lookFor: "Wrong Host/ingressClassName, OR empty EndpointSlice (Traefik allowEmptyServices=false returns 404).",
+      fix: "Match ingressClassName: traefik and ensure backend Pods are 1/1 Ready."
+    },
+    {
+      id: "envoy-codes",
+      symptom: "Envoy 404 / 500 / 503",
+      badge: "NR vs Ref vs UH",
+      tone: "danger",
+      owner: "HTTPRoute, ReferenceGrant, or Endpoints",
+      command: "kubectl logs -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway -c envoy --tail=30",
+      lookFor: "404 (NR: no route matched), 500 (ResolvedRefs=False: wrong port or missing ReferenceGrant), 503 (UH: zero Ready endpoints).",
+      fix: "Check HTTPRoute conditions for 404/500, and check EndpointSlice + Pod readiness for 503."
+    },
+    {
+      id: "route-status",
+      symptom: "HTTPRoute empty or Accepted=False",
+      badge: "parentRefs / listener",
+      tone: "control",
+      owner: "HTTPRoute parentRefs or Gateway allowedRoutes",
+      command: "kubectl get httproute -A -o yaml | grep -A8 'status:'",
+      lookFor: "Empty status = parentRefs typo/missing namespace; Accepted=False = NotAllowedByListeners or NoMatchingListenerHostname.",
+      fix: "Fix parentRefs (include namespace if cross-ns) or update Gateway listener allowedRoutes/hostname."
+    },
+    {
+      id: "tls-exit60",
+      symptom: "curl --cacert fails (exit 60)",
+      badge: "TLS SAN / stale CA",
+      tone: "warn",
+      owner: "Certificate SAN or stale /tmp/apollo-ca.crt",
+      command: "openssl s_client -connect $GW:443 -servername identity.apollo.local </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName",
+      lookFor: "Stale /tmp/apollo-ca.crt after --rotate, missing apollo-tls-secret (TRAEFIK DEFAULT CERT), or SAN mismatch.",
+      fix: "Re-extract tls.crt from apollo-tls-secret or re-run generate-certs.sh."
+    }
+  ]}
+/>
 
 | You see | Likely cause | First command |
 |---|---|---|
@@ -525,4 +671,4 @@ The kind cluster stays. Stage 3 installs its own copy of the same MetalLB + Envo
 - Why Gateway API splits the edge into GatewayClass, Gateway and HTTPRoute, and which object to fix for `Accepted=False` vs `ResolvedRefs=False`.
 - What `curl -k` does not prove.
 
-**Next:** [Stage 3: Mission Data briefing](./missions/mission-data) keeps this edge and gives the databases storage that outlives their Pods.
+**Next:** build your own routes and break the edge deliberately in [Operate the edge](./operate/ingress-and-gateway.md) and [Operate MetalLB, CoreDNS and Services](./operate/load-balancer-dns-and-services.md), then continue to [Stage 3: Mission Data briefing](./missions/mission-data) to replace `emptyDir` with durable storage.

@@ -11,6 +11,37 @@ See also the shared upstream reference [`docs/local-https.md`](https://github.co
 
 ## Choose the route from your host
 
+<ComparisonView
+  title="Local Access Routes: Native Linux vs. Docker Desktop"
+  subtitle="Docker Desktop runs kind inside a VM so the MetalLB L2 bridge (172.18.0.x) is not directly routable from macOS or Windows hosts."
+  left={{
+    title: "Native Linux (Docker Engine)",
+    badge: "Direct MetalLB L2 IP",
+    tone: "data",
+    summary: "Your host shares the Docker bridge directly, so MetalLB's 172.18.0.50 VIP answers from curl and browsers.",
+    points: [
+      {label: "Gateway IP reachability", value: "Directly routable from host (172.18.0.50)"},
+      {label: "CLI verification", value: "curl --cacert /tmp/apollo-ca.crt --resolve ...:443:$GW"},
+      {label: "Browser path", value: "/etc/hosts entry + import $CA_FILE into browser trust"},
+      {label: "Script support", value: "verify-tls.sh runs directly from host"}
+    ],
+    verdict: "Tests both MetalLB L2 ARP reachability and Envoy Gateway HTTPS end-to-end."
+  }}
+  right={{
+    title: "macOS / Windows (Docker Desktop)",
+    badge: "kubectl port-forward 18443:443",
+    tone: "warn",
+    summary: "kind nodes live inside the Docker Desktop VM; tunnel to Envoy via port-forward or exec into a node.",
+    points: [
+      {label: "Gateway IP reachability", value: "Not routable from host (use docker exec apollo11-control-plane curl)"},
+      {label: "CLI verification", value: "port-forward svc/$ENVOY_SERVICE 18443:443 + --resolve ...:18443:127.0.0.1"},
+      {label: "Browser path", value: "Unverified course path (or cloud-provider-kind / sudo 443:443)"},
+      {label: "What it proves", value: "Envoy TLS termination, SANs, and HTTPRoutes (not L2 ARP)"}
+    ],
+    verdict: "Use the 18443:443 port-forward curl route as your primary verified HTTPS workflow."
+  }}
+/>
+
 | Host | Gateway access | Passenger browser |
 |---|---|---|
 | Native Linux with Docker Engine | MetalLB L2 IP (`172.18.0.50-100`, typically `172.18.0.50`), directly routable from host | `/etc/hosts` mapping and local certificate trust, below |

@@ -55,13 +55,13 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
           badge: "Job",
           sublabel: "psql ON_ERROR_STOP · 186 flights",
           tone: "edge",
-          connectsTo: ["infra"],
+          connectsTo: ["postgres"],
           detail: "Runs PostgreSQL schema creation and seeding once to completion (backoffLimit bounded) instead of looping inside a Deployment."
         }
       ]
     },
     {
-      id: "apps",
+      id: "apps-zone",
       title: "Application Tier",
       subtitle: "6 Deployments + 6 ClusterIPs",
       tone: "worker",
@@ -72,24 +72,32 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
           badge: "2 replicas",
           sublabel: "identity · flight · booking · search · notification · frontend",
           tone: "workload",
-          connectsTo: ["infra"],
+          connectsTo: ["postgres", "redis"],
           detail: "Each runs under a Deployment + ReplicaSet and exposes an internal ClusterIP Service. Local inspection uses kubectl port-forward (127.0.0.1:3000, 8080–8083)."
         }
       ]
     },
     {
-      id: "infra",
+      id: "infra-zone",
       title: "Data Tier (Ephemeral in Stage 1)",
       subtitle: "4 Deployments + 4 ClusterIPs",
       tone: "data",
       items: [
         {
-          id: "infra",
-          name: "3 PostgreSQL + Redis",
+          id: "postgres",
+          name: "3 PostgreSQL DBs",
           badge: "emptyDir",
-          sublabel: "identity-db · flight-db · booking-db · redis",
+          sublabel: "identity-db · flight-db · booking-db",
           tone: "data",
-          detail: "Reached over internal Service DNS (booking-db:5432), but still backed by emptyDir—deleting a DB Pod wipes post-seed bookings until Stage 3."
+          detail: "Reached over internal Service DNS (booking-db:5432), but backed by emptyDir—deleting a DB Pod wipes all tables until Stage 3."
+        },
+        {
+          id: "redis",
+          name: "Redis Cache",
+          badge: "Pure RAM",
+          sublabel: "redis (zero volumes)",
+          tone: "warn",
+          detail: "Runs with no volume at all—loses keys on either an in-Pod container crash or Pod deletion."
         }
       ]
     }
@@ -100,6 +108,7 @@ Stage 1 moves all 10 Apollo components onto Kubernetes inside a single namespace
 
 | Object kind | Count | Purpose in Apollo Airlines |
 |---|---|---|
+| **`Namespace`** | 1 | `apollo-airlines` — naming, DNS, and teardown boundary for all 41 workload/config objects |
 | **`Deployment`** | 10 | Self-healing replica management for all 6 apps and 4 infra components (with rolling updates & rollbacks) |
 | **`Service` (`ClusterIP`)** | 10 | Stable internal virtual IP and DNS name that tracks only ready Pod endpoints |
 | **`ConfigMap` & `Secret`** | 5 | Non-sensitive ports/URLs (`ConfigMap`), DB/JWT credentials (`Secret`), and SQL init scripts |
@@ -138,7 +147,7 @@ Run the [Stage 1 walkthrough](../stage-1) from `Apollo11/stages/stage1`.
 />
 
 In this module you will:
-- **Author and deploy:** write `booking-lab`'s ConfigMap, Deployment and `ClusterIP` Service from starter templates in `Apollo11/learner-work/stage1/`, validate them with `bash learner-work/stage1/check.sh`, then apply them next to the live `booking` and prove `/readyz` returns `200`.
+- **Author and deploy:** write `booking-lab`'s ConfigMap, Deployment and `ClusterIP` Service from starter templates in `Apollo11/learner-work/stage1/` (named `booking` at the pinned commit `18c887e`, and renamed to `booking-lab` on `main` alongside `mystery-faults.sh` — see [The `learner-work` labs](../labs/setup#the-learner-work-author-before-bootstrap-labs)), validate them with `bash learner-work/stage1/check.sh`, then apply them and prove `/readyz` returns `200`.
 - **Build & deploy** all 30 resource manifests (35 YAML files including `kustomization.yaml`; 42 resources) with `stages/stage1/scripts/apply.sh`.
 - **Inspect, break & recover** live endpoints, ConfigMap reloads, tokenless ServiceAccounts, bounded Jobs, rollouts, and `emptyDir` data loss, then confirm with `scripts/verify.sh` (197 checks).
 

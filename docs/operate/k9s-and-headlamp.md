@@ -15,7 +15,7 @@ The [k9s](../flight-deck/k9s.md) and [Headlamp](../flight-deck/headlamp.md) tuto
 - Diagnose a hidden fault from `mystery-faults.sh` using only k9s, then only Headlamp.
 
 :::caution[Unverified]
-k9s key bindings follow the v0.50 series and Headlamp labels follow recent desktop releases. Neither was captured from a live screen. If a key or menu differs, press `?` in k9s or use Headlamp's search box. The `kubectl` confirmation commands are the source of truth.
+k9s key bindings follow the v0.50/v0.51 series and Headlamp labels follow recent desktop releases. Neither was captured from a live screen. If a key or menu differs, press `?` in k9s or use Headlamp's search box. The `kubectl` confirmation commands are the source of truth.
 :::
 
 ## Before you start
@@ -81,6 +81,8 @@ Open `kind-apollo11-sandbox` in the desktop app's cluster selector and set the n
 
 ## Task 3: Diagnose a hidden fault with only the UI
 
+*(Pin note: `learner-work/stage1/mystery-faults.sh` is newer than the pinned commit `18c887e` and lives on `Apollo11` `main` — see [setup](../labs/setup#the-learner-work-author-before-bootstrap-labs). If your checkout lacks `mystery-faults.sh`, use the manual injection fallback under [Debug broken workloads, Task 4](./debugging-workloads.md#fault-drill-hints-and-multi-tool-solutions).)*
+
 On `kind-apollo11` with Stage 1 running:
 
 ```bash
@@ -125,3 +127,5 @@ No. `--readonly` only disables k9s keystrokes. `kubectl` with the same kubeconfi
 
 k9s `:svc` + `d` (or Headlamp's Service page). Compare `TargetPort` with the Pod's container port. The Map and Pod views look healthy for this fault, because the Pods are fine.
 </details>
+
+**Next:** return to [Stage 1: Clean up](../stage-1#clean-up) to run `verify.sh` and `teardown.sh`, then continue to [Stage 2: Guidance briefing](../missions/guidance).

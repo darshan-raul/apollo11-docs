@@ -43,11 +43,68 @@ Where you run a test decides what it proves:
 
 Inside `netshoot`, useful checks include `dig +search +short booking.apollo-airlines-apps`, `nc -zv booking.apollo-airlines-apps 8082`, `curl -sv http://booking.apollo-airlines-apps:8082/readyz`, and `tcpdump -ni eth0 port 53 -c 20`. Note that `curl-client` runs `sleep 3600` under `restartPolicy: Always`, so `RESTARTS` climbing hourly is expected; ephemeral `kubectl debug` containers disappear only when the Pod is replaced (`kubectl rollout restart`).
 
+<DiagnosticTree
+  title="Under-the-Edge Failure Triage: MetalLB, CoreDNS, and kube-proxy"
+  subtitle="Distinguish IP allocation from L2 ARP, NXDOMAIN from CoreDNS timeouts, and kube-proxy REJECT from network drops."
+  branches={[
+    {
+      id: "arp-fail",
+      symptom: "Assigned IP times out",
+      badge: "Missing L2Advertisement",
+      tone: "danger",
+      owner: "MetalLB speaker / L2Advertisement",
+      command: "kubectl get l2advertisement -n metallb-system && docker exec apollo11-control-plane ip neigh show to $GW",
+      lookFor: "EXTERNAL-IP is set, yet ip neigh shows FAILED/INCOMPLETE because no L2Advertisement covers apollo-pool (or pool is outside 172.18.0.0/16).",
+      fix: "Apply 04-metallb/01-ip-pool.yaml (and verify docker network inspect kind subnet matches)."
+    },
+    {
+      id: "pool-empty",
+      symptom: "EXTERNAL-IP <pending>",
+      badge: "AllocationFailed",
+      tone: "warn",
+      owner: "MetalLB controller / IPAddressPool",
+      command: "kubectl describe svc <svc> -n <ns> | tail -n 8",
+      lookFor: "AllocationFailed event: no available IPs in pool, requested IP outside pool, or MetalLB controller not Running.",
+      fix: "Expand IPAddressPool addresses or fix the metallb.universe.tf/loadBalancerIPs annotation."
+    },
+    {
+      id: "gw-unprog",
+      symptom: "Gateway Programmed=False",
+      badge: "AddressNotAssigned",
+      tone: "warn",
+      owner: "Envoy proxy LoadBalancer Service",
+      command: "kubectl get gateway apollo-gateway -n apollo-airlines-apps -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{\"\\n\"}{end}'",
+      lookFor: "Accepted=True alongside Programmed=False (AddressNotAssigned) while Envoy's Service is <pending>.",
+      fix: "Restore IPAddressPool so MetalLB allocates an IP to the Envoy Service."
+    },
+    {
+      id: "dns-fail",
+      symptom: "DNS NXDOMAIN vs. Timed Out",
+      badge: "Name vs. CoreDNS",
+      tone: "control",
+      owner: "Query name vs. kube-dns / CoreDNS",
+      command: "kubectl get pods,endpointslice -n kube-system -l k8s-app=kube-dns",
+      lookFor: "NXDOMAIN = CoreDNS answered and the name/namespace is wrong; 'connection timed out' = CoreDNS Pods down or kube-dns has <unset> endpoints.",
+      fix: "Add .<namespace> for NXDOMAIN, or restore coredns replicas / fix Corefile syntax for timeouts."
+    },
+    {
+      id: "kp-reject",
+      symptom: "Instant Connection Refused (exit 7)",
+      badge: "kube-proxy REJECT",
+      tone: "edge",
+      owner: "Empty EndpointSlice (iptables REJECT)",
+      command: "kubectl get endpointslice -n apollo-airlines-apps -l kubernetes.io/service-name=<svc>",
+      lookFor: "kube-proxy writes a fast REJECT rule (--reject-with icmp-port-unreachable) when a Service has zero Ready endpoints.",
+      fix: "Fix the Service selector or restore backend Pods to 1/1 Ready."
+    }
+  ]}
+/>
+
 ## Task 1: IP assigned, but unreachable (missing `L2Advertisement`)
 
 MetalLB has two separate jobs. The **controller** writes an IP from `IPAddressPool/apollo-pool` into the Service status. The **speaker** answers ARP for that IP, but only for pools listed in an `L2Advertisement` (`apollo-l2` in `04-metallb/01-ip-pool.yaml`).
 
-1. Remove the announcement only:
+1. Remove the announcement only *(here `ip neigh flush` clears the node's cached ARP MAC entry so `curl` must re-resolve `$GW` over L2, and `ip neigh show` confirms whether ARP succeeded or failed)*:
    ```bash
    kubectl delete l2advertisement apollo-l2 -n metallb-system
    kubectl -n envoy-gateway-system get svc "$ENVOY_SVC"
@@ -230,8 +287,9 @@ kind runs CoreDNS as `deploy/coredns` in `kube-system` (2 replicas) behind `svc/
 2. Watch the real search walk produced by `ndots:5`:
    ```bash
    kubectl logs -n kube-system -l k8s-app=kube-dns -f --max-log-requests=2 &
+   LOG_PID=$!
    $D dig +search +short example.com
-   kill %1
+   kill "$LOG_PID"
    ```
    ```text
    [INFO] ... "A IN example.com.apollo-airlines-ui.svc.cluster.local. udp ..." NXDOMAIN ...
@@ -328,7 +386,7 @@ host exit=7
 
 ## Break and fix
 
-1. **C6 · Assigned IP, unreachable edge.** Change `IPAddressPool/apollo-pool` in `metallb-system` to `10.99.0.50-10.99.0.60`, then delete the Envoy proxy Service (`kubectl delete svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway`; the controller recreates it). Explain why the Gateway receives an IP and reports no error yet nothing answers on it.
+1. **C8 · Assigned IP, unreachable edge.** Change `IPAddressPool/apollo-pool` in `metallb-system` to `10.99.0.50-10.99.0.60`, then delete the Envoy proxy Service (`kubectl delete svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=apollo-gateway`; the controller recreates it). Explain why the Gateway receives an IP and reports no error yet nothing answers on it.
 
 <details>
 <summary>How to check / solution</summary>
@@ -376,3 +434,5 @@ Not necessarily. On Docker Desktop the `kind` bridge lives inside a Linux VM tha
 </details>
 
 Previous: [Operate the edge: Ingress, Gateway routes and TLS](./ingress-and-gateway).
+
+**Next:** return to [Stage 2: Clean up](../stage-2#clean-up) to verify and tear down Stage 2, then continue to [Stage 3: Mission Data briefing](../missions/mission-data).

@@ -371,6 +371,59 @@ Add those lines to `~/.bashrc`. Tab now completes verbs, types, **and live objec
 
 The evidence ladder from Ignition, using only what this page covered:
 
+<LayerStack
+  title="The 5-Rung Evidence Ladder for Debugging Workloads"
+  subtitle="Climb from top to bottom and stop at the first rung that explains the failure—never skip Rung 5 after applying a fix."
+  direction="top-down"
+  layers={[
+    {
+      id: "r1",
+      name: "1. Snapshot (Status & Placement)",
+      badge: "get -o wide",
+      sublabel: "kubectl get deploy,rs,pods,svc -l app=booking -o wide",
+      tone: "control",
+      items: ["READY count", "STATUS / Phase", "RESTARTS", "NODE"],
+      detail: "Tells you immediately which object is short, whether a Pod is Pending (<none> node), failing to pull an image, or missing endpoints."
+    },
+    {
+      id: "r2",
+      name: "2. Events (Control-Plane Decisions)",
+      badge: "events --for",
+      sublabel: "kubectl events --for deploy/booking · kubectl events --for pod/<pod>",
+      tone: "warn",
+      items: ["FailedScheduling", "Failed to pull image", "CreateContainerConfigError", "Unhealthy probe"],
+      detail: "Chronological record written by kube-scheduler, controllers, and kubelet—essential when a container never started and has no logs."
+    },
+    {
+      id: "r3",
+      name: "3. Spec & Conditions (Stored Configuration)",
+      badge: "describe / -o yaml",
+      sublabel: "kubectl describe pod -l app=booking",
+      tone: "edge",
+      items: ["Image tag", "Env sources", "Probes & ports", "Conditions"],
+      detail: "Confirms the exact image, ConfigMap/Secret key bindings, containerPort vs. Service targetPort, and Last State (e.g. OOMKilled)."
+    },
+    {
+      id: "r4",
+      name: "4. Logs (Process Output)",
+      badge: "logs / --previous",
+      sublabel: "kubectl logs -l app=booking --prefix --tail=50",
+      tone: "workload",
+      items: ["Stdout / stderr", "--previous container", "--prefix per Pod"],
+      detail: "Shows what the application binary printed before crashing or failing startup—use --previous when RESTARTS > 0."
+    },
+    {
+      id: "r5",
+      name: "5. Live Endpoint (Behavioral Proof)",
+      badge: "port-forward + curl",
+      sublabel: "kubectl port-forward svc/booking 18082:8082 && curl localhost:18082/readyz",
+      tone: "data",
+      items: ["HTTP 200", "/readyz JSON detail", "End-to-end check"],
+      detail: "Running 1/1 only means the process exists. Only an actual HTTP response through the Service (or Pod for 0/1 diagnostics) proves behavior."
+    }
+  ]}
+/>
+
 | Rung | Command | Question |
 |---|---|---|
 | 1. Snapshot | `kubectl get deploy,rs,pods -l app=booking -o wide` | How many, which version, which node? |

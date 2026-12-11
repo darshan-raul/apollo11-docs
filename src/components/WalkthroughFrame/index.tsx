@@ -47,10 +47,19 @@ export default function WalkthroughFrame<P extends WalkthroughPhaseBase>({
 }: WalkthroughFrameProps<P>): React.JSX.Element {
   const [scenarioIdx, setScenarioIdx] = useState(0);
   const [phaseIdx, setPhaseIdx] = useState(0);
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
 
   const scenario = scenarios[scenarioIdx] ?? scenarios[0];
   const phase = scenario.phases[phaseIdx] ?? scenario.phases[0];
+
+  useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      setPlaying(true);
+    }
+  }, []);
 
   useEffect(() => {
     if (!playing || scenario.phases.length <= 1) return;
@@ -63,11 +72,33 @@ export default function WalkthroughFrame<P extends WalkthroughPhaseBase>({
   const selectScenario = (nextIdx: number) => {
     setScenarioIdx(nextIdx);
     setPhaseIdx(0);
-    setPlaying(true);
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    setPlaying(!reduceMotion);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (scenario.phases.length === 0) return;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setPlaying(false);
+      setPhaseIdx((prev) => (prev + 1) % scenario.phases.length);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setPlaying(false);
+      setPhaseIdx(
+        (prev) => (prev - 1 + scenario.phases.length) % scenario.phases.length,
+      );
+    }
   };
 
   return (
-    <section className={styles.wrapper} aria-label={title}>
+    <section
+      className={styles.wrapper}
+      aria-label={title}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}>
       <div className={styles.toolbar}>
         <div>
           <span className={styles.kicker}>{kicker}</span>

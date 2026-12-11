@@ -27,18 +27,18 @@ options ndots:5
 <FlowStepper
   title="Cross-Namespace CoreDNS Search Order"
   subtitle="Short names expand inside the caller's own namespace first; cross-namespace calls must include .<namespace>."
-  viewBox="0 0 760 230"
+  viewBox="0 0 880 280"
   nodes={[
-    {id: "client", label: "curl-client Pod", sublabel: "ns: apollo-airlines-ui", x: 105, y: 115, width: 155, height: 68, tone: "edge"},
-    {id: "ns-local", label: "Search #1 (.ui.svc)", sublabel: "*.apollo-airlines-ui.svc.cluster.local", x: 350, y: 50, width: 230, height: 58, tone: "warn"},
-    {id: "svc-local", label: "Search #2 (.svc.cluster)", sublabel: "*.svc.cluster.local -> CoreDNS", x: 350, y: 180, width: 230, height: 58, tone: "control"},
-    {id: "result", label: "ClusterIP Hit", sublabel: "10.96.x.y (identity.apollo-airlines-apps)", x: 635, y: 115, width: 190, height: 68, tone: "workload"},
+    {id: "client", label: "curl-client Pod", sublabel: "ns: apollo-airlines-ui", x: 30, y: 115, width: 155, height: 64, tone: "edge"},
+    {id: "ns-local", label: "Search #1 (.ui.svc)", sublabel: "*.apollo-airlines-ui.svc", x: 300, y: 30, width: 215, height: 58, tone: "warn"},
+    {id: "svc-local", label: "Search #2 (.svc.cluster)", sublabel: "*.svc.cluster.local", x: 300, y: 190, width: 215, height: 58, tone: "control"},
+    {id: "result", label: "ClusterIP Hit", sublabel: "10.96.x.y (identity)", x: 620, y: 115, width: 185, height: 64, tone: "workload"},
   ]}
   edges={[
     {id: "e-case1-a", from: "client", to: "ns-local", label: "Case 1: 'identity'", tone: "danger"},
-    {id: "e-case1-b", from: "ns-local", to: "svc-local", label: "NXDOMAIN -> keep walking", dashed: true, tone: "danger"},
-    {id: "e-case2-a", from: "client", to: "svc-local", label: "Case 2: 'identity.apollo-airlines-apps'", tone: "control"},
-    {id: "e-case2-hit", from: "svc-local", to: "result", label: "A? 10.96.x.y", tone: "workload"},
+    {id: "e-case1-b", from: "ns-local", to: "svc-local", label: "NXDOMAIN", dashed: true, tone: "danger"},
+    {id: "e-case2-a", from: "client", to: "svc-local", label: "Case 2: '<svc>.<ns>'", tone: "control"},
+    {id: "e-case2-hit", from: "svc-local", to: "result", label: "A: 10.96.x.y", tone: "workload"},
   ]}
   steps={[
     {
@@ -148,7 +148,7 @@ kubectl get cm coredns -n kube-system -o yaml
 kubectl logs -n kube-system -l k8s-app=kube-dns --tail=30
 ```
 
-When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-airlines-ui` to run `dig +search`, `SRV` lookups and direct `@10.96.0.10` queries:
+When `nslookup` is not enough, launch an ephemeral `dnsutils` Pod in `apollo-airlines-ui` to run `dig +search`, `SRV` lookups and direct `@10.96.0.10` queries *(here `+search` applies `/etc/resolv.conf` suffixes, `+noall +answer` hides header noise to print only the answer records, and `@10.96.0.10` aims the query directly at the `kube-dns` ClusterIP)*:
 
 ```bash
 kubectl run dns-debug --rm -it --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -n apollo-airlines-ui -- sh -c '
